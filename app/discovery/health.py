@@ -1,0 +1,380 @@
+"""Hardware health baseline, post-test diff, and external evidence attachment.
+
+Never clears kernel logs, BMC SEL, or hardware error counters.
+"""
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from typing import Any
+
+from app.adapters.parsers import (
+    parse_dmesg_hardware_errors,
+    parse_ipmitool_sdr,
+    parse_ipmitool_sel,
+    parse_nvme_smart,
+    parse_sensors_json,
+    parse_smartctl_json,
+)
+from app.adapters.perccli import collect_perccli
+from app.adapters.redfish import collect_redfish
+from app.models import HealthDiff, HealthSnapshot
+from app.util import boot_id, capture, now_iso, read_text, safe_name, sha256_file, which, write_text
+
+
+def _read_edac_totals() -> tuple[int | None, int | None]:
+    mc_root = Path("/sys/devices/system/edac/mc")
+    if not mc_root.is_dir():
+        return None, None
+    ce = 0
+    ue = 0
+    found = False
+    for mc in sorted(mc_root.glob("mc*")):
+        found = True
+        try:
+            ce += int(read_text(mc / "ce_count", "0").strip() or 0)
+            ue += int(read_text(mc / "ue_count", "0").strip() or 0)
+        except ValueError:
+            pass
+    return (ce, ue) if found else (None, None)
+
+
+def _read_mce_count() -> int | None:
+    mce_root = Path("/sys/devices/system/machinecheck")
+    if not mce_root.is_dir():
+        return None
+    if which("ras-mc-ctl"):
+        res = capture(["ras-mc-ctl", "--error-count"], timeout=8)
+        if res.ok and "mce" in res.stdout.lower():
+            import re
+            m = re.search(r"MCE\s+errors?:\s*(\d+)", res.stdout, re.I)
+            if m:
+                return int(m.group(1))
+    return 0
+
+
+def _read_pcie_aer_counts() -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    pci_root = Path("/sys/bus/pci/devices")
+    if not pci_root.is_dir():
+        return out
+    for dev in sorted(pci_root.iterdir()):
+        dev_counts: dict[str, int] = {}
+        for kind in ("aer_dev_correctable", "aer_dev_nonfatal", "aer_dev_fatal"):
+            p = dev / kind
+            if p.is_file():
+                total = 0
+                for line in read_text(p).splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0].startswith("TOTAL_ERR"):
+                        try:
+                            total = int(parts[1])
+                        except ValueError:
+                            pass
+                dev_counts[kind] = total
+        if dev_counts:
+            out[dev.name] = dev_counts
+    return out
+
+
+def _read_thermal_throttle_count() -> int | None:
+    cpu_root = Path("/sys/devices/system/cpu")
+    if not cpu_root.is_dir():
+        return None
+    total = 0
+    found = False
+    for p in cpu_root.glob("cpu*/thermal_throttle/*_throttle_count"):
+        found = True
+        try:
+            total += int(read_text(p, "0").strip() or 0)
+        except ValueError:
+            pass
+    return total if found else None
+
+
+def _collect_nic_counters(inventory: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for iface in (inventory.get("network") or {}).get("interfaces", []):
+        ifname = iface.get("ifname")
+        if not ifname:
+            continue
+        base = Path(f"/sys/class/net/{ifname}")
+        oper = read_text(base / "operstate", "unknown").strip()
+        carrier = read_text(base / "carrier", "").strip()
+        stats: dict[str, int] = {}
+        for sname in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped", "rx_crc_errors"):
+            try:
+                stats[sname] = int(read_text(base / "statistics" / sname, "0").strip() or 0)
+            except ValueError:
+                pass
+        out[ifname] = {"operstate": oper, "carrier": carrier, "stats": stats}
+    return out
+
+
+def _collect_storage_health(inventory: dict[str, Any], evidence_dir: Path | None, label: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    storage_health: dict[str, Any] = {}
+    for d in (inventory.get("storage") or {}).get("os_disks", []):
+        dev = d.get("path") or f"/dev/{d.get('name')}"
+        name = d.get("name") or safe_name(dev)
+        entry: dict[str, Any] = {"device": dev, "tran": d.get("tran")}
+        if which("smartctl"):
+            s = capture(["smartctl", "-a", "-j", dev], timeout=15)
+            if evidence_dir and s.stdout:
+                write_text(evidence_dir / "health" / f"{label}_smartctl_{safe_name(name)}.json", s.stdout)
+            if s.stdout:
+                entry.update(parse_smartctl_json(s.stdout))
+        if d.get("tran") == "nvme" and which("nvme"):
+            nv = capture(["nvme", "smart-log", dev, "-o", "json"], timeout=15)
+            if evidence_dir and nv.stdout:
+                write_text(evidence_dir / "health" / f"{label}_nvme_{safe_name(name)}.json", nv.stdout)
+            if nv.stdout:
+                entry["nvme_log"] = parse_nvme_smart(nv.stdout)
+        storage_health[name] = entry
+
+    raid_state: dict[str, Any] = {}
+    perc = collect_perccli()
+    if perc.get("available"):
+        raid_state = {
+            "controllers": perc.get("controllers", []),
+            "virtual_disks": perc.get("virtual_disks", []),
+            "physical_disks": perc.get("physical_disks", []),
+        }
+    return storage_health, raid_state
+
+
+def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None = None,
+                            label: str = "baseline", bmc_cfg: dict[str, Any] | None = None) -> HealthSnapshot:
+    """Collect a read-only hardware health snapshot (never resets logs/counters)."""
+    limitations: list[str] = []
+    ecc_ce, ecc_ue = _read_edac_totals()
+    if ecc_ce is None:
+        limitations.append("EDAC sysfs counters unavailable (expected in VMs or unsupported memory controllers)")
+
+    mce = _read_mce_count()
+    aer = _read_pcie_aer_counts()
+    throttle = _read_thermal_throttle_count()
+
+    dmesg_res = capture(["dmesg", "-T"], timeout=15)
+    if not dmesg_res.ok:
+        dmesg_res = capture(["dmesg"], timeout=15)
+    if evidence_dir and dmesg_res.stdout:
+        write_text(evidence_dir / "health" / f"{label}_dmesg.txt", dmesg_res.stdout)
+    hw_errors = parse_dmesg_hardware_errors(dmesg_res.stdout) if dmesg_res.ok else []
+    if not dmesg_res.ok:
+        limitations.append("dmesg unreadable (check privileges or dmesg_restrict)")
+
+    # Record hardware journal errors too if available
+    jres = capture(["journalctl", "-k", "-p", "err", "-n", "100", "--no-pager"], timeout=10)
+    if evidence_dir and jres.ok and jres.stdout:
+        write_text(evidence_dir / "health" / f"{label}_journal_kern_err.txt", jres.stdout)
+
+    storage_health, raid_state = _collect_storage_health(inventory, evidence_dir, label)
+    nic_counters = _collect_nic_counters(inventory)
+
+    sensors: dict[str, Any] = {}
+    if which("sensors"):
+        sres = capture(["sensors", "-j"], timeout=10)
+        if sres.ok:
+            sensors = parse_sensors_json(sres.stdout)
+
+    sel_count = None
+    sel_crit: list[str] = []
+    if bmc_cfg and bmc_cfg.get("host"):
+        rf = collect_redfish(bmc_cfg)
+        if rf.get("available"):
+            sel_count = rf.get("sel_count")
+            sel_crit = rf.get("sel_critical", [])
+            if not sensors.get("temperatures") and rf.get("temperatures"):
+                sensors["temperatures"] = rf["temperatures"]
+    elif which("ipmitool"):
+        sel_r = capture(["ipmitool", "sel", "list"], timeout=15)
+        if sel_r.ok:
+            parsed_sel = parse_ipmitool_sel(sel_r.stdout)
+            sel_count = parsed_sel["count"]
+            sel_crit = parsed_sel["critical"]
+            if evidence_dir:
+                write_text(evidence_dir / "health" / f"{label}_ipmi_sel.txt", sel_r.stdout)
+        sdr_r = capture(["ipmitool", "sdr", "list"], timeout=15)
+        if sdr_r.ok:
+            sensors["ipmi"] = parse_ipmitool_sdr(sdr_r.stdout)
+
+    from app.discovery.inventory import compute_hardware_fingerprint
+    fp = inventory.get("hardware_fingerprint") or compute_hardware_fingerprint(inventory)
+
+    return HealthSnapshot(
+        label=label,
+        collected_at=now_iso(),
+        boot_id=boot_id(),
+        hardware_fingerprint=fp,
+        ecc_ce_total=ecc_ce,
+        ecc_ue_total=ecc_ue,
+        mce_count=mce,
+        pcie_aer_counts=aer,
+        thermal_throttle_events=throttle,
+        storage_health=storage_health,
+        raid_state=raid_state,
+        nic_counters=nic_counters,
+        sensors=sensors,
+        bmc_sel_count=sel_count,
+        bmc_sel_critical=sel_crit,
+        kernel_hw_errors=hw_errors,
+        limitations=limitations,
+    )
+
+
+def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
+    """Compare post-test health against baseline to isolate NEW errors introduced during testing."""
+    new_ce = max(0, (post.ecc_ce_total or 0) - (baseline.ecc_ce_total or 0)) if (
+        baseline.ecc_ce_total is not None and post.ecc_ce_total is not None) else 0
+    new_ue = max(0, (post.ecc_ue_total or 0) - (baseline.ecc_ue_total or 0)) if (
+        baseline.ecc_ue_total is not None and post.ecc_ue_total is not None) else 0
+    new_mce = max(0, (post.mce_count or 0) - (baseline.mce_count or 0)) if (
+        baseline.mce_count is not None and post.mce_count is not None) else 0
+    new_throt = max(0, (post.thermal_throttle_events or 0) - (baseline.thermal_throttle_events or 0)) if (
+        baseline.thermal_throttle_events is not None and post.thermal_throttle_events is not None) else 0
+
+    aer_fatal = aer_nonfatal = aer_corr = 0
+    for bdf, pcounts in post.pcie_aer_counts.items():
+        bcounts = baseline.pcie_aer_counts.get(bdf, {})
+        aer_fatal += max(0, pcounts.get("aer_dev_fatal", 0) - bcounts.get("aer_dev_fatal", 0))
+        aer_nonfatal += max(0, pcounts.get("aer_dev_nonfatal", 0) - bcounts.get("aer_dev_nonfatal", 0))
+        aer_corr += max(0, pcounts.get("aer_dev_correctable", 0) - bcounts.get("aer_dev_correctable", 0))
+
+    new_storage_err: list[str] = []
+    for name, pinfo in post.storage_health.items():
+        binfo = baseline.storage_health.get(name, {})
+        if pinfo.get("smart_passed") is False and binfo.get("smart_passed") is not False:
+            new_storage_err.append(f"{name}: SMART health changed to FAILED")
+        if (pinfo.get("media_errors") or 0) > (binfo.get("media_errors") or 0):
+            new_storage_err.append(f"{name}: media_errors increased {binfo.get('media_errors', 0)} -> {pinfo['media_errors']}")
+        if (pinfo.get("uncorrectable_sectors") or 0) > (binfo.get("uncorrectable_sectors") or 0):
+            new_storage_err.append(f"{name}: uncorrectable_sectors increased")
+        p_nvme = (pinfo.get("nvme_log") or {}).get("media_errors") or 0
+        b_nvme = (binfo.get("nvme_log") or {}).get("media_errors") or 0
+        if p_nvme > b_nvme:
+            new_storage_err.append(f"{name}: NVMe media_errors increased {b_nvme} -> {p_nvme}")
+
+    raid_changes: list[str] = []
+    b_vds = {v.get("dg_vd"): v.get("state") for v in (baseline.raid_state or {}).get("virtual_disks", [])}
+    for v in (post.raid_state or {}).get("virtual_disks", []):
+        k = v.get("dg_vd")
+        if k in b_vds and v.get("state") != b_vds[k] and v.get("degraded"):
+            raid_changes.append(f"VD {k} changed {b_vds[k]} -> {v.get('state')}")
+    b_pds = {p.get("eid_slt"): p.get("state") for p in (baseline.raid_state or {}).get("physical_disks", [])}
+    for p in (post.raid_state or {}).get("physical_disks", []):
+        k = p.get("eid_slt")
+        if k in b_pds and p.get("state") != b_pds[k] and p.get("degraded"):
+            raid_changes.append(f"PD {k} changed {b_pds[k]} -> {p.get('state')}")
+
+    new_nic_err: dict[str, dict[str, int]] = {}
+    link_failures: list[str] = []
+    for ifname, pnic in post.nic_counters.items():
+        bnic = baseline.nic_counters.get(ifname, {})
+        bstats = bnic.get("stats") or {}
+        deltas = {}
+        for sk, sv in (pnic.get("stats") or {}).items():
+            d = sv - bstats.get(sk, 0)
+            if d > 0:
+                deltas[sk] = d
+        if deltas:
+            new_nic_err[ifname] = deltas
+        if bnic.get("operstate") == "up" and pnic.get("operstate") != "up":
+            link_failures.append(f"{ifname}: operstate changed up -> {pnic.get('operstate')}")
+
+    # Kernel hardware error diff preserving order
+    b_lines = {(e.get("category"), e.get("line")) for e in baseline.kernel_hw_errors}
+    new_kern = [e for e in post.kernel_hw_errors if (e.get("category"), e.get("line")) not in b_lines]
+
+    # Count MCE/ECC/AER lines added in dmesg even if sysfs counters are absent
+    for e in new_kern:
+        cat = e.get("category")
+        if cat == "mce" and post.mce_count is None:
+            new_mce += 1
+        elif cat == "pcie_aer" and not post.pcie_aer_counts:
+            if "fatal" in e.get("line", "").lower():
+                aer_fatal += 1
+            else:
+                aer_nonfatal += 1
+
+    unexpected_reboot = bool(baseline.boot_id and post.boot_id and baseline.boot_id != post.boot_id)
+    hw_changed = bool(
+        baseline.hardware_fingerprint and post.hardware_fingerprint
+        and baseline.hardware_fingerprint != post.hardware_fingerprint
+    )
+    new_sel = max(0, (post.bmc_sel_count or 0) - (baseline.bmc_sel_count or 0)) if (
+        baseline.bmc_sel_count is not None and post.bmc_sel_count is not None) else 0
+
+    crit: list[str] = []
+    warns: list[str] = []
+    if new_ue > 0:
+        crit.append(f"New uncorrectable ECC errors detected: {new_ue}")
+    if new_mce > 0:
+        crit.append(f"New Machine Check Exceptions detected: {new_mce}")
+    if aer_fatal > 0:
+        crit.append(f"New PCIe AER fatal errors detected: {aer_fatal}")
+    if new_storage_err:
+        crit.extend(new_storage_err)
+    if raid_changes:
+        crit.extend(raid_changes)
+    if unexpected_reboot:
+        crit.append("Unexpected server reboot occurred during test run (boot_id changed)")
+    if hw_changed:
+        crit.append("Hardware inventory fingerprint changed during test run")
+
+    if new_ce > 0:
+        warns.append(f"New correctable ECC errors: {new_ce}")
+    if aer_nonfatal > 0 or aer_corr > 0:
+        warns.append(f"New PCIe AER errors: nonfatal={aer_nonfatal}, correctable={aer_corr}")
+    if new_throt > 0:
+        warns.append(f"Thermal throttling events increased by {new_throt}")
+    if link_failures:
+        warns.extend(link_failures)
+    if new_nic_err:
+        warns.append(f"Network error counter increments on: {', '.join(new_nic_err.keys())}")
+    if new_sel > 0:
+        warns.append(f"{new_sel} new BMC SEL entry/entries recorded")
+
+    return HealthDiff(
+        baseline_label=baseline.label,
+        post_label=post.label,
+        compared_at=now_iso(),
+        new_ecc_ce=new_ce,
+        new_ecc_ue=new_ue,
+        new_mce=new_mce,
+        new_pcie_aer_fatal=aer_fatal,
+        new_pcie_aer_nonfatal=aer_nonfatal,
+        new_pcie_aer_correctable=aer_corr,
+        new_thermal_throttle=new_throt,
+        new_storage_errors=new_storage_err,
+        raid_degraded_changes=raid_changes,
+        new_nic_errors=new_nic_err,
+        unexpected_link_failures=link_failures,
+        unexpected_reboot=unexpected_reboot,
+        hardware_config_changed=hw_changed,
+        new_kernel_hw_errors=new_kern,
+        new_bmc_sel_entries=new_sel,
+        critical_findings=crit,
+        warnings=warns,
+    )
+
+
+def attach_external_evidence(run_dir: Path, source_path: str | Path, kind: str) -> dict[str, Any]:
+    """Attach external Dell TSR, Hardware Inventory CSV, or SCP file to evidence/external/."""
+    src = Path(source_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"External evidence file not found: {src}")
+    allowed = {"tsr", "hw_inventory_csv", "scp", "other"}
+    k = kind if kind in allowed else "other"
+    dest_dir = Path(run_dir) / "evidence" / "external"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{k}_{safe_name(src.name)}"
+    shutil.copy2(src, dest)
+    return {
+        "kind": k,
+        "original_name": src.name,
+        "stored_path": str(dest.relative_to(run_dir)),
+        "size_bytes": dest.stat().st_size,
+        "sha256": sha256_file(dest),
+        "attached_at": now_iso(),
+    }
+

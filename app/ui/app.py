@@ -1,0 +1,1587 @@
+"""Interactive Textual Terminal User Interface for ServerFAT."""
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+from pathlib import Path
+from typing import Any
+
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import (
+    Button,
+    DataTable,
+    Footer,
+    Input,
+    Label,
+    ListItem,
+    ListView,
+    RichLog,
+    Select,
+    SelectionList,
+    Static,
+)
+
+from app import __version__, config
+from app.discovery.health import attach_external_evidence, collect_health_snapshot
+from app.discovery.inventory import discover_hardware
+from app.duration import (
+    estimate_inspection_duration,
+    format_duration_human,
+    parse_duration_input,
+    resolve_test_duration,
+    validate_duration_for_test,
+)
+from app.execution.manager import (
+    create_run_workspace,
+    get_active_run,
+    list_runs,
+    prepare_resume,
+    run_worker_sync,
+    start_background_run,
+    stop_run,
+)
+from app.models import ExecutionStatus, RunState, TestReadinessState, TestSpec
+from app.modules import (
+    COMPONENT_CATEGORIES,
+    REGISTRY,
+    category_label,
+    resolve_test_readiness,
+    tests_for_category,
+)
+from app.preparation.readiness import assess_environment, install_supported_packages
+from app.preparation.tools import extract_vendor_packages
+from app.profiles import list_profiles, load_profile
+from app.reporting.compare import compare_runs
+from app.reporting.generator import export_run_archive, generate_reports
+from app.safety.guards import validate_storage_target
+from app.util import fmt_duration, human_bytes, parse_iso, read_json, read_text, register_secret
+
+NAV_ITEMS: list[tuple[str, str]] = [
+    ("overview", "1. System Overview"),
+    ("setup", "2. Environment Setup"),
+    ("inventory_health", "3. Inventory & Health"),
+    ("components", "4. Component Testing"),
+    ("stability", "5. System Stability"),
+    ("redundancy", "6. Redundancy Testing"),
+    ("inspection", "7. Full Inspection"),
+    ("reports", "8. Results & Reports"),
+]
+
+_READINESS_BADGE: dict[TestReadinessState, str] = {
+    TestReadinessState.READY: "[green]Ready[/green]",
+    TestReadinessState.MISSING_DEPENDENCY: "[yellow]Missing Dependency[/yellow]",
+    TestReadinessState.REQUIRES_CONFIGURATION: "[cyan]Requires Config[/cyan]",
+    TestReadinessState.BLOCKED: "[red]Blocked[/red]",
+    TestReadinessState.NOT_APPLICABLE: "[dim]Not Applicable[/dim]",
+}
+
+_UNIT_OPTIONS = [("Seconds", "seconds"), ("Minutes", "minutes"), ("Hours", "hours")]
+
+
+class ConfirmModal(ModalScreen[bool]):
+    """Compact confirmation modal."""
+
+    def __init__(self, title: str, body: str):
+        super().__init__()
+        self.title_text = title
+        self.body_text = body
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-card"):
+            yield Static(f"[b]{self.title_text}[/b]\n\n{self.body_text}")
+            with Horizontal(classes="action-bar"):
+                yield Button("Confirm", id="confirm-yes", variant="primary")
+                yield Button("Cancel", id="confirm-no")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "confirm-yes")
+
+
+class TextInputModal(ModalScreen[str | None]):
+    """Single-line text input modal."""
+
+    def __init__(self, title: str, placeholder: str = "", default: str = "", password: bool = False):
+        super().__init__()
+        self.title_text = title
+        self.placeholder = placeholder
+        self.default = default
+        self.password = password
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-card"):
+            yield Static(f"[b]{self.title_text}[/b]")
+            yield Input(value=self.default, placeholder=self.placeholder, password=self.password, id="modal-input")
+            with Horizontal(classes="action-bar"):
+                yield Button("OK", id="ok", variant="primary")
+                yield Button("Cancel", id="cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(self.query_one("#modal-input", Input).value if event.button.id == "ok" else None)
+
+
+class BmcConfigModal(ModalScreen[dict[str, Any] | None]):
+    """In-memory BMC / Dell iDRAC Redfish configuration (never stored on disk)."""
+
+    def __init__(self, current: dict[str, Any] | None = None):
+        super().__init__()
+        self.current = current or {}
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-card"):
+            yield Static("[b]Optional BMC / Dell iDRAC Redfish Settings (in-memory only)[/b]")
+            yield Input(value=str(self.current.get("host", "")), placeholder="https://203.0.113.10", id="bmc-host")
+            yield Input(value=str(self.current.get("username", "root")), placeholder="Username", id="bmc-user")
+            yield Input(value="", placeholder="Password (never logged or saved)", password=True, id="bmc-pass")
+            with Horizontal(classes="action-bar"):
+                yield Button("Connect & Verify", id="bmc-save", variant="primary")
+                yield Button("Cancel", id="bmc-cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "bmc-save":
+            pw = self.query_one("#bmc-pass", Input).value
+            if pw:
+                register_secret(pw)
+            self.dismiss({
+                "host": self.query_one("#bmc-host", Input).value.strip(),
+                "username": self.query_one("#bmc-user", Input).value.strip(),
+                "password": pw,
+                "verify_tls": False,
+            })
+        else:
+            self.dismiss(None)
+
+
+class DurationConfigModal(ModalScreen[dict[str, Any] | None]):
+    """Validated custom duration modal (numeric input + seconds/minutes/hours + presets)."""
+
+    def __init__(
+        self,
+        title: str,
+        spec: TestSpec | None,
+        current_value: float,
+        current_unit: str,
+        presets: tuple[tuple[str, int, str], ...],
+    ):
+        super().__init__()
+        self.title_text = title
+        self.spec = spec
+        self.current_value = current_value
+        self.current_unit = current_unit
+        self.presets = presets
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-card"):
+            yield Static(f"[b]{self.title_text}[/b]")
+            if self.spec is not None:
+                bounds = (
+                    f"Allowed range: {format_duration_human(self.spec.min_duration_s)} to "
+                    f"{format_duration_human(self.spec.max_duration_s)}"
+                )
+            else:
+                bounds = "Applies to all selected duration-based tests."
+            yield Static(bounds)
+            if self.presets:
+                with Horizontal(classes="action-bar"):
+                    for idx, (lbl, _, _) in enumerate(self.presets):
+                        yield Button(lbl, id=f"preset-{idx}", classes="preset-btn")
+            val_txt = str(int(self.current_value)) if float(self.current_value).is_integer() else f"{self.current_value:g}"
+            with Horizontal(classes="field-row"):
+                yield Input(value=val_txt, placeholder="Duration value (> 0)", id="dur-value")
+                yield Select(_UNIT_OPTIONS, value=self.current_unit, id="dur-unit")
+            yield Static("", id="dur-error", classes="modal-error")
+            with Horizontal(classes="action-bar"):
+                yield Button("Apply Duration", id="dur-apply", variant="primary")
+                yield Button("Cancel", id="dur-cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        if bid == "dur-cancel":
+            self.dismiss(None)
+            return
+        if bid.startswith("preset-"):
+            idx = int(bid.split("-", 1)[1])
+            _, pval, punit = self.presets[idx]
+            self.query_one("#dur-value", Input).value = str(pval)
+            self.query_one("#dur-unit", Select).value = punit
+            self.query_one("#dur-error", Static).update("")
+            return
+        if bid == "dur-apply":
+            raw_val = self.query_one("#dur-value", Input).value
+            unit = str(self.query_one("#dur-unit", Select).value or "seconds")
+            if self.spec is not None:
+                ok, msg, dspec = validate_duration_for_test(self.spec, raw_val, unit, source="custom_override")
+            else:
+                ok, msg, dspec = parse_duration_input(raw_val, unit, source="bulk_override")
+            if not ok or dspec is None:
+                self.query_one("#dur-error", Static).update(msg)
+                return
+            self.dismiss(dspec.to_dict())
+
+
+class ExecutionPreviewModal(ModalScreen[bool]):
+    """Concise execution preview before starting any inspection."""
+
+    def __init__(self, preview: dict[str, Any]):
+        super().__init__()
+        self.preview = preview
+
+    def compose(self) -> ComposeResult:
+        p = self.preview
+        with Vertical(classes="modal-card"):
+            yield Static(f"[b]Execution Preview — {p['title']}[/b]")
+            summary = (
+                f"Profile        : {p['profile_label']}\n"
+                f"Selected Tests : {len(p['selected_ids'])}  "
+                f"(Ready: {len(p['ready_rows'])} | Blocked/Not Ready: {len(p['blocked_rows'])})\n"
+                f"Est. Ready Time: {format_duration_human(p['est_ready_s'])}  "
+                f"(All Selected: {format_duration_human(p['est_total_s'])})\n"
+                f"Targets        : {p['targets_summary']}\n"
+                f"Evidence Path  : {p['evidence_root']}"
+            )
+            yield Static(summary, classes="info-box")
+            if p["safety_warnings"]:
+                yield Static("SAFETY / COVERAGE NOTES:\n• " + "\n• ".join(p["safety_warnings"]), classes="warn-banner")
+            dt = DataTable(id="preview-table")
+            yield dt
+            dt.add_columns("Test Name", "Class", "Status", "Duration / Mode", "Reason")
+            for row in p["ready_rows"] + p["blocked_rows"]:
+                dt.add_row(*row)
+            with Horizontal(classes="action-bar"):
+                yield Button(
+                    f"Launch Ready Tests ({len(p['ready_rows'])})",
+                    id="preview-launch",
+                    variant="success",
+                    disabled=len(p["ready_rows"]) == 0,
+                )
+                yield Button("Back", id="preview-cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "preview-launch")
+
+
+class ServerFATApp(App):
+    """Main ServerFAT Textual application."""
+
+    TITLE = f"ServerFAT v{__version__}"
+    CSS_PATH = "styles.tcss"
+    BINDINGS = [
+        Binding("1", "nav_1", "Overview", show=False),
+        Binding("2", "nav_2", "Setup", show=False),
+        Binding("3", "nav_3", "Inventory", show=False),
+        Binding("4", "nav_4", "Components", show=False),
+        Binding("5", "nav_5", "Stability", show=False),
+        Binding("6", "nav_6", "Redundancy", show=False),
+        Binding("7", "nav_7", "Full Insp", show=False),
+        Binding("8", "nav_8", "Reports", show=False),
+        Binding("m", "show_monitor", "Monitor", show=True),
+        Binding("r", "refresh_data", "Refresh", show=True),
+        Binding("escape", "go_overview", "Overview", show=True),
+        Binding("q", "back_or_quit", "Back/Quit", show=True),
+    ]
+
+    def __init__(
+        self,
+        initial_section: str = "overview",
+        run_dir: Path | None = None,
+        sync_execution: bool = False,
+    ):
+        super().__init__()
+        self.current_section = initial_section
+        self.active_inv_tab = "health"
+        self.active_component_tab = "cpu"
+        self.active_run_dir: Path | None = Path(run_dir) if run_dir else None
+        self.sync_execution = sync_execution
+        self.selected_profile: str = "standard"
+        self.bmc_cfg: dict[str, Any] | None = None
+        self.run_config: dict[str, Any] = {
+            "approved_storage_targets": [],
+            "network_interface": None,
+            "network_peer": None,
+            "network_direction": "tx",
+            "cpu_scope": "all",
+            "mem_alloc_pct": 0.65,
+            "fio_size_gb": 2,
+            "test_durations": {},
+        }
+        self.inspection_selected: list[str] = []
+        self.component_selected: dict[str, list[str]] = {}
+        self.profile_baseline_tests: list[str] = []
+        self.env_report = None
+        self.inventory: dict[str, Any] = {}
+        self.baseline_health = None
+        self._monitor_mode = False
+        self._monitor_log_mode = "auto"  # auto | worker | stderr
+        self._syncing_nav = False
+        self._ignore_highlight_key: str | None = None
+        self._rendering = False
+
+    def compose(self) -> ComposeResult:
+        yield Static("ServerFAT initializing...", id="app-header")
+        with Horizontal(id="main-layout"):
+            with Vertical(id="nav-pane"):
+                yield Static("Navigation", id="nav-title")
+                yield ListView(
+                    *[ListItem(Label(lbl), id=f"nav-{key}") for key, lbl in NAV_ITEMS],
+                    id="nav-list",
+                )
+            with ScrollableContainer(id="content-pane"):
+                yield Static("Discovering hardware and environment readiness...", id="loading-msg")
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        self._reload_system_state()
+        self._load_profile_selection(self.selected_profile, reset_durations=True)
+        active = get_active_run()
+        if active and not self.active_run_dir:
+            self.active_run_dir = Path(active["run_dir"])
+        await self.navigate_to(self.current_section, focus_content=False)
+        self.query_one("#nav-list", ListView).focus()
+        self.set_interval(1.5, self._poll_live_monitor)
+
+    # ------------------------------------------------------------ System State
+    def _reload_system_state(self) -> None:
+        self.env_report = assess_environment(run_config=self.run_config, bmc_cfg=self.bmc_cfg)
+        self.inventory = discover_hardware(bmc_cfg=self.bmc_cfg)
+        self.baseline_health = collect_health_snapshot(self.inventory, label="live_view", bmc_cfg=self.bmc_cfg)
+        self._update_header()
+
+    def _current_profile_dict(self) -> dict[str, Any]:
+        if self.selected_profile == "custom":
+            prof, _, _ = load_profile("standard")
+            prof = copy.deepcopy(prof)
+            prof["name"] = "custom"
+            prof["description"] = "Custom operator-selected inspection."
+            return prof
+        prof, _, _ = load_profile(self.selected_profile)
+        return prof
+
+    def _load_profile_selection(self, profile_name: str, reset_durations: bool = False) -> None:
+        self.selected_profile = profile_name
+        prof = self._current_profile_dict()
+        if profile_name == "custom":
+            if not self.inspection_selected:
+                self.inspection_selected = list((prof.get("tests") or {}).get("mandatory") or [])
+            self.profile_baseline_tests = list(self.inspection_selected)
+        else:
+            tests_cfg = prof.get("tests") or {}
+            ordered = list(tests_cfg.get("mandatory") or [])
+            for opt in tests_cfg.get("optional") or []:
+                if opt not in ordered:
+                    ordered.append(opt)
+            self.profile_baseline_tests = ordered
+            self.inspection_selected = list(ordered)
+        if reset_durations:
+            self.run_config["test_durations"] = {}
+
+    def _profile_diff_notes(self) -> list[str]:
+        if self.selected_profile == "custom":
+            return ["Custom selection"]
+        base = set(self.profile_baseline_tests)
+        cur = set(self.inspection_selected)
+        notes: list[str] = []
+        added = sorted(cur - base)
+        removed = sorted(base - cur)
+        if added:
+            notes.append(f"+{len(added)} added")
+        if removed:
+            notes.append(f"-{len(removed)} removed")
+        dur_overrides = self.run_config.get("test_durations") or {}
+        if dur_overrides:
+            notes.append(f"{len(dur_overrides)} custom duration(s)")
+        return notes
+
+    def _compute_header_status(self) -> tuple[str, str, str]:
+        env = self.env_report
+        if not env:
+            readiness_str = "[yellow]Unchecked[/yellow]"
+        elif env.global_blockers:
+            readiness_str = "[red]Blocked[/red]"
+        else:
+            core_missing = [c for c in env.checks if c.category == "tools" and not c.optional and c.status.value != "ready"]
+            if not env.is_root:
+                readiness_str = "[yellow]Limited (Non-Root)[/yellow]"
+            elif core_missing:
+                readiness_str = f"[yellow]Missing Core Tools ({len(core_missing)})[/yellow]"
+            elif not env.persistent_storage_ok:
+                readiness_str = "[yellow]Volatile Evidence Path[/yellow]"
+            elif env.environment_type != "bare_metal":
+                readiness_str = f"[yellow]Ready ({env.environment_type})[/yellow]"
+            else:
+                readiness_str = "[green]Ready[/green]"
+
+        h = self.baseline_health
+        if not h:
+            health_str = "[dim]Not Collected[/dim]"
+        else:
+            crit = (h.ecc_ue_total or 0) > 0 or (h.mce_count or 0) > 0 or bool(h.bmc_sel_critical)
+            if crit:
+                health_str = "[red]Critical Errors[/red]"
+            elif h.kernel_hw_errors or (h.ecc_ce_total or 0) > 0:
+                health_str = f"[yellow]Warnings ({len(h.kernel_hw_errors)})[/yellow]"
+            elif h.limitations and not (h.sensors.get("temperatures") or h.ecc_ue_total is not None):
+                health_str = "[yellow]Partial (Limited Sensors)[/yellow]"
+            else:
+                health_str = "[green]Healthy (Baseline Verified)[/green]"
+
+        active = get_active_run()
+        if active:
+            exec_str = f"[cyan]Running: {active.get('run_id')}[/cyan]"
+        elif self.active_run_dir and (self.active_run_dir / "run-state.json").is_file():
+            st = read_json(self.active_run_dir / "run-state.json", {})
+            exec_str = f"{st.get('status', 'idle').upper()} ({st.get('run_id', '')})"
+        else:
+            exec_str = "Idle"
+        return readiness_str, health_str, exec_str
+
+    def _update_header(self) -> None:
+        sys_id = self.inventory.get("system_identity") or {}
+        mfg = sys_id.get("manufacturer") or "Unknown Mfg"
+        model = sys_id.get("model") or "Unknown Model"
+        stag = sys_id.get("service_tag") or "UNKNOWN"
+        env_lbl = self.env_report.environment_type if self.env_report else "unknown"
+        r_str, h_str, e_str = self._compute_header_status()
+        txt = (
+            f"[b]ServerFAT v{__version__}[/b]  |  {mfg} {model}  |  "
+            f"Service Tag: [b]{stag}[/b]  |  Env: {env_lbl}\n"
+            f"Readiness: {r_str}  |  Health: {h_str}  |  Execution: {e_str}"
+        )
+        try:
+            self.query_one("#app-header", Static).update(txt)
+        except Exception:
+            pass
+
+    # -------------------------------------------------------------- Navigation
+    async def navigate_to(self, section: str, *, subtab: str | None = None, focus_content: bool = False) -> None:
+        self._monitor_mode = section == "monitor"
+        if section != "monitor":
+            self.current_section = section
+        if section == "components" and subtab:
+            self.active_component_tab = subtab
+        if section == "inventory_health" and subtab:
+            self.active_inv_tab = subtab
+
+        # Synchronize sidebar highlight strictly with active screen
+        nav_key = section if section != "monitor" else "overview"
+        keys = [k for k, _ in NAV_ITEMS]
+        if nav_key in keys:
+            idx = keys.index(nav_key)
+            lv = self.query_one("#nav-list", ListView)
+            self._syncing_nav = True
+            try:
+                if lv.index != idx:
+                    self._ignore_highlight_key = nav_key
+                    lv.index = idx
+                for i, child in enumerate(lv.children):
+                    child.set_class(i == idx, "nav-active")
+            finally:
+                self._syncing_nav = False
+
+        self._update_header()
+        if section == "monitor":
+            await self._render_monitor()
+        else:
+            await self._render_section(section)
+        try:
+            pane = self.query_one("#content-pane", ScrollableContainer)
+            pane.scroll_to(0, 0, animate=False)
+            if focus_content:
+                focusables = [w for w in pane.query("Button, Select, Input, DataTable") if w.focusable]
+                if focusables:
+                    focusables[0].focus()
+        except Exception:
+            pass
+
+    async def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        if self._syncing_nav or event.list_view.id != "nav-list" or not event.item or not event.item.id:
+            return
+        key = event.item.id.replace("nav-", "", 1)
+        if key == self._ignore_highlight_key:
+            self._ignore_highlight_key = None
+            return
+        if key != self.current_section or self._monitor_mode:
+            await self.navigate_to(key, focus_content=False)
+
+    async def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if event.list_view.id == "nav-list" and event.item and event.item.id:
+            key = event.item.id.replace("nav-", "", 1)
+            await self.navigate_to(key, focus_content=True)
+
+    async def action_nav_1(self) -> None: await self.navigate_to("overview")
+    async def action_nav_2(self) -> None: await self.navigate_to("setup")
+    async def action_nav_3(self) -> None: await self.navigate_to("inventory_health")
+    async def action_nav_4(self) -> None: await self.navigate_to("components")
+    async def action_nav_5(self) -> None: await self.navigate_to("stability")
+    async def action_nav_6(self) -> None: await self.navigate_to("redundancy")
+    async def action_nav_7(self) -> None: await self.navigate_to("inspection")
+    async def action_nav_8(self) -> None: await self.navigate_to("reports")
+
+    async def action_go_overview(self) -> None:
+        await self.navigate_to("overview")
+
+    async def action_back_or_quit(self) -> None:
+        if self._monitor_mode or self.current_section != "overview":
+            await self.navigate_to("overview")
+        else:
+            self.exit()
+
+    async def action_refresh_data(self) -> None:
+        self._reload_system_state()
+        await self.navigate_to("monitor" if self._monitor_mode else self.current_section)
+        self.notify("Hardware discovery and readiness refreshed.")
+
+    async def action_show_monitor(self) -> None:
+        if not self.active_run_dir:
+            runs = list_runs()
+            if runs:
+                self.active_run_dir = Path(runs[0]["run_dir"])
+        await self.navigate_to("monitor")
+
+    async def _clear_content(self) -> ScrollableContainer:
+        pane = self.query_one("#content-pane", ScrollableContainer)
+        await pane.remove_children()
+        return pane
+
+    async def _render_section(self, section: str) -> None:
+        self._rendering = True
+        try:
+            if section == "overview":
+                await self._render_overview()
+            elif section == "setup":
+                await self._render_setup()
+            elif section == "inventory_health":
+                await self._render_inventory_health()
+            elif section == "components":
+                await self._render_components()
+            elif section == "stability":
+                await self._render_stability()
+            elif section == "redundancy":
+                await self._render_redundancy()
+            elif section == "inspection":
+                await self._render_inspection()
+            elif section == "reports":
+                await self._render_reports()
+        finally:
+            self._rendering = False
+
+    # ------------------------------------------------------------- 1. Overview
+    async def _render_overview(self) -> None:
+        pane = await self._clear_content()
+        inv = self.inventory
+        sys_id = inv.get("system_identity") or {}
+        cpu = inv.get("cpu") or {}
+        mem = inv.get("memory") or {}
+        st = inv.get("storage") or {}
+        net = inv.get("network") or {}
+        env = self.env_report
+
+        await pane.mount(Static("1. System Overview", classes="section-title"))
+        if env and env.environment_type != "bare_metal":
+            await pane.mount(Static(
+                f"LIMITATION ({env.environment_type}, virt={env.virtualization}): " + " ".join(env.limitations),
+                classes="warn-banner",
+            ))
+
+        ready_tools = sum(1 for t in (env.tools or {}).values() if t.get("status") == "ready") if env else 0
+        total_tools = len(env.tools) if env else 0
+        active = get_active_run()
+        runs = list_runs()
+        latest = runs[0] if runs else None
+
+        txt = (
+            f"Server       : {sys_id.get('manufacturer') or 'Unknown'} {sys_id.get('model') or ''} "
+            f"(Tag: {sys_id.get('service_tag') or 'Unknown'})\n"
+            f"CPU          : {cpu.get('model_name') or 'Unknown'} | {cpu.get('sockets') or '?'} socket(s), "
+            f"{cpu.get('physical_cores') or '?'} cores / {cpu.get('logical_cpus') or '?'} threads\n"
+            f"Memory       : {human_bytes(mem.get('total_installed_bytes'))} "
+            f"(DIMMs: {mem.get('dimm_slots_populated') or '?'}/{mem.get('dimm_slots_total') or '?'}, ECC: {mem.get('ecc_capability')})\n"
+            f"Storage      : Controllers={len(st.get('controllers', []))} VDs={len(st.get('virtual_disks', []))} "
+            f"PDs={len(st.get('physical_disks', []))} OS Disks={len(st.get('os_disks', []))}\n"
+            f"Network      : {len(net.get('physical_ports', []))} physical port(s) | "
+            f"Protected Mgmt={', '.join(net.get('management_interfaces', [])) or 'none'}\n"
+            f"Tools        : {ready_tools}/{total_tools} ready | Persistent Storage: "
+            f"{'OK' if (env and env.persistent_storage_ok) else 'Volatile/Action Required'}\n"
+            f"Run Status   : {'ACTIVE ' + active['run_id'] if active else ('Latest ' + latest['run_id'] + ' [' + str(latest['status']) + ']' if latest else 'Idle')}\n"
+            f"Evidence Dir : {config.results_root()}"
+        )
+        await pane.mount(Static(txt, classes="info-box"))
+
+        await pane.mount(Horizontal(
+            Button("Environment Setup", id="btn-go-setup", variant="primary"),
+            Button("Full Inspection", id="btn-go-insp", variant="success"),
+            Button("Component Testing", id="btn-go-comp"),
+            classes="action-bar",
+        ))
+        await pane.mount(Horizontal(
+            Button("Live Monitor", id="btn-go-mon"),
+            Button("Results & Reports", id="btn-go-rep"),
+            classes="action-bar",
+        ))
+
+    # ------------------------------------------------------- 2. Env Setup
+    async def _render_setup(self) -> None:
+        pane = await self._clear_content()
+        await pane.mount(Static("2. Environment Setup & Dependency Readiness", classes="section-title"))
+        env = self.env_report
+
+        await pane.mount(Horizontal(
+            Button("Install Supported Tools", id="btn-install-deps", variant="primary"),
+            Button("Scan Vendor Packages", id="btn-scan-vendor"),
+            classes="action-bar",
+        ))
+        await pane.mount(Horizontal(
+            Button("Set Evidence Path", id="btn-set-evidence"),
+            Button("Configure BMC/Redfish", id="btn-cfg-bmc"),
+            classes="action-bar",
+        ))
+
+        tbl = DataTable(id="prep-table")
+        await pane.mount(tbl)
+        tbl.add_columns("Check", "Category", "Status", "Detail", "Required Action")
+        if env:
+            for c in env.checks:
+                tbl.add_row(c.name, c.category, c.status.value.upper(), c.detail[:68], c.action[:52])
+        await pane.mount(RichLog(id="log-box", highlight=False, markup=False))
+
+    # ---------------------------------------------- 3. Inventory & Health
+    async def _render_inventory_health(self) -> None:
+        pane = await self._clear_content()
+        await pane.mount(Static("3. Hardware Inventory & Health", classes="section-title"))
+        await pane.mount(Horizontal(
+            *[
+                Button(lbl, id=f"invtab-{key}", classes="tab-active" if self.active_inv_tab == key else "")
+                for key, lbl in (
+                    ("health", "Health Baseline"),
+                    ("cpu_mem", "CPU & Memory"),
+                    ("storage", "Storage"),
+                    ("net_pcie", "Network & PCIe"),
+                    ("power", "Power & Cooling"),
+                )
+            ],
+            classes="subtab-bar",
+        ))
+
+        inv = self.inventory
+        if self.active_inv_tab == "health":
+            h = self.baseline_health
+            if h:
+                await pane.mount(Static(
+                    f"Snapshot: {h.label} @ {h.collected_at} | Boot ID: {h.boot_id[:12]}...\n"
+                    f"ECC CE/UE: {h.ecc_ce_total} / {h.ecc_ue_total} | MCE: {h.mce_count} | "
+                    f"Thermal Throttles: {h.thermal_throttle_events} | BMC SEL: {h.bmc_sel_count}\n"
+                    f"Limitations: {'; '.join(h.limitations) or 'None'}",
+                    classes="info-box",
+                ))
+                dt = DataTable()
+                await pane.mount(dt)
+                dt.add_columns("Category", "Observed Kernel Hardware Log")
+                for err in h.kernel_hw_errors[:30]:
+                    dt.add_row(str(err.get("category")), str(err.get("line"))[:105])
+            await pane.mount(Horizontal(
+                Button("Refresh Baseline", id="btn-refresh-health", variant="primary"),
+                classes="action-bar",
+            ))
+
+        elif self.active_inv_tab == "cpu_mem":
+            cpu = inv.get("cpu") or {}
+            mem = inv.get("memory") or {}
+            await pane.mount(Static(
+                f"CPU: {cpu.get('model_name') or 'Unknown'} | Sockets={cpu.get('sockets')} "
+                f"Cores={cpu.get('physical_cores')} Threads={cpu.get('logical_cpus')} | NUMA={cpu.get('numa_node_count')}\n"
+                f"Memory: {human_bytes(mem.get('total_installed_bytes'))} | ECC={mem.get('ecc_capability')}",
+                classes="info-box",
+            ))
+            dt = DataTable()
+            await pane.mount(dt)
+            dt.add_columns("Slot", "Size", "Type", "Manufacturer", "Part", "Rated MT/s", "Configured MT/s")
+            for d in mem.get("dimms", [])[:32]:
+                dt.add_row(
+                    str(d.get("locator") or "-"),
+                    f"{d.get('size_mb')} MiB" if d.get("size_mb") else "Empty",
+                    str(d.get("type") or "-"), str(d.get("manufacturer") or "-"),
+                    str(d.get("part_number") or "-"), str(d.get("rated_speed_mts") or "-"),
+                    str(d.get("configured_speed_mts") or "-"),
+                )
+
+        elif self.active_inv_tab == "storage":
+            dt = DataTable()
+            await pane.mount(dt)
+            dt.add_columns("Device/ID", "Kind", "Model", "Size", "Bus/RAID", "System Protected")
+            sys_disks = set((inv.get("storage") or {}).get("system_disks") or [])
+            for c in (inv.get("storage") or {}).get("controllers", []):
+                dt.add_row(f"PERC {c.get('controller_id')}", "Controller", str(c.get("model")),
+                           str(c.get("cache_size")), f"FW {c.get('firmware_version')}", str(c.get("overall_status")))
+            for d in (inv.get("storage") or {}).get("os_disks", []):
+                dt.add_row(str(d.get("name")), "OS Disk", str(d.get("model") or "-"),
+                           human_bytes(d.get("size_bytes")), str(d.get("tran") or "-"),
+                           "PROTECTED" if d.get("name") in sys_disks else "Data")
+
+        elif self.active_inv_tab == "net_pcie":
+            dt = DataTable()
+            await pane.mount(dt)
+            dt.add_columns("Interface", "PCI", "MAC", "Driver", "Speed", "Link", "MTU", "Mgmt")
+            for p in (inv.get("network") or {}).get("physical_ports", []):
+                dt.add_row(str(p.get("ifname")), str(p.get("pci_address") or "-"),
+                           str(p.get("permanent_mac") or "-"), str(p.get("driver") or "-"),
+                           str(p.get("speed") or "-"), str(p.get("operstate") or "-"),
+                           str(p.get("mtu") or "-"), "Protected" if p.get("is_management") else "Test Eligible")
+            dt_p = DataTable()
+            await pane.mount(dt_p)
+            dt_p.add_columns("PCIe BDF", "Device", "Max Cap", "Negotiated", "Slot")
+            for p in (inv.get("pcie") or {}).get("pcie_devices", [])[:25]:
+                dt_p.add_row(
+                    str(p.get("bdf")), str(p.get("name"))[:42],
+                    f"{p.get('max_link_speed')} {p.get('max_link_width')}",
+                    f"{p.get('cur_link_speed')} {p.get('cur_link_width')}",
+                    str(p.get("physical_slot") or "Unknown"),
+                )
+
+        elif self.active_inv_tab == "power":
+            pc = inv.get("power_cooling") or {}
+            await pane.mount(Static(
+                f"PSUs: {len(pc.get('psus', []))} | Fans: {len(pc.get('fans', []))} | "
+                f"Temp Sensors: {len(pc.get('temperatures', []))} | Power: {pc.get('power_watts') or 'Unavailable'} W",
+                classes="info-box",
+            ))
+            dt = DataTable()
+            await pane.mount(dt)
+            dt.add_columns("Sensor", "Reading", "Max", "Crit")
+            for t in pc.get("temperatures", [])[:20]:
+                dt.add_row(str(t.get("label")), f"{t.get('temp_c')} C", str(t.get("max_c") or "-"), str(t.get("crit_c") or "-"))
+
+    # --------------------------------------------------- 4. Component Testing
+    async def _render_components(self) -> None:
+        self._rendering = True
+        try:
+            pane = await self._clear_content()
+            await pane.mount(Static("4. Component Testing", classes="section-title"))
+            await pane.mount(Horizontal(
+                *[
+                    Button(lbl, id=f"comptab-{key}", classes="tab-active" if self.active_component_tab == key else "")
+                    for key, lbl in COMPONENT_CATEGORIES
+                ],
+                classes="subtab-bar",
+            ))
+
+            cat = self.active_component_tab
+            prof = self._current_profile_dict()
+
+            # Context-specific hardware target & native controls (ONLY relevant fields!)
+            if cat == "cpu":
+                numa_opts = [("All Sockets", "all")] + [
+                    (f"Socket / NUMA {n}", f"socket:{n}")
+                    for n in sorted(((self.inventory.get("cpu") or {}).get("numa_nodes") or {}).keys())
+                ]
+                await pane.mount(Horizontal(
+                    Select(numa_opts, value=self.run_config.get("cpu_scope", "all"), id="sel-cpu-scope"),
+                    classes="field-row",
+                ))
+            elif cat == "memory":
+                await pane.mount(Horizontal(
+                    Select(
+                        [("Safe Allocation: 25% Avail", "0.25"), ("Safe Allocation: 50% Avail", "0.50"),
+                         ("Safe Allocation: 65% Avail", "0.65"), ("Safe Allocation: 75% Avail", "0.75")],
+                        value=str(self.run_config.get("mem_alloc_pct", "0.65")), id="sel-mem-pct",
+                    ),
+                    classes="field-row",
+                ))
+            elif cat == "storage":
+                approved = self.run_config.get("approved_storage_targets") or []
+                await pane.mount(Static(
+                    f"Approved Non-OS Target: {approved[0] if approved else 'None configured (required for fio benchmarks)'}",
+                    classes="info-box",
+                ))
+                await pane.mount(Horizontal(
+                    Select(
+                        [("Dataset: 1 GiB", "1"), ("Dataset: 2 GiB", "2"), ("Dataset: 4 GiB", "4"), ("Dataset: 8 GiB", "8")],
+                        value=str(self.run_config.get("fio_size_gb", 2)), id="sel-fio-size",
+                    ),
+                    Button("Approve Storage Directory", id="btn-open-storage-modal", variant="primary"),
+                    classes="field-row",
+                ))
+            elif cat == "network":
+                ports = [(f"{p['ifname']} ({'MGMT-PROTECTED' if p.get('is_management') else p.get('speed') or p.get('operstate')})",
+                          p["ifname"]) for p in (self.inventory.get("network") or {}).get("physical_ports", [])]
+                net_widgets: list[Any] = []
+                if ports:
+                    cur_if = self.run_config.get("network_interface") or ports[0][1]
+                    net_widgets.append(Select(ports, value=cur_if, id="sel-net-iface"))
+                net_widgets.extend([
+                    Select([("Direction: TX", "tx"), ("Direction: RX (-R)", "rx"), ("Bidirectional", "bidir")],
+                           value=str(self.run_config.get("network_direction", "tx")), id="sel-net-dir"),
+                    Input(value=str(self.run_config.get("network_peer") or ""), placeholder="Peer IP (e.g. 198.51.100.2)", id="in-net-peer"),
+                    Button("Save Network Target", id="btn-save-net", variant="primary"),
+                ])
+                await pane.mount(Horizontal(*net_widgets, classes="field-row"))
+
+            specs = tests_for_category(cat)
+            if cat not in self.component_selected:
+                self.component_selected[cat] = [
+                    s.test_id for s in specs
+                    if resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config).ready
+                ]
+            selected_set = set(self.component_selected[cat])
+
+            dt = DataTable(id="comp-table", cursor_type="row")
+            await pane.mount(dt)
+            dt.add_columns("Sel", "Test Name", "Readiness", "Duration / Mode", "Blocking Reason")
+            for s in specs:
+                pre = resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config)
+                rstate = pre.effective_readiness()
+                dur_txt = self._format_test_duration_cell(s, prof)
+                dt.add_row(
+                    "[x]" if s.test_id in selected_set else "[ ]",
+                    s.name,
+                    _READINESS_BADGE[rstate],
+                    dur_txt,
+                    pre.reason[:55] if not pre.ready else "-",
+                    key=s.test_id,
+                )
+
+            await pane.mount(Horizontal(
+                Button("Toggle Selected", id="btn-comp-toggle"),
+                Button("Edit Duration", id="btn-comp-dur"),
+                Button("Set Bulk Duration", id="btn-comp-bulk-dur"),
+                classes="action-bar",
+            ))
+            await pane.mount(Horizontal(
+                Button("Fix Dependency / Config", id="btn-comp-fix"),
+                Button("Preview & Launch", id="btn-comp-preview", variant="success"),
+                classes="action-bar",
+            ))
+        finally:
+            self._rendering = False
+
+    # ---------------------------------------------------- 5. System Stability
+    async def _render_stability(self) -> None:
+        pane = await self._clear_content()
+        await pane.mount(Static("5. System Stability & Combined Burn-in", classes="section-title"))
+        spec = REGISTRY["system_burnin"]
+        prof = self._current_profile_dict()
+        pre = resolve_test_readiness(spec, self.env_report, self.inventory, prof, self.run_config)
+        dspec = resolve_test_duration(spec, prof, self.run_config)
+
+        approved = self.run_config.get("approved_storage_targets") or []
+        peer = self.run_config.get("network_peer")
+        reduced = not (approved and peer)
+        cov_txt = (
+            f"Burn-in Duration : {dspec.display() if dspec else '-'}\n"
+            f"Readiness        : {_READINESS_BADGE[pre.effective_readiness()]} {('— ' + pre.reason) if pre.reason else ''}\n"
+            f"Subsystems       : CPU=Included | Memory=Included | "
+            f"Storage={'Included (' + approved[0] + ')' if approved else 'Excluded (no approved dir)'} | "
+            f"Network={'Included (' + str(peer) + ')' if peer else 'Excluded (no peer)'}"
+        )
+        await pane.mount(Static(cov_txt, classes="info-box"))
+        if reduced:
+            await pane.mount(Static(
+                "REDUCED-SCOPE WARNING: Storage and/or Network targets are not configured. "
+                "Report will record reduced-scope burn-in rather than full-system validation.",
+                classes="warn-banner",
+            ))
+        await pane.mount(Horizontal(
+            Button("Configure Burn-in Duration", id="btn-burnin-dur", variant="primary"),
+            Button("Approve Storage", id="btn-open-storage-modal"),
+            Button("Preview & Launch Burn-in", id="btn-burnin-preview", variant="success"),
+            classes="action-bar",
+        ))
+
+    # -------------------------------------------------- 6. Redundancy Testing
+    async def _render_redundancy(self) -> None:
+        self._rendering = True
+        try:
+            pane = await self._clear_content()
+            await pane.mount(Static("6. Assisted Redundancy & Failover Testing", classes="section-title"))
+            await pane.mount(Static(
+                "Guided technician checks never disconnect power or pull drives automatically. Confirm physical action and record observation.",
+                classes="warn-banner",
+            ))
+            specs = tests_for_category("redundancy")
+            await pane.mount(SelectionList(*[(f"{s.name} — {s.description[:58]}", s.test_id, False) for s in specs],
+                                           id="assisted-select"))
+            await pane.mount(Horizontal(
+                Select([("Pass", "pass"), ("Fail", "fail"), ("Review Required", "review")], value="pass", id="sel-assist-outcome"),
+                Input(placeholder="Engineer name / observation notes", id="in-assist-notes"),
+                classes="field-row",
+            ))
+            await pane.mount(Horizontal(
+                Button("Record & Run Confirmed Tests", id="btn-run-assisted", variant="primary"),
+                classes="action-bar",
+            ))
+        finally:
+            self._rendering = False
+
+    # ----------------------------------------------------- 7. Full Inspection
+    async def _render_inspection(self) -> None:
+        self._rendering = True
+        try:
+            pane = await self._clear_content()
+            await pane.mount(Static("7. Full Inspection Plan & Profile Builder", classes="section-title"))
+
+            profs = list_profiles()
+            prof_opts = [(f"{p['name'].title()} — {p['description'][:48]}", p["name"]) for p in profs if "error" not in p]
+            prof_opts.append(("Custom Inspection", "custom"))
+
+            await pane.mount(Horizontal(
+                Select(prof_opts, value=self.selected_profile, id="sel-profile"),
+                Button("Restore Profile Defaults", id="btn-restore-profile"),
+                classes="field-row",
+            ))
+
+            prof = self._current_profile_dict()
+            diff_notes = self._profile_diff_notes()
+            badge = f"[yellow]Modified from {self.selected_profile} ({', '.join(diff_notes)})[/yellow]" if (
+                diff_notes and self.selected_profile != "custom"
+            ) else f"[green]Profile: {prof['name']}[/green]"
+            await pane.mount(Static(f"{badge} — {prof['description']}", classes="status-bar"))
+
+            mandatory_set = set((prof.get("tests") or {}).get("mandatory") or [])
+            selected_set = set(self.inspection_selected)
+            readiness_map: dict[str, Any] = {}
+            for s in REGISTRY.values():
+                readiness_map[s.test_id] = resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config)
+
+            dt = DataTable(id="insp-table", cursor_type="row")
+            await pane.mount(dt)
+            dt.add_columns("Sel", "Test Name", "Category", "Class", "Readiness", "Duration / Mode", "Blocking Reason")
+            for s in REGISTRY.values():
+                pre = readiness_map[s.test_id]
+                rstate = pre.effective_readiness()
+                cls_txt = "Mandatory" if s.test_id in mandatory_set else "Optional"
+                dt.add_row(
+                    "[x]" if s.test_id in selected_set else "[ ]",
+                    s.name,
+                    category_label(s.category),
+                    cls_txt,
+                    _READINESS_BADGE[rstate],
+                    self._format_test_duration_cell(s, prof),
+                    pre.reason[:48] if not pre.ready else "-",
+                    key=s.test_id,
+                )
+
+            est = estimate_inspection_duration(self.inspection_selected, prof, self.run_config, REGISTRY, readiness_map)
+            ready_cnt = sum(1 for tid in self.inspection_selected if readiness_map.get(tid) and readiness_map[tid].ready)
+            blk_cnt = len(self.inspection_selected) - ready_cnt
+            await pane.mount(Static(
+                f"Selected: [b]{len(self.inspection_selected)}[/b]  |  "
+                f"Ready: [green]{ready_cnt}[/green]  |  Blocked/Not Ready: [yellow]{blk_cnt}[/yellow]  |  "
+                f"Est. Ready Time: [b]{format_duration_human(est['total_ready_s'])}[/b]  "
+                f"(All Selected: {format_duration_human(est['total_selected_s'])})",
+                id="insp-summary-bar",
+                classes="status-bar",
+            ))
+
+            await pane.mount(Horizontal(
+                Button("Toggle Test", id="btn-insp-toggle"),
+                Button("Edit Test Duration", id="btn-insp-dur"),
+                Button("Set Bulk Duration", id="btn-insp-bulk-dur"),
+                classes="action-bar",
+            ))
+            await pane.mount(Horizontal(
+                Button("Select All Ready", id="btn-insp-select-ready"),
+                Button("Fix Readiness", id="btn-insp-fix"),
+                Button("Preview & Launch", id="btn-insp-preview", variant="success"),
+                classes="action-bar",
+            ))
+        finally:
+            self._rendering = False
+
+    # ---------------------------------------------------- 8. Results/Reports
+    async def _render_reports(self) -> None:
+        pane = await self._clear_content()
+        await pane.mount(Static("8. Results, Reports, Resume & Comparison", classes="section-title"))
+        runs = list_runs()
+        dt = DataTable(id="runs-table", cursor_type="row")
+        await pane.mount(dt)
+        dt.add_columns("Run ID", "Service Tag", "Profile", "Status", "Updated", "Directory")
+        for r in runs:
+            dt.add_row(str(r["run_id"]), str(r["service_tag"]), str(r["profile_name"]),
+                       str(r["status"]), str(r["updated_at"]), str(r["run_dir"]), key=str(r["run_dir"]))
+
+        sel_opts = [(f"{r['run_id']} ({r['service_tag']} - {r['status']})", r["run_dir"], i == 0)
+                    for i, r in enumerate(runs)]
+        await pane.mount(SelectionList(*sel_opts, id="runs-select"))
+        await pane.mount(Horizontal(
+            Button("Monitor / View", id="btn-go-mon"),
+            Button("Resume Run", id="btn-resume-run", variant="primary"),
+            Button("Regenerate Report", id="btn-gen-report"),
+            classes="action-bar",
+        ))
+        await pane.mount(Horizontal(
+            Button("Export ZIP", id="btn-export-zip", variant="success"),
+            Button("Attach TSR/CSV/SCP", id="btn-attach-ext"),
+            Button("Compare Selected", id="btn-compare-runs"),
+            classes="action-bar",
+        ))
+        await pane.mount(RichLog(id="log-box", highlight=False, markup=False))
+
+    # ---------------------------------------------------------- Live Monitor
+    async def _render_monitor(self) -> None:
+        pane = await self._clear_content()
+        await pane.mount(Static("Live Execution Monitor", classes="section-title"))
+        await pane.mount(Static("Loading run status...", id="mon-summary", classes="info-box"))
+        dt = DataTable(id="mon-table")
+        await pane.mount(dt)
+        dt.add_columns("Test", "Target", "Execution", "Acceptance", "Configured", "Actual", "Reason / Key Metric")
+        await pane.mount(Horizontal(
+            Button("Stop Safely", id="btn-stop-run", variant="error"),
+            Button("Resume Run", id="btn-mon-resume", variant="primary"),
+            Button("Switch Log View", id="btn-mon-log-mode"),
+            classes="action-bar",
+        ))
+        await pane.mount(Horizontal(
+            Button("Return to Menu", id="btn-go-overview"),
+            Button("Results & Reports", id="btn-go-rep"),
+            classes="action-bar",
+        ))
+        await pane.mount(RichLog(id="live-log", highlight=False, markup=False))
+        self._poll_live_monitor()
+
+    def _poll_live_monitor(self) -> None:
+        self._update_header()
+        if not self._monitor_mode or not self.active_run_dir:
+            return
+        raw = read_json(self.active_run_dir / "run-state.json")
+        if not raw:
+            return
+        tel = read_json(self.active_run_dir / "telemetry" / "latest.json", {})
+        results = raw.get("results") or {}
+        completed = sum(1 for r in results.values() if r.get("execution_status") == "completed")
+        blocked = sum(1 for r in results.values() if r.get("execution_status") == "blocked")
+        failed = sum(1 for r in results.values() if r.get("acceptance_status") == "fail")
+        total = max(1, len(results))
+
+        cur_tid = raw.get("current_test_id")
+        cur_name = REGISTRY[cur_tid].name if cur_tid and cur_tid in REGISTRY else (cur_tid or "-")
+        cfg_s = raw.get("current_test_configured_duration_s")
+        t_started = parse_iso(raw.get("current_test_started_at")) or parse_iso(raw.get("created_at"))
+        now_utc = _dt.datetime.now(_dt.timezone.utc)
+        elapsed_s = max(0.0, (now_utc - t_started.astimezone(_dt.timezone.utc)).total_seconds()) if t_started else None
+        if cfg_s and elapsed_s is not None and raw.get("status") == "running":
+            rem_txt = fmt_duration(max(0.0, float(cfg_s) - elapsed_s))
+            pct = min(100.0, round(elapsed_s / float(cfg_s) * 100.0, 1))
+            cfg_txt = f"{format_duration_human(cfg_s)} ({pct}% elapsed)"
+        else:
+            rem_txt = "N/A (completion-based)" if cur_tid and not cfg_s else "-"
+            cfg_txt = format_duration_human(cfg_s) if cfg_s else "-"
+
+        hdiff = raw.get("health_diff") or {}
+        hw_warn_cnt = len(hdiff.get("critical_findings") or []) + len(hdiff.get("warnings") or [])
+
+        summary = (
+            f"Run: {raw.get('run_id')} | Status: {str(raw.get('status')).upper()} ({raw.get('backend')}) | "
+            f"Progress: {completed}/{total} completed (Blocked: {blocked}, Failed: {failed})\n"
+            f"Current Test: {cur_name} | Target: {raw.get('current_target') or '-'}\n"
+            f"Configured: {cfg_txt} | Elapsed: {fmt_duration(elapsed_s)} | Est. Remaining: {rem_txt}\n"
+            f"Live Metrics: CPU={tel.get('cpu_util_pct')}% ({tel.get('cpu_avg_mhz')} MHz) | "
+            f"Temp={tel.get('max_temp_c')}C | MemAvail={tel.get('mem_available_mb')} MiB | "
+            f"ECC_UE={tel.get('ecc_ue_total')} MCE={tel.get('mce_count')} | HW Warnings: {hw_warn_cnt}\n"
+            f"Evidence: {self.active_run_dir}"
+        )
+        try:
+            self.query_one("#mon-summary", Static).update(summary)
+            dt = self.query_one("#mon-table", DataTable)
+            dt.clear()
+            for tid, r in results.items():
+                cd = r.get("configured_duration") or {}
+                cd_str = format_duration_human(cd.get("seconds")) if cd else "Native"
+                metric_preview = r.get("blocker_reason") or ", ".join(
+                    f"{k}={v}" for k, v in list((r.get("metrics") or {}).items())[:3]
+                )
+                dt.add_row(
+                    r.get("name") or tid,
+                    str(r.get("hardware_target") or "-"),
+                    str(r.get("execution_status")),
+                    str(r.get("acceptance_status")),
+                    cd_str,
+                    f"{r.get('duration_s', 0)}s",
+                    str(metric_preview)[:45],
+                )
+            log_w = self.query_one("#live-log", RichLog)
+            log_w.clear()
+            tail_txt = read_text(self.active_run_dir / "worker.log")
+            if self._monitor_log_mode != "worker" and cur_tid:
+                suffix = "stderr.log" if self._monitor_log_mode == "stderr" else "stdout.log"
+                tlogs = sorted((self.active_run_dir / "evidence" / "tests").glob(f"{cur_tid}_attempt*.{suffix}"))
+                if tlogs:
+                    tail_txt = read_text(tlogs[-1])
+            for line in tail_txt.splitlines()[-30:]:
+                log_w.write(line)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ Helpers
+    def _format_test_duration_cell(self, spec: TestSpec, prof: dict[str, Any]) -> str:
+        if not spec.supports_duration:
+            lbl = spec.native_control_label or "Native"
+            return f"{lbl} (~{format_duration_human(spec.estimated_duration_s)})"
+        try:
+            dspec = resolve_test_duration(spec, prof, self.run_config)
+            if dspec:
+                tag = "*" if dspec.source != "profile_default" and dspec.source != "test_default" else ""
+                return f"{dspec.display()}{tag}"
+        except ValueError as exc:
+            return f"Invalid ({exc})"
+        return format_duration_human(spec.default_duration_s)
+
+    def _current_table_test_id(self, table_id: str) -> str | None:
+        try:
+            dt = self.query_one(f"#{table_id}", DataTable)
+            row_key = dt.coordinate_to_cell_key(dt.cursor_coordinate).row_key
+            return str(row_key.value) if row_key and row_key.value is not None else None
+        except Exception:
+            return None
+
+    async def _toggle_table_test(self, table_id: str, selected_list: list[str]) -> None:
+        tid = self._current_table_test_id(table_id)
+        if not tid:
+            return
+        if tid in selected_list:
+            selected_list.remove(tid)
+        else:
+            selected_list.append(tid)
+        if table_id == "insp-table":
+            await self._render_inspection()
+        elif table_id == "comp-table":
+            await self._render_components()
+
+    async def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id == "insp-table" and event.row_key.value:
+            tid = str(event.row_key.value)
+            if tid in self.inspection_selected:
+                self.inspection_selected.remove(tid)
+            else:
+                self.inspection_selected.append(tid)
+            await self._render_inspection()
+        elif event.data_table.id == "comp-table" and event.row_key.value:
+            tid = str(event.row_key.value)
+            lst = self.component_selected.setdefault(self.active_component_tab, [])
+            if tid in lst:
+                lst.remove(tid)
+            else:
+                lst.append(tid)
+            await self._render_components()
+
+    def _edit_duration_for_test(self, tid: str, rerender_section: str) -> None:
+        spec = REGISTRY.get(tid)
+        if not spec:
+            return
+        if not spec.supports_duration:
+            self.notify(f"'{spec.name}' uses {spec.native_control_label or 'native completion'}, not fixed duration.", severity="warning")
+            return
+        prof = self._current_profile_dict()
+        dspec = resolve_test_duration(spec, prof, self.run_config)
+        cur_val = dspec.value if dspec else float(spec.default_duration_s)
+        cur_unit = dspec.unit if dspec else "seconds"
+
+        async def _on_done(res: dict[str, Any] | None) -> None:
+            if res:
+                self.run_config.setdefault("test_durations", {})[tid] = res
+                self.notify(f"Updated duration for {spec.name}: {res['value']} {res['unit']} ({res['seconds']}s)")
+                await self.navigate_to(rerender_section)
+
+        self.push_screen(
+            DurationConfigModal(f"Set Duration — {spec.name}", spec, cur_val, cur_unit, spec.duration_presets),
+            _on_done,
+        )
+
+    def _edit_bulk_duration(self, candidate_ids: list[str], rerender_section: str) -> None:
+        dur_specs = [REGISTRY[t] for t in candidate_ids if t in REGISTRY and REGISTRY[t].supports_duration]
+        if not dur_specs:
+            self.notify("No duration-based tests selected.", severity="warning")
+            return
+
+        async def _on_done(res: dict[str, Any] | None) -> None:
+            if not res:
+                return
+            applied = 0
+            rejected = []
+            for sp in dur_specs:
+                ok, msg, vspec = validate_duration_for_test(sp, res["value"], res["unit"], source="bulk_override")
+                if ok and vspec:
+                    self.run_config.setdefault("test_durations", {})[sp.test_id] = vspec.to_dict()
+                    applied += 1
+                else:
+                    rejected.append(msg)
+            if rejected:
+                self.notify(f"Applied to {applied}; skipped {len(rejected)}: {rejected[0]}", severity="warning")
+            else:
+                self.notify(f"Applied custom duration to {applied} test(s).")
+            await self.navigate_to(rerender_section)
+
+        presets = (("30s", 30, "seconds"), ("5m", 5, "minutes"), ("15m", 15, "minutes"), ("1h", 1, "hours"))
+        self.push_screen(
+            DurationConfigModal("Set Duration for Selected Tests", None, 5, "minutes", presets),
+            _on_done,
+        )
+
+    async def _fix_readiness_for_test(self, tid: str) -> None:
+        spec = REGISTRY.get(tid)
+        if not spec:
+            return
+        prof = self._current_profile_dict()
+        pre = resolve_test_readiness(spec, self.env_report, self.inventory, prof, self.run_config)
+        if pre.action_target == "setup":
+            await self.navigate_to("setup")
+        elif pre.action_target == "config:storage":
+            self._open_storage_modal()
+        elif pre.action_target == "config:network":
+            await self.navigate_to("components", subtab="network")
+        elif pre.action_target == "redundancy":
+            await self.navigate_to("redundancy")
+        else:
+            self.notify(pre.remediation or pre.reason or "No automated remediation available.")
+
+    def _open_storage_modal(self) -> None:
+        cur = (self.run_config.get("approved_storage_targets") or [""])[0]
+
+        async def _on_path(val: str | None) -> None:
+            if not val:
+                return
+            v = val.strip()
+            approved = [str(Path(v).resolve())] if v else []
+            ok, msg, _ = validate_storage_target(v, approved, self.inventory)
+            if ok:
+                self.run_config["approved_storage_targets"] = approved
+                self.run_config["storage_target"] = approved[0]
+                self.notify(f"Approved storage target: {approved[0]}")
+                await self.navigate_to(self.current_section)
+            else:
+                self.notify(f"REJECTED: {msg}", severity="error")
+
+        self.push_screen(
+            TextInputModal("Approve Non-OS Storage Directory", "/mnt/fat_data/scratch", cur),
+            _on_path,
+        )
+
+    def _open_execution_preview(self, title: str, profile_name: str, selected_ids: list[str]) -> None:
+        if not selected_ids:
+            self.notify("Select at least one test first.", severity="warning")
+            return
+        prof = self._current_profile_dict()
+        mandatory_set = set((prof.get("tests") or {}).get("mandatory") or [])
+        readiness_map: dict[str, Any] = {}
+        ready_ids: list[str] = []
+        ready_rows: list[tuple[str, ...]] = []
+        blocked_rows: list[tuple[str, ...]] = []
+        safety_warnings: list[str] = []
+
+        for tid in selected_ids:
+            spec = REGISTRY.get(tid)
+            if not spec:
+                continue
+            pre = resolve_test_readiness(spec, self.env_report, self.inventory, prof, self.run_config)
+            readiness_map[tid] = pre
+            cls_txt = "Mandatory" if tid in mandatory_set else "Optional"
+            dur_txt = self._format_test_duration_cell(spec, prof)
+            if pre.ready:
+                ready_ids.append(tid)
+                ready_rows.append((spec.name, cls_txt, "READY", dur_txt, "-"))
+                safety_warnings.extend(pre.warnings)
+            else:
+                rstate = pre.effective_readiness().value.upper()
+                blocked_rows.append((spec.name, cls_txt, rstate, dur_txt, pre.reason[:55]))
+
+        if any(tid in mandatory_set and not readiness_map[tid].ready for tid in selected_ids if tid in readiness_map):
+            safety_warnings.append("Blocked mandatory tests remain tracked in final coverage and prevent full acceptance.")
+        if self.env_report and self.env_report.environment_type != "bare_metal":
+            safety_warnings.append(f"Running in {self.env_report.environment_type}: results are not bare-metal FAT.")
+
+        est = estimate_inspection_duration(selected_ids, prof, self.run_config, REGISTRY, readiness_map)
+        approved_st = self.run_config.get("approved_storage_targets") or []
+        targets_summary = (
+            f"CPU={self.run_config.get('cpu_scope', 'all')} | "
+            f"Storage={approved_st[0] if approved_st else 'None'} | "
+            f"NetPeer={self.run_config.get('network_peer') or 'None'}"
+        )
+        diff_notes = self._profile_diff_notes()
+        prof_lbl = f"{prof['name']} (Modified: {', '.join(diff_notes)})" if diff_notes else prof["name"]
+
+        preview = {
+            "title": title,
+            "profile_label": prof_lbl,
+            "selected_ids": selected_ids,
+            "ready_ids": ready_ids,
+            "ready_rows": ready_rows,
+            "blocked_rows": blocked_rows,
+            "est_ready_s": est["total_ready_s"],
+            "est_total_s": est["total_selected_s"],
+            "targets_summary": targets_summary,
+            "evidence_root": str(config.results_root()),
+            "safety_warnings": list(dict.fromkeys(safety_warnings)),
+        }
+
+        async def _on_launch(confirmed: bool | None) -> None:
+            if confirmed:
+                # Keep mandatory tests in plan so final coverage tracks them accurately, launch all selected
+                await self._launch_run(
+                    profile_name,
+                    selected_ids,
+                    profile_modified=bool(diff_notes),
+                    profile_modifications=diff_notes,
+                )
+
+        self.push_screen(ExecutionPreviewModal(preview), _on_launch)
+
+    async def _launch_run(
+        self,
+        profile_name: str,
+        selected_tests: list[str] | None,
+        profile_modified: bool = False,
+        profile_modifications: list[str] | None = None,
+    ) -> None:
+        try:
+            run_dir, state, _, _ = create_run_workspace(
+                profile_name,
+                selected_tests=selected_tests,
+                run_config=self.run_config,
+                bmc_cfg=self.bmc_cfg,
+                inventory=self.inventory,
+                env_report=self.env_report,
+                profile_modified=profile_modified,
+                profile_modifications=profile_modifications,
+            )
+            self.active_run_dir = run_dir
+            if self.sync_execution:
+                run_worker_sync(run_dir, bmc_cfg=self.bmc_cfg)
+                self.notify(f"Run {state.run_id} finished.")
+            else:
+                start_background_run(run_dir)
+                self.notify(f"Started detached run {state.run_id}")
+            await self.navigate_to("monitor")
+        except Exception as exc:
+            self.notify(f"Unable to start run: {exc}", severity="error")
+
+    # ------------------------------------------------------------ Events
+    async def on_select_changed(self, event: Select.Changed) -> None:
+        if self._rendering:
+            return
+        sid = event.select.id
+        if sid == "sel-profile" and event.value:
+            val = str(event.value)
+            if val != self.selected_profile:
+                self._load_profile_selection(val, reset_durations=False)
+                await self._render_inspection()
+        elif sid == "sel-cpu-scope" and event.value:
+            self.run_config["cpu_scope"] = str(event.value)
+        elif sid == "sel-mem-pct" and event.value:
+            self.run_config["mem_alloc_pct"] = float(event.value)
+        elif sid == "sel-fio-size" and event.value:
+            self.run_config["fio_size_gb"] = int(event.value)
+        elif sid == "sel-net-iface" and event.value:
+            self.run_config["network_interface"] = str(event.value)
+        elif sid == "sel-net-dir" and event.value:
+            self.run_config["network_direction"] = str(event.value)
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        if bid == "btn-go-setup":
+            await self.navigate_to("setup")
+        elif bid == "btn-go-insp":
+            await self.navigate_to("inspection")
+        elif bid == "btn-go-comp":
+            await self.navigate_to("components")
+        elif bid == "btn-go-rep":
+            await self.navigate_to("reports")
+        elif bid == "btn-go-mon":
+            await self.action_show_monitor()
+        elif bid == "btn-go-overview":
+            await self.navigate_to("overview")
+        elif bid.startswith("invtab-"):
+            await self.navigate_to("inventory_health", subtab=bid.replace("invtab-", "", 1))
+        elif bid.startswith("comptab-"):
+            await self.navigate_to("components", subtab=bid.replace("comptab-", "", 1))
+        elif bid == "btn-refresh-health":
+            await self.action_refresh_data()
+        elif bid == "btn-install-deps":
+            self._handle_install_deps()
+        elif bid == "btn-scan-vendor":
+            res = extract_vendor_packages()
+            self._reload_system_state()
+            await self._render_setup()
+            self.notify(f"Vendor scan: extracted={len(res['extracted'])}, errors={len(res['errors'])}")
+        elif bid == "btn-set-evidence":
+            self.push_screen(
+                TextInputModal("Set Persistent Evidence Directory", "/mnt/usb/serverfat-results", str(config.results_root())),
+                self._on_set_evidence_dir,
+            )
+        elif bid == "btn-cfg-bmc":
+            self.push_screen(BmcConfigModal(self.bmc_cfg), self._on_bmc_cfg)
+        elif bid == "btn-open-storage-modal":
+            self._open_storage_modal()
+        elif bid == "btn-save-net":
+            peer = self.query_one("#in-net-peer", Input).value.strip()
+            self.run_config["network_peer"] = peer or None
+            self.notify(f"Saved network target: iface={self.run_config.get('network_interface')} peer={peer or 'none'}")
+            await self._render_components()
+        elif bid == "btn-comp-toggle":
+            await self._toggle_table_test("comp-table", self.component_selected.setdefault(self.active_component_tab, []))
+        elif bid == "btn-comp-dur":
+            tid = self._current_table_test_id("comp-table")
+            if tid:
+                self._edit_duration_for_test(tid, "components")
+        elif bid == "btn-comp-bulk-dur":
+            sel = self.component_selected.get(self.active_component_tab, [])
+            self._edit_bulk_duration(sel, "components")
+        elif bid == "btn-comp-fix":
+            tid = self._current_table_test_id("comp-table")
+            if tid:
+                await self._fix_readiness_for_test(tid)
+        elif bid == "btn-comp-preview":
+            sel = self.component_selected.get(self.active_component_tab, [])
+            self._open_execution_preview(f"Component: {category_label(self.active_component_tab)}", self.selected_profile, sel)
+        elif bid == "btn-burnin-dur":
+            self._edit_duration_for_test("system_burnin", "stability")
+        elif bid == "btn-burnin-preview":
+            self._open_execution_preview("System Stability Burn-in", self.selected_profile, ["system_burnin"])
+        elif bid == "btn-restore-profile":
+            self._load_profile_selection(self.selected_profile, reset_durations=True)
+            await self._render_inspection()
+            self.notify(f"Restored defaults for profile '{self.selected_profile}'.")
+        elif bid == "btn-insp-toggle":
+            await self._toggle_table_test("insp-table", self.inspection_selected)
+        elif bid == "btn-insp-dur":
+            tid = self._current_table_test_id("insp-table")
+            if tid:
+                self._edit_duration_for_test(tid, "inspection")
+        elif bid == "btn-insp-bulk-dur":
+            self._edit_bulk_duration(self.inspection_selected, "inspection")
+        elif bid == "btn-insp-select-ready":
+            prof = self._current_profile_dict()
+            self.inspection_selected = [
+                s.test_id for s in REGISTRY.values()
+                if resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config).ready
+            ]
+            await self._render_inspection()
+        elif bid == "btn-insp-fix":
+            tid = self._current_table_test_id("insp-table")
+            if tid:
+                await self._fix_readiness_for_test(tid)
+        elif bid == "btn-insp-preview":
+            self._open_execution_preview("Full Inspection", self.selected_profile, list(self.inspection_selected))
+        elif bid == "btn-run-assisted":
+            sel = list(self.query_one("#assisted-select", SelectionList).selected)
+            if not sel:
+                self.notify("Select at least one assisted test.", severity="warning")
+                return
+            outcome = str(self.query_one("#sel-assist-outcome", Select).value)
+            notes = self.query_one("#in-assist-notes", Input).value.strip()
+            confs = dict(self.run_config.get("assisted_confirmations") or {})
+            obs = dict(self.run_config.get("assisted_observations") or {})
+            for tid in sel:
+                confs[tid] = True
+                obs[tid] = {"outcome": outcome, "notes": notes}
+            self.run_config["assisted_confirmations"] = confs
+            self.run_config["assisted_observations"] = obs
+            await self._launch_run("full-fat", sel)
+        elif bid == "btn-stop-run":
+            if self.active_run_dir:
+                stop_run(self.active_run_dir)
+                self.notify("Stop signal sent to active worker.")
+                self._poll_live_monitor()
+        elif bid == "btn-mon-log-mode":
+            modes = ("auto", "worker", "stderr")
+            self._monitor_log_mode = modes[(modes.index(self._monitor_log_mode) + 1) % len(modes)]
+            self.notify(f"Log view: {self._monitor_log_mode}")
+            self._poll_live_monitor()
+        elif bid == "btn-mon-resume":
+            if self.active_run_dir:
+                await self._resume_run_dir(self.active_run_dir)
+        elif bid == "btn-gen-report":
+            for rdir in self._selected_run_dirs()[:1]:
+                out = generate_reports(Path(rdir))
+                self.notify(f"Generated: {out['report_html']}")
+        elif bid == "btn-export-zip":
+            for rdir in self._selected_run_dirs()[:1]:
+                zp = export_run_archive(Path(rdir))
+                self.notify(f"Exported ZIP: {zp}")
+        elif bid == "btn-resume-run":
+            for rdir in self._selected_run_dirs()[:1]:
+                await self._resume_run_dir(Path(rdir))
+        elif bid == "btn-attach-ext":
+            self.push_screen(TextInputModal("Attach External Dell TSR / CSV / SCP File", "/path/to/tsr.zip"), self._on_attach_ext)
+        elif bid == "btn-compare-runs":
+            sel = self._selected_run_dirs()
+            if len(sel) < 2:
+                self.notify("Select at least 2 runs to compare.", severity="warning")
+                return
+            out = compare_runs(sel, config.results_root() / "comparisons")
+            self.notify(f"Comparison report written: {out['html_path']}")
+
+    async def _resume_run_dir(self, run_dir: Path) -> None:
+        try:
+            _, queue, notes = prepare_resume(run_dir, retry_failed=True, retry_blocked=True, confirm_after_reboot=True)
+            self.active_run_dir = run_dir
+            if self.sync_execution:
+                run_worker_sync(self.active_run_dir, test_ids=queue, bmc_cfg=self.bmc_cfg)
+            else:
+                start_background_run(self.active_run_dir, test_ids=queue)
+            self.notify(f"Resumed {len(queue)} test(s). {' '.join(notes)}")
+            await self.navigate_to("monitor")
+        except Exception as exc:
+            self.notify(f"Resume blocked: {exc}", severity="error")
+
+    def _selected_run_dirs(self) -> list[str]:
+        try:
+            return [str(x) for x in self.query_one("#runs-select", SelectionList).selected]
+        except Exception:
+            return []
+
+    def _handle_install_deps(self) -> None:
+        async def _after_confirm(ok: bool | None) -> None:
+            if not ok:
+                return
+            res = install_supported_packages()
+            self._reload_system_state()
+            await self._render_setup()
+            try:
+                log = self.query_one("#log-box", RichLog)
+                log.write(f"Installed APT: {res['apt_packages']} | STREAM built: {res['stream_built']} | Errors: {res['errors']}")
+            except Exception:
+                pass
+            self.notify("Dependency setup finished.")
+
+        self.push_screen(
+            ConfirmModal("Install Missing Supported Dependencies",
+                         "Install missing Ubuntu APT testing tools (--no-install-recommends) and build bundled STREAM?"),
+            _after_confirm,
+        )
+
+    async def _on_set_evidence_dir(self, val: str | None) -> None:
+        if not val:
+            return
+        try:
+            p = config.set_results_root(val)
+            self._reload_system_state()
+            await self._render_setup()
+            self.notify(f"Evidence directory set to {p}")
+        except Exception as exc:
+            self.notify(f"Invalid evidence path: {exc}", severity="error")
+
+    async def _on_bmc_cfg(self, cfg: dict[str, Any] | None) -> None:
+        if cfg is not None:
+            self.bmc_cfg = cfg
+            self._reload_system_state()
+            await self._render_setup()
+
+    def _on_attach_ext(self, path_str: str | None) -> None:
+        if not path_str:
+            return
+        sel = self._selected_run_dirs()
+        if not sel:
+            self.notify("Select a run first.", severity="warning")
+            return
+        run_dir = Path(sel[0])
+        try:
+            kind = "hw_inventory_csv" if path_str.lower().endswith(".csv") else ("scp" if path_str.lower().endswith(".xml") else "tsr")
+            meta = attach_external_evidence(run_dir, path_str, kind)
+            raw = read_json(run_dir / "run-state.json")
+            st = RunState.from_dict(raw)
+            st.external_evidence.append(meta)
+            from app.util import write_json
+            write_json(run_dir / "run-state.json", st.to_dict())
+            generate_reports(run_dir, state=st)
+            self.notify(f"Attached {meta['original_name']} ({meta['kind']})")
+        except Exception as exc:
+            self.notify(f"Attach failed: {exc}", severity="error")

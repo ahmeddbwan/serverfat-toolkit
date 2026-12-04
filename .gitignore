@@ -1,0 +1,55 @@
+# Byte-compiled / Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local secrets, credentials & machine-specific settings
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*id_rsa*
+*id_ed25519*
+settings.json
+
+# Test outputs, evidence, logs, vendor captures & release archives
+results/
+dist/
+fleet-comparison/
+*.zip
+*.tar.gz
+*.tgz
+*.sha256
+*.log
+*.tsr
+*.scp
+
+# Offline bundles & proprietary vendor packages (keep vendor README)
+packages/wheels/*
+!packages/wheels/.gitkeep
+packages/apt/*
+!packages/apt/.gitkeep
+packages/vendor/*
+!packages/vendor/README.md
+
+# Compiled local binaries
+third_party/stream/stream
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+

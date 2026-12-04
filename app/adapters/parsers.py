@@ -1,0 +1,876 @@
+"""Pure, defensive parsers for Linux hardware discovery and benchmark outputs.
+
+Every parser returns normalized dictionaries with `None` for missing/unavailable
+values — never invented defaults.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from app.models import Provenance
+
+_NA_VALUES = {"", "not specified", "to be filled by o.e.m.", "unknown", "none", "n/a", "<bad index>"}
+
+
+def _clean_dmi(val: str | None) -> str | None:
+    if val is None:
+        return None
+    s = val.strip()
+    if s.lower() in _NA_VALUES:
+        return None
+    return s
+
+
+def parse_dmidecode(text: str) -> dict[str, Any]:
+    """Parse full `dmidecode` output into identity, BIOS, DIMMs, PCI slots, and PSUs."""
+    bios: dict[str, Any] = {}
+    system: dict[str, Any] = {}
+    baseboard: dict[str, Any] = {}
+    memory_arrays: list[dict[str, Any]] = []
+    dimms: list[dict[str, Any]] = []
+    pci_slots: list[dict[str, Any]] = []
+    psus: list[dict[str, Any]] = []
+
+    blocks = re.split(r"\n(?=Handle 0x)", text)
+    for block in blocks:
+        m = re.match(r"Handle\s+0x[0-9A-Fa-f]+,\s+DMI\s+type\s+(\d+),\s+\d+\s+bytes\s*\n([^\n]+)", block)
+        if not m:
+            continue
+        dmi_type = int(m.group(1))
+        fields: dict[str, str] = {}
+        for line in block.splitlines()[2:]:
+            if ":" in line and not line.startswith("\t\t"):
+                k, v = line.split(":", 1)
+                fields[k.strip()] = v.strip()
+
+        if dmi_type == 0:  # BIOS Information
+            bios = {
+                "vendor": _clean_dmi(fields.get("Vendor")),
+                "version": _clean_dmi(fields.get("Version")),
+                "release_date": _clean_dmi(fields.get("Release Date")),
+                "firmware_revision": _clean_dmi(fields.get("BIOS Revision")),
+                "provenance": Provenance.FIRMWARE.value,
+            }
+        elif dmi_type == 1:  # System Information
+            serial = _clean_dmi(fields.get("Serial Number"))
+            system = {
+                "manufacturer": _clean_dmi(fields.get("Manufacturer")),
+                "model": _clean_dmi(fields.get("Product Name")),
+                "version": _clean_dmi(fields.get("Version")),
+                "serial_number": serial,
+                "service_tag": serial,
+                "uuid": _clean_dmi(fields.get("UUID")),
+                "sku": _clean_dmi(fields.get("SKU Number")),
+                "family": _clean_dmi(fields.get("Family")),
+                "provenance": Provenance.FIRMWARE.value,
+            }
+        elif dmi_type == 2:  # Base Board
+            baseboard = {
+                "manufacturer": _clean_dmi(fields.get("Manufacturer")),
+                "product": _clean_dmi(fields.get("Product Name")),
+                "version": _clean_dmi(fields.get("Version")),
+                "serial_number": _clean_dmi(fields.get("Serial Number")),
+                "provenance": Provenance.FIRMWARE.value,
+            }
+        elif dmi_type == 16:  # Physical Memory Array
+            memory_arrays.append({
+                "location": _clean_dmi(fields.get("Location")),
+                "ecc": _clean_dmi(fields.get("Error Correction Type")),
+                "max_capacity": _clean_dmi(fields.get("Maximum Capacity")),
+                "num_slots": _int_or_none(fields.get("Number Of Devices")),
+            })
+        elif dmi_type == 17:  # Memory Device
+            size_str = fields.get("Size", "")
+            size_mb = _parse_dmi_size_mb(size_str)
+            locator = _clean_dmi(fields.get("Locator")) or ""
+            bank = _clean_dmi(fields.get("Bank Locator")) or ""
+            sock, chan = _infer_dimm_socket_channel(locator, bank)
+            dimms.append({
+                "locator": locator or None,
+                "bank_locator": bank or None,
+                "populated": size_mb is not None and size_mb > 0,
+                "size_mb": size_mb,
+                "type": _clean_dmi(fields.get("Type")),
+                "manufacturer": _clean_dmi(fields.get("Manufacturer")),
+                "part_number": _clean_dmi(fields.get("Part Number")),
+                "serial_number": _clean_dmi(fields.get("Serial Number")),
+                "rank": _int_or_none(fields.get("Rank")),
+                "rated_speed_mts": _parse_mts(fields.get("Speed")),
+                "configured_speed_mts": _parse_mts(fields.get("Configured Memory Speed") or fields.get("Configured Clock Speed")),
+                "inferred_socket": sock,
+                "inferred_channel": chan,
+                "provenance": Provenance.FIRMWARE.value,
+            })
+        elif dmi_type == 9:  # System Slots
+            pci_slots.append({
+                "designation": _clean_dmi(fields.get("Designation")),
+                "type": _clean_dmi(fields.get("Type")),
+                "usage": _clean_dmi(fields.get("Current Usage")),
+                "bus_address": _clean_dmi(fields.get("Bus Address")),
+                "provenance": Provenance.FIRMWARE.value,
+            })
+        elif dmi_type == 39:  # System Power Supply
+            watts = None
+            m_w = re.search(r"(\d+)\s*W", fields.get("Max Power Capacity", ""), re.I)
+            if m_w:
+                watts = int(m_w.group(1))
+            psus.append({
+                "name": _clean_dmi(fields.get("Name")) or _clean_dmi(fields.get("Location")),
+                "manufacturer": _clean_dmi(fields.get("Manufacturer")),
+                "model": _clean_dmi(fields.get("Model Part Number")),
+                "serial_number": _clean_dmi(fields.get("Serial Number")),
+                "max_watts": watts,
+                "status": _clean_dmi(fields.get("Status")),
+                "plugged": _clean_dmi(fields.get("Plugged")),
+                "present": _clean_dmi(fields.get("Present")),
+                "provenance": Provenance.FIRMWARE.value,
+            })
+
+    return {
+        "system": system,
+        "bios": bios,
+        "baseboard": baseboard,
+        "memory_arrays": memory_arrays,
+        "dimms": dimms,
+        "pci_slots": pci_slots,
+        "psus": psus,
+    }
+
+
+def _int_or_none(v: str | None) -> int | None:
+    if not v:
+        return None
+    m = re.search(r"(\d+)", v)
+    return int(m.group(1)) if m else None
+
+
+def _parse_dmi_size_mb(size_str: str) -> int | None:
+    s = size_str.strip().lower()
+    if not s or "no module" in s or s == "0":
+        return 0
+    m = re.match(r"(\d+)\s*(kb|mb|gb|tb)", s)
+    if not m:
+        return None
+    num = int(m.group(1))
+    unit = m.group(2)
+    if unit == "gb":
+        return num * 1024
+    if unit == "tb":
+        return num * 1024 * 1024
+    if unit == "mb":
+        return num
+    if unit == "kb":
+        return max(1, num // 1024)
+    return None
+
+
+def _parse_mts(val: str | None) -> int | None:
+    if not val:
+        return None
+    m = re.search(r"(\d+)\s*(?:MT/s|MHz)", val, re.I)
+    return int(m.group(1)) if m else None
+
+
+def _infer_dimm_socket_channel(locator: str, bank: str) -> tuple[int | None, str | None]:
+    # Dell R760 uses A1..A16 (CPU1) and B1..B16 (CPU2), or DIMM_A1 / CPU1_DIMM_A1
+    m = re.match(r"^(?:DIMM[_\s-]*)?([AB])(\d+)$", locator.strip(), re.I)
+    if m:
+        sock = 0 if m.group(1).upper() == "A" else 1
+        return sock, m.group(1).upper() + m.group(2)
+    m_cpu = re.search(r"(?:CPU|SOCKET|NODE|P)\s*(\d+).*?([A-H]\d+|[A-H])", f"{bank} {locator}", re.I)
+    if m_cpu:
+        idx = int(m_cpu.group(1))
+        return (idx - 1 if idx >= 1 and "CPU" in f"{bank} {locator}".upper() else idx), m_cpu.group(2).upper()
+    return None, None
+
+
+def parse_lscpu(json_text: str) -> dict[str, Any]:
+    """Parse `lscpu -J` JSON output."""
+    try:
+        raw = json.loads(json_text)
+    except ValueError:
+        return {}
+    kv: dict[str, str] = {}
+    for entry in raw.get("lscpu", []):
+        k = str(entry.get("field", "")).rstrip(":").strip()
+        v = str(entry.get("data", "")).strip()
+        if k:
+            kv[k] = v
+
+    sockets = _int_or_none(kv.get("Socket(s)")) or 1
+    cores_per_socket = _int_or_none(kv.get("Core(s) per socket"))
+    threads_per_core = _int_or_none(kv.get("Thread(s) per core")) or 1
+    logical = _int_or_none(kv.get("CPU(s)"))
+    physical = (sockets * cores_per_socket) if (sockets and cores_per_socket) else None
+
+    numa_nodes: dict[str, str] = {}
+    for k, v in kv.items():
+        m = re.match(r"NUMA node(\d+) CPU\(s\)", k)
+        if m:
+            numa_nodes[m.group(1)] = v
+
+    flags = kv.get("Flags", "").split()
+    interesting_flags = [f for f in ("avx2", "avx512f", "avx512_vnni", "amx_bf16", "amx_tile",
+                                    "aes", "sha_ni", "vmx", "svm") if f in flags]
+    caches = {k: kv[k] for k in ("L1d cache", "L1i cache", "L2 cache", "L3 cache") if k in kv}
+
+    return {
+        "architecture": kv.get("Architecture"),
+        "vendor_id": kv.get("Vendor ID"),
+        "model_name": kv.get("Model name"),
+        "sockets": sockets,
+        "cores_per_socket": cores_per_socket,
+        "threads_per_core": threads_per_core,
+        "physical_cores": physical,
+        "logical_cpus": logical,
+        "hyperthreading_enabled": (threads_per_core > 1) if threads_per_core else None,
+        "virtualization": kv.get("Virtualization"),
+        "hypervisor_vendor": kv.get("Hypervisor vendor"),
+        "cpu_mhz": _float_or_none(kv.get("CPU MHz")),
+        "cpu_max_mhz": _float_or_none(kv.get("CPU max MHz")),
+        "cpu_min_mhz": _float_or_none(kv.get("CPU min MHz")),
+        "numa_node_count": _int_or_none(kv.get("NUMA node(s)")) or len(numa_nodes) or 1,
+        "numa_nodes": numa_nodes,
+        "caches": caches,
+        "instruction_sets": interesting_flags,
+        "all_flags_count": len(flags),
+        "provenance": Provenance.OS.value,
+    }
+
+
+def _float_or_none(v: str | None) -> float | None:
+    if not v:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)", str(v))
+    return float(m.group(1)) if m else None
+
+
+def parse_lspci_vvv(text: str) -> list[dict[str, Any]]:
+    """Parse `lspci -vvv` output into PCIe device records with link cap/sta & AER."""
+    devices: list[dict[str, Any]] = []
+    blocks = re.split(r"\n(?=[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]|[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])", text.strip())
+    for blk in blocks:
+        lines = blk.splitlines()
+        if not lines:
+            continue
+        hdr = re.match(r"^((?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])\s+([^:]+):\s*(.+)$", lines[0].strip())
+        if not hdr:
+            continue
+        bdf, dev_class, name = hdr.group(1), hdr.group(2).strip(), hdr.group(3).strip()
+        slot = None
+        numa_node = None
+        driver = None
+        lnkcap_speed = None
+        lnkcap_width = None
+        lnksta_speed = None
+        lnksta_width = None
+        aer_ce = None
+        aer_ue = None
+        is_pcie = False
+
+        for line in lines[1:]:
+            s = line.strip()
+            if "Express (" in s:
+                is_pcie = True
+            if s.startswith("Physical Slot:"):
+                slot = s.split(":", 1)[1].strip()
+            elif s.startswith("NUMA node:"):
+                numa_node = _int_or_none(s.split(":", 1)[1])
+            elif s.startswith("Kernel driver in use:"):
+                driver = s.split(":", 1)[1].strip()
+            elif s.startswith("LnkCap:"):
+                is_pcie = True
+                ms = re.search(r"Speed\s+([0-9.]+GT/s)", s)
+                mw = re.search(r"Width\s+(x\d+)", s)
+                if ms:
+                    lnkcap_speed = ms.group(1)
+                if mw:
+                    lnkcap_width = mw.group(1)
+            elif s.startswith("LnkSta:"):
+                ms = re.search(r"Speed\s+([0-9.]+GT/s)", s)
+                mw = re.search(r"Width\s+(x\d+)", s)
+                if ms:
+                    lnksta_speed = ms.group(1)
+                if mw:
+                    lnksta_width = mw.group(1)
+            elif s.startswith("CESta:"):
+                aer_ce = s.split(":", 1)[1].strip()
+            elif s.startswith("UESta:"):
+                aer_ue = s.split(":", 1)[1].strip()
+
+        devices.append({
+            "bdf": bdf,
+            "class": dev_class,
+            "name": name,
+            "is_pcie": is_pcie,
+            "physical_slot": slot,
+            "numa_node": numa_node,
+            "driver": driver,
+            "max_link_speed": lnkcap_speed,
+            "max_link_width": lnkcap_width,
+            "cur_link_speed": lnksta_speed,
+            "cur_link_width": lnksta_width,
+            "aer_cesta": aer_ce,
+            "aer_uesta": aer_ue,
+            "provenance": Provenance.DETECTED.value,
+        })
+    return devices
+
+
+def parse_lsblk(json_text: str) -> dict[str, Any]:
+    """Parse `lsblk -J -b -o ...` into disks, partitions, and flat device index."""
+    try:
+        raw = json.loads(json_text)
+    except ValueError:
+        return {"blockdevices": [], "flat": {}}
+
+    flat: dict[str, dict[str, Any]] = {}
+
+    def _walk(node: dict[str, Any], parent_name: str | None) -> dict[str, Any]:
+        name = node.get("name", "")
+        mps = node.get("mountpoints")
+        if mps is None:
+            mp = node.get("mountpoint")
+            mps = [mp] if mp else []
+        mps = [m for m in mps if m]
+        rec = {
+            "name": name,
+            "path": node.get("path") or (f"/dev/{name}" if name else ""),
+            "kname": node.get("kname") or name,
+            "pkname": node.get("pkname") or parent_name,
+            "type": node.get("type"),
+            "size_bytes": int(node["size"]) if node.get("size") is not None else None,
+            "model": _clean_dmi(node.get("model")),
+            "serial": _clean_dmi(node.get("serial")),
+            "vendor": _clean_dmi(node.get("vendor")),
+            "tran": node.get("tran"),
+            "rota": bool(node.get("rota")) if node.get("rota") is not None else None,
+            "fstype": node.get("fstype"),
+            "uuid": node.get("uuid"),
+            "mountpoints": mps,
+            "children": [],
+        }
+        flat[name] = rec
+        for ch in node.get("children") or []:
+            rec["children"].append(_walk(ch, name))
+        return rec
+
+    tree = [_walk(n, None) for n in raw.get("blockdevices", [])]
+    return {"blockdevices": tree, "flat": flat}
+
+
+def parse_smartctl_json(json_text: str) -> dict[str, Any]:
+    """Parse `smartctl -a -j` JSON output for SATA/SAS/NVMe devices."""
+    try:
+        d = json.loads(json_text)
+    except ValueError:
+        return {}
+    smart_status = d.get("smart_status", {})
+    passed = smart_status.get("passed")
+    temp = (d.get("temperature") or {}).get("current")
+    poh = (d.get("power_on_time") or {}).get("hours")
+    nvme_log = d.get("nvme_smart_health_information_log") or {}
+    wear_pct = nvme_log.get("percentage_used")
+    media_errors = nvme_log.get("media_errors")
+    critical_warning = nvme_log.get("critical_warning")
+
+    attrs: dict[int, int] = {}
+    for a in (d.get("ata_smart_attributes") or {}).get("table") or []:
+        if "id" in a and "raw" in a:
+            attrs[int(a["id"])] = int((a["raw"] or {}).get("value", 0))
+        if a.get("name") in ("Wear_Leveling_Count", "Media_Wearout_Indicator", "Percent_Lifetime_Remain") and wear_pct is None:
+            wear_pct = 100 - int(a.get("value", 100)) if a.get("value") is not None else None
+
+    reallocated = attrs.get(5)
+    pending = attrs.get(197)
+    offline_unc = attrs.get(198)
+
+    scsi_err = d.get("scsi_grown_defect_list")
+    return {
+        "model": d.get("model_name"),
+        "serial": d.get("serial_number"),
+        "protocol": (d.get("device") or {}).get("protocol"),
+        "smart_passed": passed,
+        "temperature_c": temp if temp is not None else nvme_log.get("temperature"),
+        "power_on_hours": poh if poh is not None else nvme_log.get("power_on_hours"),
+        "wear_pct": wear_pct,
+        "media_errors": media_errors,
+        "critical_warning": critical_warning,
+        "reallocated_sectors": reallocated,
+        "pending_sectors": pending,
+        "uncorrectable_sectors": offline_unc,
+        "scsi_grown_defects": scsi_err,
+        "predictive_failure": (passed is False) or bool(critical_warning),
+    }
+
+
+def parse_nvme_smart(text: str) -> dict[str, Any]:
+    """Parse `nvme smart-log -o json` or text output."""
+    try:
+        d = json.loads(text)
+        temp_val = d.get("temperature")
+        if isinstance(temp_val, (int, float)) and temp_val > 200:
+            # nvme-cli JSON reports Kelvin unless converted
+            temp_c = round(float(temp_val) - 273.15, 1)
+        else:
+            temp_c = temp_val
+        return {
+            "critical_warning": d.get("critical_warning", 0),
+            "temperature_c": temp_c,
+            "available_spare": d.get("avail_spare"),
+            "percentage_used": d.get("percentage_used"),
+            "media_errors": d.get("media_errors", 0),
+            "num_err_log_entries": d.get("num_err_log_entries", 0),
+            "power_on_hours": d.get("power_on_hours"),
+        }
+    except ValueError:
+        out: dict[str, Any] = {}
+        for line in text.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                lk = k.strip().lower()
+                if "critical_warning" in lk:
+                    out["critical_warning"] = _int_or_none(v)
+                elif "temperature" in lk and "sensor" not in lk:
+                    m = re.search(r"(-?\d+(?:\.\d+)?)\s*C", v, re.I)
+                    out["temperature_c"] = float(m.group(1)) if m else _float_or_none(v)
+                elif "percentage used" in lk:
+                    out["percentage_used"] = _int_or_none(v)
+                elif "media_errors" in lk or "media and data integrity errors" in lk:
+                    out["media_errors"] = _int_or_none(v)
+                elif "num_err_log_entries" in lk:
+                    out["num_err_log_entries"] = _int_or_none(v)
+        return out
+
+
+def parse_ip_addr_json(json_text: str) -> list[dict[str, Any]]:
+    try:
+        raw = json.loads(json_text)
+    except ValueError:
+        return []
+    out = []
+    for iface in raw:
+        addrs = []
+        for ai in iface.get("addr_info", []):
+            addrs.append({
+                "family": ai.get("family"),
+                "local": ai.get("local"),
+                "prefixlen": ai.get("prefixlen"),
+            })
+        out.append({
+            "ifname": iface.get("ifname"),
+            "operstate": iface.get("operstate"),
+            "mtu": iface.get("mtu"),
+            "mac": iface.get("address"),
+            "link_type": iface.get("link_type"),
+            "flags": iface.get("flags", []),
+            "addrs": addrs,
+        })
+    return out
+
+
+def parse_ethtool(info_text: str, driver_text: str = "", permaddr_text: str = "",
+                  stats_text: str = "", module_text: str = "") -> dict[str, Any]:
+    speed = None
+    duplex = None
+    link_detected = None
+    supported_speeds: list[str] = []
+    in_supported = False
+    for line in info_text.splitlines():
+        s = line.strip()
+        if s.startswith("Supported link modes:"):
+            in_supported = True
+            supported_speeds.extend(re.findall(r"\d+(?:base\S+)", s))
+        elif in_supported and ":" not in s:
+            supported_speeds.extend(re.findall(r"\d+(?:base\S+)", s))
+        else:
+            in_supported = False
+        if s.startswith("Speed:"):
+            val = s.split(":", 1)[1].strip()
+            if val and "Unknown" not in val:
+                speed = val
+        elif s.startswith("Duplex:"):
+            duplex = s.split(":", 1)[1].strip()
+        elif s.startswith("Link detected:"):
+            link_detected = s.split(":", 1)[1].strip().lower() == "yes"
+
+    driver = fw = bus_info = None
+    for line in driver_text.splitlines():
+        if line.startswith("driver:"):
+            driver = line.split(":", 1)[1].strip()
+        elif line.startswith("firmware-version:"):
+            fw = line.split(":", 1)[1].strip()
+        elif line.startswith("bus-info:"):
+            bus_info = line.split(":", 1)[1].strip()
+
+    perm_mac = None
+    m_mac = re.search(r"Permanent address:\s*([0-9a-fA-F:]+)", permaddr_text)
+    if m_mac:
+        perm_mac = m_mac.group(1)
+
+    counters: dict[str, int] = {}
+    for line in stats_text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            kl = k.strip()
+            if any(tok in kl.lower() for tok in ("err", "drop", "crc", "fcs", "miss", "fifo", "carrier", "collision")):
+                try:
+                    counters[kl] = int(v.strip())
+                except ValueError:
+                    pass
+
+    transceiver: dict[str, str] = {}
+    for line in module_text.splitlines():
+        for key in ("Identifier", "Vendor name", "Vendor PN", "Vendor SN", "Laser wavelength", "Module temperature"):
+            if line.strip().startswith(key + ":"):
+                transceiver[key] = line.split(":", 1)[1].strip()
+
+    return {
+        "speed": speed,
+        "speed_mbps": _parse_ethtool_speed_mbps(speed),
+        "duplex": duplex,
+        "link_detected": link_detected,
+        "supported_modes": supported_speeds,
+        "driver": driver,
+        "firmware_version": fw,
+        "bus_info": bus_info,
+        "permanent_mac": perm_mac,
+        "error_counters": counters,
+        "transceiver": transceiver,
+    }
+
+
+def _parse_ethtool_speed_mbps(speed: str | None) -> int | None:
+    if not speed:
+        return None
+    m = re.match(r"(\d+)\s*([GMK]?)b/s", speed, re.I)
+    if not m:
+        return None
+    val = int(m.group(1))
+    unit = m.group(2).upper()
+    if unit == "G":
+        return val * 1000
+    if unit == "M":
+        return val
+    return val
+
+
+def parse_sensors_json(json_text: str) -> dict[str, Any]:
+    """Parse `sensors -j` JSON keeping hardware-reported max/crit thresholds."""
+    try:
+        raw = json.loads(json_text)
+    except ValueError:
+        return {"temperatures": [], "fans": [], "power": []}
+    temps = []
+    fans = []
+    power = []
+    for chip, body in raw.items():
+        if not isinstance(body, dict):
+            continue
+        for feat, vals in body.items():
+            if not isinstance(vals, dict):
+                continue
+            for k, v in vals.items():
+                if not isinstance(v, (int, float)):
+                    continue
+                if re.match(r"temp\d+_input", k):
+                    prefix = k.rsplit("_", 1)[0]
+                    temps.append({
+                        "chip": chip,
+                        "label": feat,
+                        "temp_c": float(v),
+                        "max_c": vals.get(f"{prefix}_max"),
+                        "crit_c": vals.get(f"{prefix}_crit"),
+                    })
+                elif re.match(r"fan\d+_input", k):
+                    fans.append({"chip": chip, "label": feat, "rpm": float(v)})
+                elif re.match(r"power\d+_(?:input|average)", k):
+                    # lm-sensors reports power in Watts in -j mode
+                    power.append({"chip": chip, "label": feat, "watts": float(v)})
+    return {"temperatures": temps, "fans": fans, "power": power}
+
+
+def parse_ipmitool_sdr(text: str) -> dict[str, Any]:
+    temps = []
+    fans = []
+    psus = []
+    power = []
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 3:
+            continue
+        name, val, status = parts[0], parts[1], parts[2]
+        lname = name.lower()
+        if "degrees c" in val.lower():
+            m = re.search(r"(-?\d+(?:\.\d+)?)", val)
+            temps.append({"label": name, "temp_c": float(m.group(1)) if m else None, "status": status})
+        elif "rpm" in val.lower():
+            m = re.search(r"(\d+(?:\.\d+)?)", val)
+            fans.append({"label": name, "rpm": float(m.group(1)) if m else None, "status": status})
+        elif "watts" in val.lower() or "pwr" in lname:
+            m = re.search(r"(\d+(?:\.\d+)?)\s*watts", val, re.I)
+            if m:
+                power.append({"label": name, "watts": float(m.group(1)), "status": status})
+        elif lname.startswith("ps") or "power supply" in lname or "status" in lname and "ps" in lname:
+            psus.append({"name": name, "reading": val, "status": status})
+    return {"temperatures": temps, "fans": fans, "psus": psus, "power": power}
+
+
+def parse_ipmitool_sel(text: str) -> dict[str, Any]:
+    entries = [line.strip() for line in text.splitlines() if "|" in line]
+    critical = [
+        e for e in entries
+        if any(tok in e.lower() for tok in ("uncorrectable", "critical", "fatal", "non-recoverable",
+                                            "overtemp", "failure", "predictive", "redundancy lost"))
+    ]
+    return {"count": len(entries), "critical": critical, "entries": entries[-50:]}
+
+
+def parse_dmesg_hardware_errors(text: str) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    rules = (
+        ("mce", ("mce:", "machine check", "hardware error")),
+        ("ecc", ("edac", "ecc", "memory error")),
+        ("pcie_aer", ("pcie bus error", "aer:", "uncorrectable error", "fatal error")),
+        ("storage_io", ("i/o error", "blk_update_request", "nvme", "medium error", "critical medium error")),
+        ("thermal", ("temperature above threshold", "cpu clock throttled", "thermal throttling", "overtemp")),
+        ("link", ("link is down", "nic link is down")),
+        ("oom", ("out of memory", "killed process")),
+    )
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        for cat, needles in rules:
+            if any(n in low for n in needles):
+                # Avoid matching benign info lines for nvme probe
+                if cat == "storage_io" and "nvme" in low and not any(e in low for e in ("error", "timeout", "reset", "fail", "abort")):
+                    continue
+                out.append({"category": cat, "line": s})
+                break
+    return out
+
+
+# ------------------------------------------------------------ benchmark parsers
+
+def parse_sysbench_cpu(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for pat, key in (
+        (r"Number of threads:\s*(\d+)", "threads"),
+        (r"events per second:\s*([0-9.]+)", "events_per_second"),
+        (r"total time:\s*([0-9.]+)s", "total_time_s"),
+        (r"total number of events:\s*(\d+)", "total_events"),
+        (r"avg:\s*([0-9.]+)", "latency_avg_ms"),
+        (r"95th percentile:\s*([0-9.]+)", "latency_p95_ms"),
+        (r"max:\s*([0-9.]+)", "latency_max_ms"),
+    ):
+        m = re.search(pat, text)
+        if m:
+            val = m.group(1)
+            out[key] = int(val) if key in ("threads", "total_events") else float(val)
+    return out
+
+
+def parse_stress_ng(text: str) -> dict[str, Any]:
+    bogo_ops = None
+    bogo_ops_s = None
+    for line in text.splitlines():
+        if "stress-ng:" in line and ("cpu " in line or "vm " in line or "matrix" in line):
+            nums = re.findall(r"(\d+(?:\.\d+)?)", line.split("]", 1)[-1])
+            if len(nums) >= 5:
+                try:
+                    bogo_ops = float(nums[0])
+                    bogo_ops_s = float(nums[-2])
+                except ValueError:
+                    pass
+    verified_ok = "successful run completed" in text.lower() or "pass" in text.lower()
+    errors = len(re.findall(r"(?i)\b(?:fail|error|mismatch)\b", text))
+    return {
+        "bogo_ops": bogo_ops,
+        "bogo_ops_per_s": bogo_ops_s,
+        "completed_clean": verified_ok and errors == 0,
+        "error_mentions": errors,
+    }
+
+
+def parse_memtester(text: str) -> dict[str, Any]:
+    results: dict[str, str] = {}
+    tested_mb = None
+    m_mb = re.search(r"got\s+(\d+)MB", text)
+    if m_mb:
+        tested_mb = int(m_mb.group(1))
+    for line in text.splitlines():
+        m = re.match(r"^\s*([A-Za-z0-9 \-]+?)\s*:\s*(ok|FAILURE.*)", line)
+        if m:
+            results[m.group(1).strip()] = m.group(2).strip()
+    failures = [k for k, v in results.items() if v != "ok"]
+    return {
+        "tested_mb": tested_mb,
+        "subtests": results,
+        "subtests_passed": len([v for v in results.values() if v == "ok"]),
+        "failures": failures,
+        "passed": bool(results) and not failures,
+    }
+
+
+def parse_stream(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for kernel in ("Copy", "Scale", "Add", "Triad"):
+        m = re.search(rf"^{kernel}:\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)", text, re.M)
+        if m:
+            out[f"{kernel.lower()}_mb_s"] = float(m.group(1))
+    m_th = re.search(r"Number of Threads requested\s*=\s*(\d+)", text)
+    if m_th:
+        out["threads"] = int(m_th.group(1))
+    m_mem = re.search(r"Total memory required\s*=\s*([0-9.]+)\s*MiB", text)
+    if m_mem:
+        out["total_mib"] = float(m_mem.group(1))
+    out["validated"] = "solution validates" in text.lower() and "failed" not in text.lower()
+    return out
+
+
+def parse_mlc(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    m_lat = re.search(r"(?is)(?:each iteration took|idle latencies).*?\n\s*0\s+([0-9.]+)", text)
+    if m_lat:
+        out["idle_latency_ns"] = float(m_lat.group(1))
+    m_bw = re.search(r"ALL Reads\s*:\s*([0-9.]+)", text)
+    if m_bw:
+        out["all_reads_mb_s"] = float(m_bw.group(1))
+    m_tri = re.search(r"3:1 Reads-Writes\s*:\s*([0-9.]+)", text)
+    if m_tri:
+        out["rw_3_1_mb_s"] = float(m_tri.group(1))
+    return out
+
+
+def parse_fio_json(json_text: str) -> dict[str, Any]:
+    if not json_text:
+        return {}
+    try:
+        d = json.loads(json_text)
+    except ValueError:
+        idx = json_text.find("{")
+        if idx < 0:
+            return {}
+        try:
+            d = json.loads(json_text[idx:])
+        except ValueError:
+            return {}
+    jobs = d.get("jobs") or []
+    if not jobs:
+        return {}
+    read_iops = sum(j.get("read", {}).get("iops", 0.0) for j in jobs)
+    write_iops = sum(j.get("write", {}).get("iops", 0.0) for j in jobs)
+    read_bw_kib = sum(j.get("read", {}).get("bw", 0.0) for j in jobs)
+    write_bw_kib = sum(j.get("write", {}).get("bw", 0.0) for j in jobs)
+
+    def _lat_ms(side: str, field: str, pct: str | None = None) -> float | None:
+        vals = []
+        for j in jobs:
+            s = j.get(side, {})
+            if s.get("io_bytes", 0) == 0:
+                continue
+            clat = s.get("clat_ns", {})
+            if pct:
+                p = (clat.get("percentile") or {}).get(pct)
+                if p is not None:
+                    vals.append(float(p) / 1e6)
+            elif clat.get(field) is not None:
+                vals.append(float(clat[field]) / 1e6)
+        return round(sum(vals) / len(vals), 3) if vals else None
+
+    errors = sum(int(j.get("error", 0)) for j in jobs)
+    return {
+        "read_iops": round(read_iops, 1),
+        "write_iops": round(write_iops, 1),
+        "total_iops": round(read_iops + write_iops, 1),
+        "read_mb_s": round(read_bw_kib * 1024 / 1e6, 2),
+        "write_mb_s": round(write_bw_kib * 1024 / 1e6, 2),
+        "total_mb_s": round((read_bw_kib + write_bw_kib) * 1024 / 1e6, 2),
+        "read_lat_avg_ms": _lat_ms("read", "mean"),
+        "read_lat_p95_ms": _lat_ms("read", "", "95.000000"),
+        "read_lat_p99_ms": _lat_ms("read", "", "99.000000"),
+        "write_lat_avg_ms": _lat_ms("write", "mean"),
+        "write_lat_p95_ms": _lat_ms("write", "", "95.000000"),
+        "write_lat_p99_ms": _lat_ms("write", "", "99.000000"),
+        "io_errors": errors,
+        "job_count": len(jobs),
+    }
+
+
+def parse_iperf3_json(json_text: str) -> dict[str, Any]:
+    if not json_text:
+        return {}
+    try:
+        d = json.loads(json_text)
+    except ValueError:
+        idx = json_text.find("{")
+        if idx < 0:
+            return {}
+        try:
+            d = json.loads(json_text[idx:])
+        except ValueError:
+            return {}
+    if d.get("error"):
+        return {"error": d["error"]}
+    end = d.get("end") or {}
+    if "sum" in end and not end.get("sum_sent"):
+        # UDP mode
+        s = end["sum"]
+        return {
+            "protocol": "UDP",
+            "gbps": round(float(s.get("bits_per_second", 0.0)) / 1e9, 3),
+            "jitter_ms": round(float(s.get("jitter_ms", 0.0)), 3),
+            "lost_packets": int(s.get("lost_packets", 0)),
+            "packets": int(s.get("packets", 0)),
+            "packet_loss_pct": round(float(s.get("lost_percent", 0.0)), 4),
+        }
+    sent = end.get("sum_sent") or {}
+    recv = end.get("sum_received") or {}
+    bidir_rx = end.get("sum_received_bidir") or {}
+    out: dict[str, Any] = {
+        "protocol": "TCP",
+        "tx_gbps": round(float(sent.get("bits_per_second", 0.0)) / 1e9, 3),
+        "rx_gbps": round(float(recv.get("bits_per_second", 0.0)) / 1e9, 3),
+        "retransmits": int(sent.get("retransmits", 0)),
+        "duration_s": round(float(sent.get("seconds", 0.0)), 2),
+    }
+    if bidir_rx:
+        out["bidir_rx_gbps"] = round(float(bidir_rx.get("bits_per_second", 0.0)) / 1e9, 3)
+    out["gbps"] = out["rx_gbps"] or out["tx_gbps"]
+    return out
+
+
+def parse_perftest(text: str) -> dict[str, Any]:
+    """Parse `ib_write_bw` summary output."""
+    m = re.search(r"^\s*\d+\s+\d+\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)", text, re.M)
+    if not m:
+        return {}
+    return {
+        "bw_peak_mb_s": float(m.group(1)),
+        "bw_avg_mb_s": float(m.group(2)),
+        "msg_rate_mpps": float(m.group(3)),
+    }
+
+
+def parse_turbostat(text: str) -> dict[str, Any]:
+    lines = [l for l in text.splitlines() if l.strip()]
+    if len(lines) < 2:
+        return {}
+    headers = lines[0].split()
+    values = lines[-1].split()
+    if len(headers) != len(values):
+        return {}
+    row = dict(zip(headers, values))
+    out: dict[str, Any] = {}
+    for k in ("Avg_MHz", "Busy%", "Bzy_MHz", "PkgTmp", "PkgWatt", "RAMWatt"):
+        if k in row:
+            try:
+                out[k.lower()] = float(row[k])
+            except ValueError:
+                pass
+    return out
+

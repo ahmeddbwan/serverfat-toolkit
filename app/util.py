@@ -1,0 +1,287 @@
+"""Small shared helpers: safe command capture, atomic JSON IO, secret redaction."""
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+# --------------------------------------------------------------------- time
+
+def now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def parse_iso(value: str | None) -> _dt.datetime | None:
+    if not value:
+        return None
+    try:
+        return _dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def fmt_duration(seconds: float | int | None) -> str:
+    if seconds is None:
+        return "-"
+    seconds = int(max(0, seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{s:02d}"
+
+
+# ----------------------------------------------------------------- secrets
+_SECRETS: set[str] = set()
+_SECRET_PATTERNS = [
+    re.compile(r"(?i)(password|passwd|pwd|secret|auth_token|x-auth-token|token|authorization|credential|api_key)(\"?\s*[:=]\s*\"?)([^\s\",}]+)"),
+    re.compile(r"(?i)(-(?:P)|--(?:bmc-password|password)\s+)(\S+)"),
+    re.compile(r"(?i)(--(?:bmc-password|password)=)(\S+)"),
+    re.compile(r"(?i)(Basic\s+|Bearer\s+)([A-Za-z0-9+/=._-]{8,})"),
+    re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)"),
+]
+_SENSITIVE_KEY_RE = re.compile(r"(?i)password|passwd|secret|auth_token|x-auth-token|token|authorization|credential|api_key")
+
+
+def register_secret(value: str | None) -> None:
+    """Register a runtime secret so it is scrubbed from every written artifact."""
+    if value and len(value) >= 3:
+        _SECRETS.add(value)
+
+
+def clear_secrets() -> None:
+    """Clear registered runtime secrets (primarily for test isolation)."""
+    _SECRETS.clear()
+
+
+def redact(text: str) -> str:
+    if not text:
+        return text
+    for secret in sorted(_SECRETS, key=len, reverse=True):
+        text = text.replace(secret, "********")
+    text = _SECRET_PATTERNS[0].sub(lambda m: m.group(1) + m.group(2) + "********", text)
+    text = _SECRET_PATTERNS[1].sub(lambda m: m.group(1) + "********", text)
+    text = _SECRET_PATTERNS[2].sub(lambda m: m.group(1) + "********", text)
+    text = _SECRET_PATTERNS[3].sub(lambda m: m.group(1) + "********", text)
+    text = _SECRET_PATTERNS[4].sub(lambda m: m.group(1) + "********" + m.group(3), text)
+    return text
+
+
+def redact_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return redact(obj)
+    if isinstance(obj, list):
+        return [redact_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and _SENSITIVE_KEY_RE.search(k):
+                out[k] = "********" if v else v
+            else:
+                out[k] = redact_obj(v)
+        return out
+    return obj
+
+
+# ---------------------------------------------------------------- file IO
+
+def write_json(path: Path, data: Any) -> None:
+    """Atomic JSON write (temp file + fsync + rename) with secret redaction."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(redact_obj(data), fh, indent=2, sort_keys=False, default=str)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def write_text(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(redact(text))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def read_text(path: str | Path, default: str = "") -> str:
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return default
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_name(value: str, default: str = "UNKNOWN") -> str:
+    value = re.sub(r"[^A-Za-z0-9._-]+", "_", (value or "").strip()).strip("._")
+    return value or default
+
+
+# --------------------------------------------------------------- commands
+
+def tool_search_path() -> str:
+    from app import config
+
+    extra = [
+        str(config.tools_bin_dir()),
+        "/usr/sbin",
+        "/sbin",
+        "/opt/MegaRAID/perccli2",
+        "/opt/MegaRAID/perccli",
+        "/opt/dell/perccli2",
+    ]
+    vend = config.vendor_extract_dir()
+    if vend.is_dir():
+        extra.append(str(vend))
+        for p in sorted(vend.rglob("*")):
+            if p.is_dir():
+                extra.append(str(p))
+    return os.pathsep.join([os.environ.get("PATH", "/usr/bin:/bin")] + extra)
+
+
+def which(binary: str) -> str | None:
+    return shutil.which(binary, path=tool_search_path())
+
+
+@dataclass
+class Captured:
+    argv: list[str]
+    rc: int
+    stdout: str
+    stderr: str
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.rc == 0 and self.error is None
+
+
+def terminate_process_group(proc: subprocess.Popen, grace_s: float = 2.0) -> None:
+    """Terminate an entire process group cleanly (SIGTERM -> grace -> SIGKILL)."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        pass
+    # Ensure no grandchild in the process group outlived the leader
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def capture(argv: Iterable[str], timeout: float = 60, env: dict | None = None,
+            input_text: str | None = None) -> Captured:
+    """Run a short read-only command (no shell) and capture output safely."""
+    argv = [str(a) for a in argv]
+    exe = which(argv[0]) if not os.path.isabs(argv[0]) else argv[0]
+    if not exe:
+        return Captured(argv, 127, "", "", error=f"{argv[0]} not found")
+    run_env = dict(os.environ, LC_ALL="C", LANG="C", PATH=tool_search_path())
+    if env:
+        run_env.update(env)
+    try:
+        proc = subprocess.Popen(
+            [exe] + argv[1:],
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=run_env,
+            errors="replace",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return Captured(argv, 126, "", "", error=str(exc))
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        return Captured(argv, proc.returncode, stdout or "", stderr or "")
+    except subprocess.TimeoutExpired:
+        terminate_process_group(proc, grace_s=2.0)
+        try:
+            stdout, stderr = proc.communicate(timeout=1.0)
+        except Exception:
+            stdout, stderr = "", ""
+        return Captured(argv, 124, stdout or "", stderr or "", error=f"timeout after {timeout}s")
+
+
+def boot_id() -> str:
+    return read_text("/proc/sys/kernel/random/boot_id").strip()
+
+
+def human_bytes(n: float | int | None) -> str:
+    if n is None:
+        return "-"
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if abs(n) < 1024 or unit == "PiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return str(n)
+
+
+def meminfo() -> dict[str, int]:
+    """/proc/meminfo in bytes."""
+    out = {}
+    for line in read_text("/proc/meminfo").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                val = int(parts[1])
+            except ValueError:
+                continue
+            if len(parts) > 2 and parts[2] == "kB":
+                val *= 1024
+            out[parts[0].rstrip(":")] = val
+    return out

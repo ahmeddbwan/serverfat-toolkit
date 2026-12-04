@@ -1,0 +1,64 @@
+# ServerFAT User Guide
+
+## 1. Supported Environments
+- **Primary OS:** Ubuntu Server 24.04 LTS (x86_64).
+- **Live Media:** Ubuntu 24.04 Live (requires a persistent mounted USB/disk path for evidence & cross-reboot resume).
+- **Access Methods:** Local console, SSH, and Dell iDRAC Virtual Console (works on 80x24+ terminals).
+- **Virtual Machines / Containers:** Supported for toolkit verification only. Virtualized metrics are clearly flagged and are **not** equivalent to bare-metal acceptance.
+
+## 2. Single-Command Launch & CLI Subcommands
+Launch interactive TUI:
+```bash
+sudo ./serverfat.sh
+```
+Non-interactive / helper CLI subcommands:
+- `sudo ./serverfat.sh check [--json]` — Environment readiness report (no stress tests run).
+- `sudo ./serverfat.sh install-deps [--yes] [--tools a,b]` — Install missing supported APT packages and compile bundled STREAM.
+- `sudo ./serverfat.sh discover` — Print normalized hardware inventory JSON.
+- `sudo ./serverfat.sh health` — Collect read-only baseline hardware health snapshot.
+- `sudo ./serverfat.sh run --profile quick|standard|full-fat|dell-r760|custom [--duration 5m] [--test-duration cpu_stress=30m] [--foreground]` — Launch an inspection.
+- `sudo ./serverfat.sh status [--run-dir PATH]` — Show active worker and recent runs.
+- `sudo ./serverfat.sh stop --run-dir PATH` — Safely stop an active run.
+- `sudo ./serverfat.sh resume --run-dir PATH [--retry-failed] [--retry-blocked] [--confirm-after-reboot]` — Resume an interrupted run.
+- `sudo ./serverfat.sh peer --ports 5201 [--bind IP]` — Start ServerFAT network test peer (`iperf3 -s`).
+- `sudo ./serverfat.sh export --run-dir PATH` — Generate `ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip`.
+- `sudo ./serverfat.sh compare RUN1 RUN2 ... --out-dir OUT` — Generate fleet comparison report.
+- `sudo ./serverfat.sh attach --run-dir PATH --file TSR.zip --kind tsr|hw_inventory_csv|scp` — Attach external Dell evidence.
+
+## 3. TUI Navigation & Custom Durations
+- **Keys `1`–`8` / Arrows:** Switch directly between the 8 main sections (`nav-list` highlight stays synchronized with the active screen).
+- **Tab / Shift+Tab:** Move between navigation, configuration controls, tables, and action buttons.
+- **Space / Enter:** Toggle test checkboxes in inspection/component tables or activate buttons.
+- **Escape / q:** Return to System Overview (or exit from Overview).
+- **m:** Open Live Execution Monitor.
+- **r:** Refresh environment readiness and hardware discovery.
+
+### Main Sections
+1. System Overview
+2. Environment Setup
+3. Hardware Inventory & Health (Health Baseline, CPU & Memory, Storage, Network & PCIe, Power & Cooling)
+4. Component Testing (CPU, Memory, Storage, Network, PCIe, Power & Cooling sub-tabs)
+5. System Stability (Combined burn-in coverage & duration configuration)
+6. Redundancy Testing (Guided technician tests)
+7. Full Inspection (Structured table for Quick, Standard, Full FAT, Dell R760, or Custom inspection with Execution Preview)
+8. Results & Reports
+
+### Flexible Test Durations
+For every duration-based test (`sysbench`, `stress-ng`, `fio`, `iperf3`, `power_cooling_load_check`, `system_burnin`), click **Edit Duration** (or **Set Bulk Duration**) to pick a preset or enter a custom numeric value with **Seconds**, **Minutes**, or **Hours**. Invalid, zero, negative, or out-of-range durations are rejected with an explanation rather than silently clamped. Configured durations, actual runtimes, and deviations are persisted in `execution-plan.json`, `results.json`, `summary.csv`, and `report.html`.
+
+## 4. Test Categories & Tools
+- **CPU:** `lscpu`, `sysbench`, `stress-ng`, `numactl`/`taskset`, `turbostat` (presets: Quick 15m, Standard 60m, Extended 120m, Smoke).
+- **Memory:** `dmidecode`, `memtester`, `stress-ng`, bundled OpenMP `stream` (`third_party/stream/stream_bench.c`), optional Intel `mlc`.
+- **Storage:** `lsblk`, `smartctl`, `nvme-cli`, optional Dell `perccli2`/`perccli64`, `fio` (file-based presets in approved directory only).
+- **Network:** `ip`, `ethtool`, `iperf3`, `ping` (jumbo DF), optional `perftest` (`ib_write_bw`), `mstflint`.
+- **PCIe:** `lspci -vvv`, kernel sysfs AER counters.
+- **Power & Cooling:** `hwmon`, `lm-sensors`, `ipmitool`, RAPL, optional iDRAC Redfish.
+- **System Burn-in:** Coordinated CPU + Memory + optional approved Storage & Network (1h / 4h / 8h / 12h / 24h / Custom).
+
+## 5. Interpreting Reports & Acceptance
+Every test records **both**:
+- **Execution Status:** `pending`, `running`, `completed`, `blocked`, `skipped`, `interrupted`, `aborted`, `error`, `not_applicable`.
+- **Acceptance Status:** `pass`, `fail`, `review_required`, `not_evaluated`.
+
+A completed test with `null` acceptance thresholds in the profile is marked `not_evaluated` (never a false `pass`). Final shipment approval always remains `PENDING_HUMAN_REVIEW` until signed off by an engineer.
+

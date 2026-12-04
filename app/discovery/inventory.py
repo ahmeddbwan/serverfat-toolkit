@@ -1,0 +1,323 @@
+"""Automatic hardware discovery and normalization across all 7 hardware domains."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+from pathlib import Path
+from typing import Any
+
+from app.adapters.parsers import (
+    parse_dmidecode,
+    parse_ethtool,
+    parse_ip_addr_json,
+    parse_ipmitool_sdr,
+    parse_lsblk,
+    parse_lscpu,
+    parse_lspci_vvv,
+    parse_sensors_json,
+)
+from app.adapters.perccli import collect_perccli
+from app.adapters.redfish import collect_redfish
+from app.models import Provenance
+from app.util import capture, meminfo, now_iso, read_text, safe_name, which, write_text
+
+
+def _save_raw(evidence_dir: Path | None, name: str, text: str) -> None:
+    if evidence_dir and text:
+        write_text(evidence_dir / "discovery" / name, text)
+
+
+def _sysfs_nic_details(ifname: str) -> dict[str, Any]:
+    base = Path(f"/sys/class/net/{ifname}")
+    is_physical = (base / "device").exists()
+    pci_bdf = None
+    if is_physical:
+        try:
+            pci_bdf = (base / "device").resolve().name
+        except OSError:
+            pass
+    numa_node = None
+    if (base / "device/numa_node").is_file():
+        try:
+            v = int(read_text(base / "device/numa_node").strip())
+            if v >= 0:
+                numa_node = v
+        except ValueError:
+            pass
+    sriov_totalvfs = None
+    if (base / "device/sriov_totalvfs").is_file():
+        try:
+            sriov_totalvfs = int(read_text(base / "device/sriov_totalvfs").strip())
+        except ValueError:
+            pass
+    rdma_devices: list[str] = []
+    inf_dir = base / "device/infiniband"
+    if inf_dir.is_dir():
+        rdma_devices = sorted(p.name for p in inf_dir.iterdir())
+    stats_dir = base / "statistics"
+    sysfs_stats: dict[str, int] = {}
+    for stat_name in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped", "rx_crc_errors"):
+        p = stats_dir / stat_name
+        if p.is_file():
+            try:
+                sysfs_stats[stat_name] = int(read_text(p).strip())
+            except ValueError:
+                pass
+    return {
+        "is_physical": is_physical,
+        "pci_address": pci_bdf,
+        "numa_node": numa_node,
+        "sriov_totalvfs": sriov_totalvfs,
+        "rdma_devices": rdma_devices,
+        "rdma_capable": bool(rdma_devices),
+        "sysfs_stats": sysfs_stats,
+    }
+
+
+def _discover_boot_devices() -> list[str]:
+    """Identify physical/partition devices backing /, /boot, /boot/efi, and swap."""
+    boot_devs: set[str] = set()
+    for line in read_text("/proc/mounts").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] in ("/", "/boot", "/boot/efi"):
+            if parts[0].startswith("/dev/"):
+                boot_devs.add(parts[0])
+    for line in read_text("/proc/swaps").splitlines()[1:]:
+        parts = line.split()
+        if parts and parts[0].startswith("/dev/"):
+            boot_devs.add(parts[0])
+    return sorted(boot_devs)
+
+
+def compute_hardware_fingerprint(inv: dict[str, Any]) -> str:
+    """Stable hash of core hardware identity (CPU, RAM capacity, DIMM count, NIC MACs, disks)."""
+    sig = {
+        "service_tag": (inv.get("system_identity") or {}).get("service_tag"),
+        "uuid": (inv.get("system_identity") or {}).get("uuid"),
+        "cpu_model": (inv.get("cpu") or {}).get("model_name"),
+        "logical_cpus": (inv.get("cpu") or {}).get("logical_cpus"),
+        "mem_bytes": (inv.get("memory") or {}).get("total_installed_bytes"),
+        "nics": sorted(
+            n.get("permanent_mac") or n.get("mac") or n.get("ifname") or ""
+            for n in (inv.get("network") or {}).get("interfaces", []) if n.get("is_physical")
+        ),
+        "disks": sorted(
+            f"{d.get('name')}:{d.get('serial') or d.get('size_bytes')}"
+            for d in (inv.get("storage") or {}).get("os_disks", [])
+        ),
+    }
+    raw = json.dumps(sig, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Collect and normalize hardware inventory across all 7 required domains."""
+    os_release = read_text("/etc/os-release")
+    pretty_os = next((l.split("=", 1)[1].strip().strip('"') for l in os_release.splitlines() if l.startswith("PRETTY_NAME=")), "Linux")
+
+    # 1. SMBIOS / dmidecode
+    dmi_res = capture(["dmidecode"], timeout=20)
+    dmi = parse_dmidecode(dmi_res.stdout) if dmi_res.ok else {
+        "system": {}, "bios": {}, "baseboard": {}, "memory_arrays": [], "dimms": [], "pci_slots": [], "psus": []
+    }
+    _save_raw(evidence_dir, "dmidecode.txt", dmi_res.stdout)
+
+    # Fallback system identity from DMI sysfs / hostname when dmidecode is unavailable
+    sys_id = dict(dmi.get("system") or {})
+    if not sys_id.get("manufacturer"):
+        sys_id["manufacturer"] = read_text("/sys/class/dmi/id/sys_vendor").strip() or None
+    if not sys_id.get("model"):
+        sys_id["model"] = read_text("/sys/class/dmi/id/product_name").strip() or None
+    if not sys_id.get("serial_number"):
+        sn = read_text("/sys/class/dmi/id/product_serial").strip()
+        if sn:
+            sys_id["serial_number"] = sn
+            sys_id["service_tag"] = sn
+    if not sys_id.get("uuid"):
+        sys_id["uuid"] = read_text("/sys/class/dmi/id/product_uuid").strip() or None
+    if not sys_id.get("service_tag"):
+        sys_id["service_tag"] = sys_id.get("serial_number") or safe_name(platform.node(), "UNKNOWN")
+        sys_id.setdefault("provenance", Provenance.INFERRED.value)
+
+    sys_id.update({
+        "hostname": platform.node(),
+        "os_pretty": pretty_os,
+        "kernel": platform.release(),
+        "architecture": platform.machine(),
+        "bios": dmi.get("bios") or {"version": read_text("/sys/class/dmi/id/bios_version").strip() or None, "provenance": Provenance.OS.value},
+        "baseboard": dmi.get("baseboard") or {},
+    })
+
+    # 2. CPU via lscpu
+    lscpu_res = capture(["lscpu", "-J"], timeout=15)
+    _save_raw(evidence_dir, "lscpu.json", lscpu_res.stdout)
+    cpu_info = parse_lscpu(lscpu_res.stdout) if lscpu_res.ok else {}
+    if not cpu_info:
+        cpu_info = {
+            "logical_cpus": os.cpu_count(),
+            "architecture": platform.machine(),
+            "provenance": Provenance.OS.value,
+        }
+
+    # 3. Memory
+    mi = meminfo()
+    dimms = dmi.get("dimms") or []
+    populated_dimms = [d for d in dimms if d.get("populated")]
+    dmi_total_mb = sum(d["size_mb"] for d in populated_dimms if d.get("size_mb"))
+    os_total_bytes = mi.get("MemTotal", 0)
+    os_avail_bytes = mi.get("MemAvailable", 0)
+    ecc_types = [m.get("ecc") for m in dmi.get("memory_arrays", []) if m.get("ecc")]
+    memory_info = {
+        "total_installed_bytes": (dmi_total_mb * 1024 * 1024) if dmi_total_mb else os_total_bytes,
+        "total_installed_source": Provenance.FIRMWARE.value if dmi_total_mb else Provenance.OS.value,
+        "os_visible_bytes": os_total_bytes,
+        "os_available_bytes": os_avail_bytes,
+        "dimm_slots_total": len(dimms) if dimms else None,
+        "dimm_slots_populated": len(populated_dimms) if dimms else None,
+        "ecc_capability": ecc_types[0] if ecc_types else (Provenance.UNKNOWN.value),
+        "dimms": dimms,
+        "numa_nodes": cpu_info.get("numa_nodes", {}),
+    }
+
+    # 4. Storage: lsblk + PERCCLI2 + nvme list
+    lsblk_res = capture(["lsblk", "-J", "-b", "-o", "NAME,KNAME,PKNAME,PATH,TYPE,SIZE,MODEL,SERIAL,VENDOR,TRAN,ROTA,FSTYPE,UUID,MOUNTPOINT,MOUNTPOINTS"], timeout=15)
+    _save_raw(evidence_dir, "lsblk.json", lsblk_res.stdout)
+    blk = parse_lsblk(lsblk_res.stdout) if lsblk_res.ok else {"blockdevices": [], "flat": {}}
+    os_disks = [n for n in blk["blockdevices"] if n.get("type") == "disk"]
+
+    # System disk tracing
+    from app.safety.guards import identify_system_disks
+    system_disks = identify_system_disks(blk, read_text("/proc/mounts"))
+
+    perc = collect_perccli()
+    if perc.get("available"):
+        for k, txt in perc.get("raw", {}).items():
+            _save_raw(evidence_dir, f"perccli_{k}.json", txt)
+
+    nvme_list = []
+    if which("nvme"):
+        nv = capture(["nvme", "list", "-o", "json"], timeout=15)
+        _save_raw(evidence_dir, "nvme_list.json", nv.stdout)
+        if nv.ok:
+            try:
+                nvme_list = json.loads(nv.stdout).get("Devices", [])
+            except ValueError:
+                pass
+
+    storage_info = {
+        "controllers": perc.get("controllers", []),
+        "perccli_available": perc.get("available", False),
+        "perccli_binary": perc.get("binary"),
+        "virtual_disks": perc.get("virtual_disks", []),
+        "physical_disks": perc.get("physical_disks", []),
+        "nvme_devices": nvme_list,
+        "os_disks": os_disks,
+        "block_tree": blk["blockdevices"],
+        "system_disks": sorted(system_disks),
+        "boot_mounts": _discover_boot_devices(),
+        "provenance": Provenance.FIRMWARE.value if perc.get("available") else Provenance.OS.value,
+    }
+
+    # 5. Network
+    ip_res = capture(["ip", "-j", "addr", "show"], timeout=10)
+    _save_raw(evidence_dir, "ip_addr.json", ip_res.stdout)
+    ip_ifaces = parse_ip_addr_json(ip_res.stdout) if ip_res.ok else []
+    interfaces: list[dict[str, Any]] = []
+    for iface in ip_ifaces:
+        ifname = iface.get("ifname") or ""
+        if ifname == "lo":
+            continue
+        sys_net = _sysfs_nic_details(ifname)
+        et = {}
+        if sys_net["is_physical"] and which("ethtool"):
+            e_info = capture(["ethtool", ifname], timeout=8)
+            e_drv = capture(["ethtool", "-i", ifname], timeout=8)
+            e_perm = capture(["ethtool", "-P", ifname], timeout=8)
+            e_stat = capture(["ethtool", "-S", ifname], timeout=8)
+            e_mod = capture(["ethtool", "-m", ifname], timeout=8)
+            et = parse_ethtool(e_info.stdout, e_drv.stdout, e_perm.stdout, e_stat.stdout, e_mod.stdout)
+            _save_raw(evidence_dir, f"ethtool_{safe_name(ifname)}.txt",
+                      e_info.stdout + "\n" + e_drv.stdout + "\n" + e_perm.stdout)
+        interfaces.append({
+            **iface,
+            **sys_net,
+            "driver": et.get("driver"),
+            "firmware_version": et.get("firmware_version"),
+            "speed": et.get("speed"),
+            "speed_mbps": et.get("speed_mbps"),
+            "duplex": et.get("duplex"),
+            "link_detected": et.get("link_detected"),
+            "supported_modes": et.get("supported_modes", []),
+            "permanent_mac": et.get("permanent_mac") or iface.get("mac"),
+            "transceiver": et.get("transceiver", {}),
+            "error_counters": et.get("error_counters") or sys_net["sysfs_stats"],
+            "provenance": Provenance.DETECTED.value,
+        })
+
+    from app.safety.guards import detect_management_interfaces
+    mgmt_ifaces = detect_management_interfaces({"network": {"interfaces": interfaces}})
+    for iface in interfaces:
+        iface["is_management"] = iface["ifname"] in mgmt_ifaces
+
+    network_info = {
+        "interfaces": interfaces,
+        "physical_ports": [i for i in interfaces if i.get("is_physical")],
+        "management_interfaces": sorted(mgmt_ifaces),
+    }
+
+    # 6. PCIe
+    lspci_res = capture(["lspci", "-vvv", "-D"], timeout=20)
+    _save_raw(evidence_dir, "lspci_vvv.txt", lspci_res.stdout)
+    pci_devs = parse_lspci_vvv(lspci_res.stdout) if lspci_res.ok else []
+    pcie_info = {
+        "devices": pci_devs,
+        "pcie_devices": [d for d in pci_devs if d.get("is_pcie")],
+        "smbios_slots": dmi.get("pci_slots", []),
+    }
+
+    # 7. Power & Cooling
+    sensors_data: dict[str, Any] = {"temperatures": [], "fans": [], "power": []}
+    if which("sensors"):
+        sres = capture(["sensors", "-j"], timeout=10)
+        _save_raw(evidence_dir, "sensors.json", sres.stdout)
+        if sres.ok:
+            sensors_data = parse_sensors_json(sres.stdout)
+
+    ipmi_sdr: dict[str, Any] = {"temperatures": [], "fans": [], "psus": [], "power": []}
+    if which("ipmitool"):
+        ires = capture(["ipmitool", "sdr", "list"], timeout=15)
+        _save_raw(evidence_dir, "ipmitool_sdr.txt", ires.stdout)
+        if ires.ok:
+            ipmi_sdr = parse_ipmitool_sdr(ires.stdout)
+
+    rf = collect_redfish(bmc_cfg) if bmc_cfg else {"available": False}
+    psus = rf.get("psus") or ipmi_sdr.get("psus") or dmi.get("psus") or []
+    power_info = {
+        "psus": psus,
+        "fans": rf.get("fans") or ipmi_sdr.get("fans") or sensors_data.get("fans") or [],
+        "temperatures": sensors_data.get("temperatures") or rf.get("temperatures") or ipmi_sdr.get("temperatures") or [],
+        "power_watts": rf.get("power_watts"),
+        "power_redundancy": rf.get("power_redundancy") or [],
+        "redfish_available": bool(rf.get("available")),
+    }
+
+    # Optional lshw raw capture
+    if which("lshw"):
+        lshw_res = capture(["lshw", "-json"], timeout=30)
+        _save_raw(evidence_dir, "lshw.json", lshw_res.stdout)
+
+    inv = {
+        "discovered_at": now_iso(),
+        "system_identity": sys_id,
+        "cpu": cpu_info,
+        "memory": memory_info,
+        "storage": storage_info,
+        "network": network_info,
+        "pcie": pcie_info,
+        "power_cooling": power_info,
+    }
+    inv["hardware_fingerprint"] = compute_hardware_fingerprint(inv)
+    return inv
+

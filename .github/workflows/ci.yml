@@ -1,0 +1,76 @@
+name: Software Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  software-verification:
+    name: Software, Profile, TUI & Packaging Check (Non-Hardware)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Validate inspection profiles against JSON schema
+        run: |
+          python - << 'PY'
+          from app.profiles import list_profiles, load_profile
+          profs = list_profiles()
+          assert profs, "No profiles discovered"
+          for p in profs:
+              assert "error" not in p, p
+              data, path, digest = load_profile(p["name"])
+              print(f"Validated profile {p['name']} ({path.name}, sha256={digest[:12]})")
+          PY
+
+      - name: Run unit, safety, integration, and TUI test suite
+        run: pytest -v
+
+      - name: Verify CLI startup and read-only environment check
+        run: |
+          python -m app.main --help >/dev/null
+          python -m app.main run --help | grep -E "(--duration|--test-duration)"
+          python -m app.main check --json | python -c "import sys, json; d=json.load(sys.stdin); assert 'checks' in d; print('check_env=', d.get('environment_type'), 'checks=', len(d['checks']))"
+
+      - name: Compile and smoke-verify clean-room OpenMP STREAM benchmark
+        run: |
+          gcc -O3 -fopenmp third_party/stream/stream_bench.c -o /tmp/stream -lm
+          /tmp/stream -n 4096 -t 2
+
+      - name: Build and verify portable distribution tarball
+        run: |
+          ./scripts/build_package.sh
+          (cd dist && sha256sum -c ServerFAT-*.tar.gz.sha256)
+          mkdir -p /tmp/pkg-smoke
+          tar -xzf dist/ServerFAT-*.tar.gz -C /tmp/pkg-smoke
+          PKG_DIR=$(find /tmp/pkg-smoke -mindepth 1 -maxdepth 1 -type d | head -n1)
+          test -x "$PKG_DIR/serverfat.sh"
+          (cd "$PKG_DIR" && python -m app.main --help >/dev/null)
+
+      - name: Write verification scope note
+        if: always()
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" << 'EOF'
+          ### ServerFAT Software Verification Summary
+          - **Scope Verified:** Python dependency resolution, YAML/JSON-schema profile validation, unit/safety/engine/duration/TUI automated tests (`pytest`), CLI startup, clean-room `stream_bench.c` compilation, and portable tarball build/checksum integrity.
+          - **Scope NOT Verified Here:** Physical Dell PowerEdge R760 bare-metal hardware discovery, long-duration stress under hardware thermal/ECC monitoring, multi-port high-speed NIC line rate, and technician redundancy failovers. No hardware stress or destructive storage operations are executed in GitHub Actions.
+          EOF
+

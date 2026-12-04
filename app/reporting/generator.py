@@ -1,0 +1,181 @@
+"""Standalone HTML, JSON, CSV report generator, SHA256SUMS, and ZIP exporter."""
+from __future__ import annotations
+
+import csv
+import datetime as _dt
+import json
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+
+from app import config
+from app.execution.acceptance import compute_run_summary
+from app.models import RunState
+from app.profiles import dump_profile_yaml, load_profile
+from app.util import now_iso, read_json, redact, redact_obj, safe_name, sha256_file, write_json, write_text
+
+
+def write_sha256sums(run_dir: Path) -> Path:
+    """Write SHA256SUMS for every artifact file in run_dir (verifiable via `sha256sum -c`)."""
+    run_dir = Path(run_dir)
+    sums_path = run_dir / "SHA256SUMS"
+    lines: list[str] = []
+    for p in sorted(run_dir.rglob("*")):
+        if not p.is_file() or p.name == "SHA256SUMS" or p.name.startswith("."):
+            continue
+        rel = p.relative_to(run_dir).as_posix()
+        lines.append(f"{sha256_file(p)}  {rel}")
+    sums_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return sums_path
+
+
+def generate_reports(
+    run_dir: Path,
+    state: RunState | None = None,
+    profile: dict[str, Any] | None = None,
+    inventory: dict[str, Any] | None = None,
+    env_dict: dict[str, Any] | None = None,
+) -> dict[str, Path]:
+    """Generate results.json, summary.csv, report.html, and SHA256SUMS."""
+    run_dir = Path(run_dir)
+    if state is None:
+        raw = read_json(run_dir / "run-state.json")
+        if not raw:
+            raise FileNotFoundError(f"Missing run-state.json in {run_dir}")
+        state = RunState.from_dict(raw)
+    if profile is None:
+        pyaml = run_dir / "profile.yaml"
+        profile, _, _ = load_profile(pyaml if pyaml.is_file() else state.profile_name)
+    if inventory is None:
+        inventory = read_json(run_dir / "inventory.json", {})
+    if env_dict is None:
+        env_dict = read_json(run_dir / "environment.json", {})
+
+    if not (run_dir / "profile.yaml").exists():
+        dump_profile_yaml(profile, run_dir / "profile.yaml")
+    if not (run_dir / "inventory.json").exists():
+        write_json(run_dir / "inventory.json", inventory)
+    if not (run_dir / "environment.json").exists():
+        write_json(run_dir / "environment.json", env_dict)
+
+    inv_safe = {
+        "system_identity": {},
+        "cpu": {},
+        "memory": {},
+        "storage": {"controllers": [], "virtual_disks": [], "physical_disks": [], "os_disks": [], "system_disks": []},
+        "network": {"physical_ports": [], "management_interfaces": []},
+        "hardware_fingerprint": "",
+        **(inventory or {}),
+    }
+    env_safe = {"environment_type": "unknown", "virtualization": "unknown", "limitations": [], "tools": {}, **(env_dict or {})}
+
+    summary = compute_run_summary(state, profile)
+    generated_at = now_iso()
+
+    # 1. results.json
+    results_payload = {
+        "generated_at": generated_at,
+        "run_id": state.run_id,
+        "service_tag": state.service_tag,
+        "profile_name": state.profile_name,
+        "profile_modified": state.profile_modified,
+        "profile_modifications": state.profile_modifications,
+        "status": state.status,
+        "summary": summary,
+        "health_diff": state.health_diff,
+        "tests": {k: v.to_dict() for k, v in state.results.items()},
+        "external_evidence": state.external_evidence,
+        "human_approval": state.human_approval,
+    }
+    results_json_path = run_dir / "results.json"
+    write_json(results_json_path, results_payload)
+
+    # 2. summary.csv
+    csv_path = run_dir / "summary.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as cf:
+        writer = csv.writer(cf)
+        writer.writerow([
+            "service_tag", "run_id", "test_id", "name", "category", "target",
+            "execution_status", "acceptance_status",
+            "configured_duration", "configured_duration_s", "duration_s", "duration_deviation_s",
+            "started_at", "ended_at", "exit_code",
+            "blocker_reason", "metrics_json", "acceptance_notes",
+        ])
+        for tid, r in state.results.items():
+            cd = r.configured_duration or {}
+            cd_str = f"{cd.get('value')} {cd.get('unit')}" if cd else ""
+            writer.writerow([
+                state.service_tag,
+                state.run_id,
+                tid,
+                r.name,
+                r.category,
+                r.hardware_target,
+                r.execution_status.value,
+                r.acceptance_status.value,
+                cd_str,
+                cd.get("seconds", ""),
+                r.duration_s,
+                r.duration_deviation_s if r.duration_deviation_s is not None else "",
+                r.started_at or "",
+                r.ended_at or "",
+                r.exit_code if r.exit_code is not None else "",
+                redact(r.blocker_reason),
+                json.dumps(redact_obj(r.metrics), sort_keys=True),
+                redact("; ".join(r.acceptance_notes)),
+            ])
+
+    # 3. report.html (standalone, autoescaped, redacted)
+    jenv = Environment(
+        loader=FileSystemLoader(str(config.templates_dir())),
+        autoescape=select_autoescape(["html", "xml"]),
+    )
+    tpl = jenv.get_template("report.html.j2")
+    html = tpl.render(
+        state=state,
+        summary=summary,
+        inventory=redact_obj(inv_safe),
+        env=redact_obj(env_safe),
+        profile=redact_obj(profile),
+        generated_at=generated_at,
+    )
+    html_path = run_dir / "report.html"
+    write_text(html_path, html)
+
+    sums_path = write_sha256sums(run_dir)
+    return {
+        "results_json": results_json_path,
+        "summary_csv": csv_path,
+        "report_html": html_path,
+        "sha256sums": sums_path,
+    }
+
+
+def export_run_archive(run_dir: Path, out_dir: Path | None = None) -> Path:
+    """Create a portable ZIP archive e.g. ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip."""
+    run_dir = Path(run_dir).resolve()
+    raw = read_json(run_dir / "run-state.json")
+    if not raw:
+        raise FileNotFoundError(f"Missing run-state.json in {run_dir}")
+    state = RunState.from_dict(raw)
+    generate_reports(run_dir, state=state)
+
+    stag = safe_name(state.service_tag, "UNKNOWN")
+    date_str = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d")
+    dest_dir = Path(out_dir).resolve() if out_dir else run_dir.parent
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = dest_dir / f"ServerFAT_{stag}_{date_str}.zip"
+    if zip_path.exists():
+        zip_path = dest_dir / f"ServerFAT_{stag}_{state.run_id}.zip"
+
+    prefix = f"ServerFAT_{stag}_{state.run_id}"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(run_dir.rglob("*")):
+            if not p.is_file() or p.name.startswith("."):
+                continue
+            arcname = f"{prefix}/{p.relative_to(run_dir).as_posix()}"
+            zf.write(p, arcname)
+    return zip_path
+

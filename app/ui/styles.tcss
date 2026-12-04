@@ -1,0 +1,168 @@
+Screen {
+    background: $surface;
+    color: $text;
+}
+
+#app-header {
+    dock: top;
+    height: 2;
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 0 1;
+    border-bottom: solid #334155;
+}
+
+#main-layout {
+    height: 1fr;
+}
+
+#nav-pane {
+    width: 28;
+    min-width: 22;
+    border-right: solid $primary;
+    background: $panel;
+    padding: 0 1;
+}
+
+#nav-title {
+    text-style: bold;
+    color: $accent;
+    padding: 0 0 1 0;
+}
+
+#nav-list {
+    height: 1fr;
+}
+
+#nav-list > ListItem {
+    padding: 0 1;
+    height: auto;
+}
+
+#nav-list > ListItem.nav-active {
+    background: $primary;
+    color: #ffffff;
+    text-style: bold;
+}
+
+#content-pane {
+    width: 1fr;
+    padding: 1 2;
+}
+
+.section-title {
+    text-style: bold;
+    color: $accent;
+    margin-bottom: 1;
+}
+
+.sub-title {
+    text-style: bold;
+    color: $text;
+    margin: 1 0 0 0;
+}
+
+.warn-banner {
+    background: #5c3d00;
+    color: #fff3cd;
+    padding: 0 1;
+    margin-bottom: 1;
+    height: auto;
+}
+
+.info-box {
+    border: solid $primary;
+    padding: 0 1;
+    margin-bottom: 1;
+    height: auto;
+}
+
+.action-bar, .subtab-bar {
+    height: auto;
+    margin: 0 0 1 0;
+}
+
+.action-bar Button, .subtab-bar Button {
+    height: 1;
+    min-width: 8;
+    padding: 0 1;
+    margin-right: 1;
+    border: none;
+}
+
+.tab-active {
+    background: $primary;
+    color: #ffffff;
+    text-style: bold;
+}
+
+.preset-btn {
+    height: 1;
+    min-width: 6;
+    padding: 0 1;
+    margin-right: 1;
+    border: none;
+}
+
+.field-row {
+    height: auto;
+    margin: 0 0 1 0;
+    align: left middle;
+}
+
+.field-row Input, .field-row Select {
+    width: 1fr;
+    margin-right: 1;
+    height: 3;
+}
+
+.field-row Button {
+    height: 1;
+    min-width: 10;
+    padding: 0 2;
+    margin-right: 1;
+    border: none;
+}
+
+DataTable {
+    height: auto;
+    max-height: 14;
+    margin-bottom: 1;
+}
+
+SelectionList {
+    height: auto;
+    max-height: 10;
+    border: solid $primary;
+    margin-bottom: 1;
+}
+
+#log-box, #live-log {
+    height: 12;
+    border: solid $secondary;
+    margin-top: 1;
+}
+
+.modal-card {
+    width: 78;
+    max-width: 92%;
+    max-height: 90%;
+    overflow-y: auto;
+    background: $panel;
+    border: tall $primary;
+    padding: 1 2;
+    margin: 2 4;
+}
+
+.modal-error {
+    color: #f87171;
+    height: auto;
+    margin-bottom: 1;
+}
+
+.status-bar {
+    background: $panel;
+    padding: 0 1;
+    margin-bottom: 1;
+    height: auto;
+}

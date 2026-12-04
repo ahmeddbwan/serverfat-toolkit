@@ -1,0 +1,162 @@
+"""Textual Pilot TUI tests for refined 8-section UX, header, nav sync, duration modal, preview, and workflow."""
+from __future__ import annotations
+
+import pytest
+from textual.widgets import DataTable, Input, ListView, Select, Static
+
+from app.ui.app import NAV_ITEMS, ServerFATApp
+
+
+def _fast_inv(*a, **kw):
+    return {
+        "system_identity": {
+            "manufacturer": "Dell Inc.",
+            "model": "PowerEdge R760",
+            "service_tag": "TUI001",
+            "uuid": "u-tui",
+            "os_pretty": "Ubuntu 24.04",
+            "kernel": "6.8",
+        },
+        "cpu": {
+            "model_name": "Xeon 8458P",
+            "sockets": 2,
+            "physical_cores": 88,
+            "logical_cpus": 176,
+            "numa_nodes": {"0": "0-87", "1": "88-175"},
+        },
+        "memory": {
+            "total_installed_bytes": 512 * 1024**3,
+            "dimm_slots_populated": 8,
+            "dimm_slots_total": 32,
+            "ecc_capability": "Multi-bit ECC",
+            "dimms": [],
+        },
+        "storage": {"controllers": [], "virtual_disks": [], "physical_disks": [], "os_disks": [], "system_disks": ["sda"]},
+        "network": {"interfaces": [], "physical_ports": [], "management_interfaces": ["ens33"]},
+        "pcie": {"devices": [], "pcie_devices": []},
+        "power_cooling": {"psus": [], "fans": [], "temperatures": []},
+        "hardware_fingerprint": "fp-tui",
+    }
+
+
+@pytest.mark.asyncio
+async def test_tui_header_and_8_section_navigation_sync(monkeypatch):
+    monkeypatch.setattr("app.ui.app.discover_hardware", _fast_inv)
+    app = ServerFATApp(sync_execution=True)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        hdr = str(app.query_one("#app-header", Static).render())
+        assert "Dell Inc." in hdr and "PowerEdge R760" in hdr and "TUI001" in hdr
+
+        lv = app.query_one("#nav-list", ListView)
+        assert len(lv.children) == 8
+        assert lv.index == 0 and app.current_section == "overview"
+
+        # Step through all 8 menu items with Down arrow and verify highlighted index == active section
+        for expected_idx, (expected_key, _) in enumerate(NAV_ITEMS):
+            if expected_idx > 0:
+                await pilot.press("down")
+                await pilot.pause()
+            assert lv.index == expected_idx
+            assert app.current_section == expected_key
+
+        # Shortcut jump & Escape return stay synced
+        await pilot.press("2")
+        await pilot.pause()
+        assert app.current_section == "setup" and lv.index == 1
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.current_section == "overview" and lv.index == 0
+
+
+@pytest.mark.asyncio
+async def test_tui_full_inspection_profile_duration_preview_and_export(monkeypatch):
+    monkeypatch.setattr("app.ui.app.discover_hardware", _fast_inv)
+    monkeypatch.setattr("app.execution.manager.discover_hardware", _fast_inv)
+
+    app = ServerFATApp(sync_execution=True)
+    async with app.run_test(size=(120, 38)) as pilot:
+        await pilot.pause()
+
+        # Navigate to Full Inspection via key '7'
+        await pilot.press("7")
+        await pilot.pause()
+        assert app.current_section == "inspection"
+
+        # Switch profile to quick
+        sel = app.query_one("#sel-profile", Select)
+        sel.value = "quick"
+        await pilot.pause()
+        assert app.selected_profile == "quick"
+
+        # Verify structured DataTable exists with readable columns
+        dt = app.query_one("#insp-table", DataTable)
+        assert dt.row_count > 5
+
+        # Edit duration on cpu_bench_single with invalid then valid value
+        app._edit_duration_for_test("cpu_bench_single", "inspection")
+        await pilot.pause()
+        app.screen.query_one("#dur-value", Input).value = "-5"
+        await pilot.click("#dur-apply")
+        await pilot.pause()
+        # Still inside modal with validation error shown
+        err_txt = str(app.screen.query_one("#dur-error", Static).render())
+        assert "greater than zero" in err_txt.lower()
+
+        app.screen.query_one("#dur-value", Input).value = "2"
+        app.screen.query_one("#dur-unit", Select).value = "minutes"
+        await pilot.pause(0.25)
+        await pilot.click("#dur-apply")
+        await pilot.pause()
+        assert app.run_config["test_durations"]["cpu_bench_single"]["seconds"] == 120
+
+        # Restore defaults clears override
+        await pilot.click("#btn-restore-profile")
+        await pilot.pause()
+        assert app.run_config["test_durations"] == {}
+
+        # Restrict selected tests to fast built-in cpu_spec_verify & open Execution Preview
+        app.inspection_selected = ["cpu_spec_verify"]
+        await app._render_inspection()
+        await pilot.pause()
+        await pilot.click("#btn-insp-preview")
+        await pilot.pause()
+        # Confirm Launch Ready Tests in ExecutionPreviewModal
+        await pilot.click("#preview-launch")
+        await pilot.pause()
+
+        assert app.active_run_dir is not None
+        assert (app.active_run_dir / "report.html").is_file()
+        assert app._monitor_mode is True
+
+        # Navigate to Results & Reports and export ZIP
+        await app.navigate_to("reports")
+        await pilot.pause()
+        await pilot.click("#btn-export-zip")
+        await pilot.pause()
+        zips = list(app.active_run_dir.parent.glob("ServerFAT_TUI001_*.zip"))
+        assert len(zips) == 1
+
+
+@pytest.mark.asyncio
+async def test_tui_component_tabs_and_small_console_80x24(monkeypatch):
+    monkeypatch.setattr("app.ui.app.discover_hardware", _fast_inv)
+    app = ServerFATApp(sync_execution=True)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        await pilot.press("4")
+        await pilot.pause()
+        assert app.current_section == "components"
+        assert app.active_component_tab == "cpu"
+        assert app.query_one("#sel-cpu-scope") is not None
+
+        # Switch to Storage sub-tab -> only storage fields appear
+        await app.navigate_to("components", subtab="storage")
+        await pilot.pause()
+        assert app.active_component_tab == "storage"
+        assert app.query_one("#sel-fio-size") is not None
+        assert app.query("#sel-cpu-scope").__len__() == 0
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.current_section == "overview"

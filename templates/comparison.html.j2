@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ServerFAT Multi-Server Comparison Report</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         margin: 0; padding: 24px; background: #f8fafc; color: #0f172a; line-height: 1.45; }
+  .wrap { max-width: 1280px; margin: 0 auto; }
+  header { background: #0f172a; color: #f8fafc; padding: 18px 22px; border-radius: 8px; margin-bottom: 18px; }
+  .card { background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #e2e8f0; }
+  th { background: #f1f5f9; }
+  .outlier { background: #fef3c7; font-weight: 700; color: #92400e; }
+  .warn { color: #b45309; font-weight: 600; }
+  .fail { color: #b91c1c; font-weight: 700; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>ServerFAT Multi-Server Fleet Comparison</h1>
+  <div>Servers Compared: {{ report.servers | length }} | Outlier Deviation Threshold: +/-{{ report.deviation_threshold_pct }}% | Generated: {{ report.generated_at }}</div>
+</header>
+
+<div class="card">
+  <h2>1. Server Overview &amp; Acceptance Coverage</h2>
+  <table>
+    <thead><tr><th>Service Tag</th><th>Model</th><th>CPU</th><th>Memory (GiB)</th><th>Profile</th><th>Run Status</th><th>Pass/Fail/Blocked</th><th>Health Critical</th><th>Human Approval</th></tr></thead>
+    <tbody>
+    {% for s in report.servers %}
+      <tr>
+        <td><strong>{{ s.service_tag }}</strong><br><small>{{ s.run_id }}</small></td>
+        <td>{{ s.model }}</td>
+        <td>{{ s.cpu_model }} ({{ s.logical_cpus }}T)</td>
+        <td>{{ s.memory_gb }}</td>
+        <td>{{ s.profile_name }}</td>
+        <td>{{ s.status }}</td>
+        <td>{{ s.pass_count }} / <span class="{{ 'fail' if s.fail_count else '' }}">{{ s.fail_count }}</span> / {{ s.blocked_count }}</td>
+        <td class="{{ 'fail' if s.health_critical_count else '' }}">{{ s.health_critical_count }}</td>
+        <td>{{ s.human_approval }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>2. Comparable Performance Measurements</h2>
+  {% if report.comparable_groups %}
+    <table>
+      <thead><tr><th>Test / Metric</th><th>Cohort Signature</th><th>Median</th><th>Server Values &amp; Outlier Status</th></tr></thead>
+      <tbody>
+      {% for g in report.comparable_groups %}
+        <tr>
+          <td><strong>{{ g.test_id }}</strong><br><code>{{ g.metric }}</code></td>
+          <td><small>{{ g.cohort_label }}</small></td>
+          <td>{{ g.median }}</td>
+          <td>
+            {% for row in g.entries %}
+              <div class="{{ 'outlier' if row.is_outlier else '' }}">
+                {{ row.service_tag }}: {{ row.value }} ({{ "%+.1f"|format(row.deviation_pct) }}%)
+                {% if row.is_outlier %} [OUTLIER - Review, not auto-fail]{% endif %}
+              </div>
+            {% endfor %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p>No comparable multi-server metric cohorts found.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>3. Non-Comparable Results (Excluded from Cross-Server Comparison)</h2>
+  {% if report.non_comparable %}
+    <ul>
+    {% for nc in report.non_comparable %}
+      <li><strong>{{ nc.test_id }} ({{ nc.metric }})</strong>: {{ nc.reason }} — Servers: {{ nc.service_tags | join(", ") }}</li>
+    {% endfor %}
+    </ul>
+  {% else %}
+    <p>All shared measurements belonged to compatible hardware/profile/tool cohorts.</p>
+  {% endif %}
+</div>
+</div>
+</body>
+</html>
+

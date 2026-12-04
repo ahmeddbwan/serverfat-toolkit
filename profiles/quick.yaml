@@ -1,0 +1,73 @@
+schema_version: 1
+name: quick
+description: >-
+  Quick non-destructive inspection: hardware discovery, inventory verification,
+  baseline health, PCIe link audit, and power/cooling snapshot.
+expected_hardware:
+  manufacturer: null
+  model: null
+  cpu_model: null
+  cpu_sockets: null
+  memory_type: null
+  expected_memory_gb: null
+  storage_controller: null
+  expected_raid_config: null
+  expected_nic_models: null
+  expected_nic_ports: null
+categories:
+  - cpu
+  - memory
+  - storage
+  - network
+  - pcie
+  - power
+duration_presets:
+  cpu_bench_s: 30
+  cpu_stress_s: 60
+  mem_stress_s: 60
+  fio_runtime_s: 30
+  iperf_duration_s: 15
+  burnin_s: 300
+tests:
+  mandatory:
+    - cpu_spec_verify
+    - mem_inventory_verify
+    - storage_health_check
+    - net_inventory_verify
+    - pcie_link_verify
+    - pcie_aer_check
+    - power_cooling_baseline
+  optional:
+    - cpu_bench_single
+    - cpu_bench_multi
+  parameters:
+    cpu_bench_duration_s: 30
+    mem_alloc_pct: 0.25
+    memtester_mb: 256
+safety_policies:
+  require_thermal_monitoring: true
+  allow_reduced_monitoring_override: false
+  cpu_temp_margin_below_crit_c: 5.0
+  fallback_cpu_max_temp_c: 95.0
+  fallback_nvme_max_temp_c: 75.0
+  max_new_uncorrectable_ecc: 0
+  max_new_mce: 0
+  max_new_aer_fatal: 0
+  min_free_memory_reserve_gb: 4.0
+  min_free_disk_reserve_gb: 2.0
+  min_free_disk_reserve_pct: 10.0
+acceptance_thresholds:
+  require_zero_new_uncorrectable_errors: true
+  max_new_correctable_ecc_per_run: 10
+  cpu_single_core_min_eps: null
+  cpu_multi_core_min_eps: null
+  memory_stream_triad_min_mb_s: null
+  storage_seq_read_min_mb_s: null
+  storage_seq_write_min_mb_s: null
+  storage_rand_read_min_iops: null
+  network_tcp_min_gbps: null
+  network_max_packet_loss_pct: 0.1
+reporting:
+  include_raw_evidence: true
+  compare_deviation_threshold_pct: 10.0
+

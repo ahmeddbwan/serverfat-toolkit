@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ServerFAT Test Profile",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "name",
+    "description",
+    "expected_hardware",
+    "categories",
+    "tests",
+    "safety_policies",
+    "acceptance_thresholds",
+    "reporting"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expected_hardware": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "manufacturer": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"] },
+        "cpu_model": { "type": ["string", "null"] },
+        "cpu_sockets": { "type": ["integer", "null"], "minimum": 1 },
+        "memory_type": { "type": ["string", "null"] },
+        "expected_memory_gb": { "type": ["number", "null"], "minimum": 1 },
+        "storage_controller": { "type": ["string", "null"] },
+        "expected_raid_config": { "type": ["string", "null"] },
+        "expected_nic_models": {
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        },
+        "expected_nic_ports": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "categories": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1
+    },
+    "duration_presets": {
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 1 }
+    },
+    "tests": {
+      "type": "object",
+      "required": ["mandatory", "optional"],
+      "additionalProperties": false,
+      "properties": {
+        "mandatory": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "optional": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "parameters": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "safety_policies": {
+      "type": "object",
+      "required": [
+        "require_thermal_monitoring",
+        "allow_reduced_monitoring_override",
+        "cpu_temp_margin_below_crit_c",
+        "fallback_cpu_max_temp_c",
+        "fallback_nvme_max_temp_c",
+        "max_new_uncorrectable_ecc",
+        "max_new_mce",
+        "max_new_aer_fatal",
+        "min_free_memory_reserve_gb",
+        "min_free_disk_reserve_gb",
+        "min_free_disk_reserve_pct"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "require_thermal_monitoring": { "type": "boolean" },
+        "allow_reduced_monitoring_override": { "type": "boolean" },
+        "cpu_temp_margin_below_crit_c": { "type": "number", "minimum": 1, "maximum": 30 },
+        "fallback_cpu_max_temp_c": { "type": "number", "minimum": 60, "maximum": 110 },
+        "fallback_nvme_max_temp_c": { "type": "number", "minimum": 50, "maximum": 95 },
+        "max_new_uncorrectable_ecc": { "type": "integer", "minimum": 0 },
+        "max_new_mce": { "type": "integer", "minimum": 0 },
+        "max_new_aer_fatal": { "type": "integer", "minimum": 0 },
+        "min_free_memory_reserve_gb": { "type": "number", "minimum": 0.5 },
+        "min_free_disk_reserve_gb": { "type": "number", "minimum": 1.0 },
+        "min_free_disk_reserve_pct": { "type": "number", "minimum": 1, "maximum": 50 }
+      }
+    },
+    "acceptance_thresholds": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "require_zero_new_uncorrectable_errors": { "type": "boolean" },
+        "max_new_correctable_ecc_per_run": { "type": ["integer", "null"], "minimum": 0 },
+        "cpu_single_core_min_eps": { "type": ["number", "null"], "minimum": 0 },
+        "cpu_multi_core_min_eps": { "type": ["number", "null"], "minimum": 0 },
+        "memory_stream_triad_min_mb_s": { "type": ["number", "null"], "minimum": 0 },
+        "storage_seq_read_min_mb_s": { "type": ["number", "null"], "minimum": 0 },
+        "storage_seq_write_min_mb_s": { "type": ["number", "null"], "minimum": 0 },
+        "storage_rand_read_min_iops": { "type": ["number", "null"], "minimum": 0 },
+        "network_tcp_min_gbps": { "type": ["number", "null"], "minimum": 0 },
+        "network_max_packet_loss_pct": { "type": ["number", "null"], "minimum": 0 }
+      }
+    },
+    "reporting": {
+      "type": "object",
+      "required": ["include_raw_evidence", "compare_deviation_threshold_pct"],
+      "additionalProperties": true,
+      "properties": {
+        "include_raw_evidence": { "type": "boolean" },
+        "compare_deviation_threshold_pct": { "type": "number", "minimum": 1, "maximum": 100 }
+      }
+    }
+  }
+}
+
