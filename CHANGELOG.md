@@ -3,6 +3,14 @@
 All notable changes to ServerFAT are documented in this file.
 Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`). Releases before physical hardware pilot sign-off use `0.x.y` pre-release versions; `1.0.0` is reserved for post-qualification on physical target servers.
 
+## [0.9.6] - 2026-12-05 (Pre-Release)
+
+> **Qualification Status:** Fixes the critical `v0.9.5` Full Inspection TUI crash (`TypeError: unsupported operand type(s) for //: 'NoneType' and 'int'`) and hardens nullable memory/readiness consumers and fail-closed preflight error isolation across TUI, execution engine, and reporting. Verified with unit + Textual Pilot TUI tests and GitHub Actions CI. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING (`v1.0.0` reserved).**
+
+### Fixed
+- **Full Inspection TUI & Memory Precheck (`app/modules/memory.py`, `app/safety/guards.py`):** Fixed `_mem_alloc_precheck()` clamping warning to use resolved `effective_requested_bytes` (with null-safe `requested_bytes` fallback and `isinstance` guard) when percentage-based memory allocation (`mem_alloc_pct = 0.50`) is clamped to `MemAvailable - reserve`. Hardened `calculate_safe_memory_bytes()` to return a complete schema and fail closed (`error`) if `MemTotal` or `MemAvailable` is missing/invalid, and audited all consumers across `memory.py`, `burnin.py`, `guards.py`, `app.py`, `generator.py`, and `report.html.j2` (including custom-MiB runs where `effective_mem_alloc_pct` is `None` and **Restore Profile Defaults** resetting memory overrides).
+- **Fail-Closed Preflight Error Isolation (`app/modules/__init__.py`, `app/execution/engine.py`, `app/ui/app.py`):** Wrapped module `precheck`, duration resolution, and thermal monitoring readiness checks in `resolve_test_readiness()`, `ExecutionEngine._run_single()`, and TUI `_safe_readiness()` so an unexpected preflight exception marks only that test `BLOCKED` and never crashes the TUI or permits unsafe execution.
+
 ## [0.9.5] - 2026-12-05 (Pre-Release)
 
 > **Qualification Status:** Evidence-driven safety, topology, power-timing, and reporting fixes (`SF-033`–`SF-041`) validated against physical workstation evidence and automated software/fault-injection/TUI CI checks. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING (`v1.0.0` reserved).**

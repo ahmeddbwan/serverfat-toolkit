@@ -258,15 +258,31 @@ def _run_system_burnin(
     desired_vm = max(1, min(4, max(1, total_cpus // 4)))
     cpu_factor = 0.65 if include_io_net else 0.75
     cpu_workers = max(1, min(int(total_cpus * cpu_factor), max(1, total_cpus - desired_vm)))
-    raw_mem_pct = float(run_config.get("burnin_mem_alloc_pct") or run_config.get("mem_alloc_pct") or params.get("burnin_mem_alloc_pct") or params.get("mem_alloc_pct") or 0.50)
+    raw_pct_val = run_config.get("burnin_mem_alloc_pct")
+    if raw_pct_val is None:
+        raw_pct_val = run_config.get("mem_alloc_pct")
+    if raw_pct_val is None:
+        raw_pct_val = params.get("burnin_mem_alloc_pct")
+    if raw_pct_val is None:
+        raw_pct_val = params.get("mem_alloc_pct")
+    try:
+        raw_mem_pct = float(raw_pct_val) if raw_pct_val is not None else 0.50
+    except (TypeError, ValueError) as exc:
+        if wd:
+            wd.cleanup()
+        raise RuntimeError(f"Invalid burn-in memory allocation fraction '{raw_pct_val}': {exc}") from exc
     req_mem_pct = raw_mem_pct if run_config.get("allow_extended_stability") else min(0.50, raw_mem_pct)
     budget_bytes, mem_info = calculate_safe_memory_bytes(
         requested_pct=req_mem_pct,
         mem_info_map=meminfo(),
-        min_reserve_gb=float(pol.get("min_free_memory_reserve_gb", 4.0)),
+        min_reserve_gb=float(pol.get("min_free_memory_reserve_gb") or 4.0),
         live_os=bool(run_config.get("_is_live_os")),
     )
-    limitations.append(mem_info["limitation"])
+    if mem_info.get("error"):
+        if wd:
+            wd.cleanup()
+        raise RuntimeError(f"Mandatory memory telemetry unavailable: {mem_info['error']}.")
+    limitations.append(str(mem_info.get("limitation") or ""))
     try:
         vm_workers, vm_per_worker_bytes = allocate_workers(budget_bytes, desired_vm, min_per_worker_bytes=32 * _MIB)
     except InsufficientMemory as exc:
@@ -275,7 +291,7 @@ def _run_system_burnin(
         raise RuntimeError(str(exc)) from exc
     vm_per_worker_mb = vm_per_worker_bytes // _MIB
     vm_total_mb = vm_workers * vm_per_worker_mb
-    requested_vm_bytes = int(mem_info.get("available_bytes", 0) * req_mem_pct)
+    requested_vm_bytes = int((mem_info.get("available_bytes") or 0) * req_mem_pct)
     phys_inst_bytes = int(((inventory.get("memory") or {}).get("total_installed_bytes") or mem_info.get("total_bytes") or 0))
     os_vis_bytes = int(mem_info.get("total_bytes") or phys_inst_bytes)
     mem_cov = memory_coverage_report(

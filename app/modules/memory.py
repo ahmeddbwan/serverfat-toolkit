@@ -104,15 +104,34 @@ def _eval_mem_inventory(res: TestResult, profile: dict[str, Any], *_: Any) -> tu
 def _alloc_kwargs(profile: dict[str, Any], run_config: dict[str, Any], node: int | str | None = None) -> dict[str, Any]:
     params = (profile.get("tests") or {}).get("parameters") or {}
     pol = profile.get("safety_policies") or {}
+    try:
+        min_res = float(pol.get("min_free_memory_reserve_gb") if pol.get("min_free_memory_reserve_gb") is not None else 4.0)
+    except (TypeError, ValueError):
+        min_res = 4.0
     kw: dict[str, Any] = {
-        "min_reserve_gb": float(pol.get("min_free_memory_reserve_gb", 4.0)),
+        "min_reserve_gb": min_res,
         "live_os": bool(run_config.get("_is_live_os")),
     }
     custom = run_config.get("mem_custom_mib")
-    if custom:
-        kw["requested_bytes"] = int(float(custom)) * _MIB
+    if custom is not None and custom != "":
+        try:
+            custom_mib = int(float(custom))
+        except (TypeError, ValueError) as exc:
+            raise InsufficientMemory(f"Invalid custom memory size '{custom}': {exc}") from exc
+        if custom_mib <= 0:
+            raise InsufficientMemory("Custom memory size must be > 0 MiB.")
+        kw["requested_bytes"] = custom_mib * _MIB
     else:
-        kw["requested_pct"] = float(run_config.get("mem_alloc_pct") or params.get("mem_alloc_pct") or 0.50)
+        raw_pct = run_config.get("mem_alloc_pct")
+        if raw_pct is None:
+            raw_pct = params.get("mem_alloc_pct")
+        try:
+            pct = float(raw_pct) if raw_pct is not None else 0.50
+        except (TypeError, ValueError) as exc:
+            raise InsufficientMemory(f"Invalid memory allocation fraction '{raw_pct}': {exc}") from exc
+        if pct <= 0:
+            raise InsufficientMemory("Memory allocation fraction must be > 0.")
+        kw["requested_pct"] = pct
     if node not in (None, "", "auto"):
         free = numa_node_available_bytes(node)
         if free is None:
@@ -124,12 +143,14 @@ def _alloc_kwargs(profile: dict[str, Any], run_config: dict[str, Any], node: int
 def _safe_alloc(profile: dict[str, Any], run_config: dict[str, Any], node: int | str | None = None) -> tuple[int, dict[str, Any]]:
     kw = _alloc_kwargs(profile, run_config, node)
     alloc, info = calculate_safe_memory_bytes(mem_info_map=meminfo(), **kw)
-    req = info.get("requested_bytes")
+    req = info.get("effective_requested_bytes")
+    if req is None:
+        req = info.get("requested_bytes")
     if req is None:
         req = (info.get("limits") or {}).get("requested_pct_of_available")
     info["effective_requested_bytes"] = req
     info["effective_mem_alloc_pct"] = kw.get("requested_pct")
-    info["requested_exceeds_safe"] = bool(req is not None and req > alloc)
+    info["requested_exceeds_safe"] = bool(req is not None and alloc > 0 and req > alloc)
     return alloc, info
 
 
@@ -141,7 +162,17 @@ def _mem_alloc_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_
         return PreconditionResult(ready=False, execution_status=ExecutionStatus.BLOCKED, blocker_scope=BlockerScope.TEST,
                                   readiness_state=TestReadinessState.BLOCKED, reason=str(exc),
                                   remediation="Pick an existing NUMA node or Auto.")
-    if info.get("allocated_mb", 0) < 64:
+    if info.get("error"):
+        return PreconditionResult(
+            ready=False,
+            execution_status=ExecutionStatus.BLOCKED,
+            blocker_scope=BlockerScope.TEST,
+            readiness_state=TestReadinessState.BLOCKED,
+            reason=f"Mandatory memory telemetry unavailable: {info['error']}.",
+            remediation="Ensure /proc/meminfo MemTotal and MemAvailable are readable; memory workloads remain blocked.",
+        )
+    alloc_mb = int(info.get("allocated_mb") or 0)
+    if alloc_bytes <= 0 or alloc_mb < 64:
         return PreconditionResult(
             ready=False,
             execution_status=ExecutionStatus.BLOCKED,
@@ -152,7 +183,13 @@ def _mem_alloc_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_
         )
     warns = []
     if info.get("requested_exceeds_safe"):
-        warns.append(f"Requested {info['requested_bytes'] // _MIB} MiB exceeds the safe budget; clamped to {info['allocated_mb']} MiB.")
+        eff_req = info.get("effective_requested_bytes")
+        if eff_req is None:
+            eff_req = info.get("requested_bytes")
+        if isinstance(eff_req, (int, float)) and not isinstance(eff_req, bool):
+            warns.append(f"Requested {int(eff_req) // _MIB} MiB exceeds the safe budget; clamped to {alloc_mb} MiB.")
+        else:
+            warns.append(f"Requested memory exceeds the safe budget; clamped to {alloc_mb} MiB.")
     return PreconditionResult(ready=True, target_meta=info, warnings=warns)
 
 
@@ -185,12 +222,17 @@ def _memtester_estimate_range(profile: dict[str, Any], inventory: dict[str, Any]
     node = run_config.get("mem_numa_node")
     try:
         _, info = _safe_alloc(profile, run_config, node)
-    except InsufficientMemory:
-        return {"known": False, "basis": "NUMA node memory unreadable"}
-    mb = int(info["allocated_mb"])
+    except InsufficientMemory as exc:
+        return {"known": False, "basis": f"Memory estimation unavailable ({exc})"}
+    if info.get("error") or int(info.get("allocated_mb") or 0) <= 0:
+        return {"known": False, "basis": str(info.get("error") or "Insufficient safe free memory (unavailable)")}
+    mb = int(info.get("allocated_mb") or 0)
     cap_mb = run_config.get("memtester_mb") or params.get("memtester_mb")
     if cap_mb:
-        mb = min(mb, int(cap_mb))
+        try:
+            mb = min(mb, int(cap_mb))
+        except (TypeError, ValueError):
+            pass
     passes = max(1, int(run_config.get("memtester_passes") or params.get("memtester_passes") or 1))
     numa_nodes = list(((inventory.get("cpu") or {}).get("numa_nodes") or {}).keys())
     parallel = 1
@@ -215,13 +257,15 @@ def _plan_numa_parallel_memtester(profile: dict[str, Any], inventory: dict[str, 
     """Compute bounded per-NUMA-node MiB allocations staying strictly within aggregate and per-node safe budgets."""
     params = (profile.get("tests") or {}).get("parameters") or {}
     alloc_bytes, info = _safe_alloc(profile, run_config, None)
+    if info.get("error") or int(info.get("allocated_mb") or 0) < 64:
+        raise InsufficientMemory(str(info.get("error") or info.get("limitation") or "Insufficient safe free memory."))
     cap_mb = run_config.get("memtester_mb") or params.get("memtester_mb")
     if cap_mb:
         alloc_bytes = min(alloc_bytes, int(cap_mb) * _MIB)
     nodes = sorted(((inventory.get("cpu") or {}).get("numa_nodes") or {}).keys(), key=lambda x: int(x) if str(x).isdigit() else str(x))
     workers, per_bytes = allocate_workers(alloc_bytes, len(nodes), min_per_worker_bytes=64 * _MIB)
     per_mb = per_bytes // _MIB
-    reserve_per_node = int(info["reserved_bytes"]) // max(1, len(nodes))
+    reserve_per_node = int(info.get("reserved_bytes") or 0) // max(1, len(nodes))
     plan: list[tuple[str, int]] = []
     for n in nodes[:workers]:
         nfree = numa_node_available_bytes(n)
@@ -246,9 +290,9 @@ def _run_memtester_numa_parallel(profile: dict[str, Any], inventory: dict[str, A
     total_planned_mb = sum(mb for _, mb in node_plan)
     _, agg_info = _safe_alloc(profile, run_config, None)
     mem_inv = inventory.get("memory") or {}
-    phys_installed_bytes = int(mem_inv.get("total_installed_bytes") or agg_info["total_bytes"])
+    phys_installed_bytes = int(mem_inv.get("total_installed_bytes") or agg_info.get("total_bytes") or 0)
     phys_source = str(mem_inv.get("total_installed_source") or "os")
-    os_visible_bytes = int(agg_info["total_bytes"])
+    os_visible_bytes = int(agg_info.get("total_bytes") or phys_installed_bytes)
     _, hi = memtester_estimate(max(mb for _, mb in node_plan), passes)
     safety_timeout_s = max(3600, int(hi * 2.0) + 1800)
     deadline = time.monotonic() + safety_timeout_s
@@ -329,9 +373,12 @@ def _run_memtester_numa_parallel(profile: dict[str, Any], inventory: dict[str, A
         for fl in pm.get("failures") or []:
             all_failures.append(f"node{node}:{fl}")
 
+    eff_req_b = agg_info.get("effective_requested_bytes")
+    if eff_req_b is None:
+        eff_req_b = agg_info.get("requested_bytes")
     cov = memory_coverage_report(
         phys_installed_bytes,
-        int(agg_info["requested_bytes"]) if agg_info.get("requested_bytes") else total_planned_mb * _MIB,
+        int(eff_req_b) if eff_req_b is not None else total_planned_mb * _MIB,
         got_total * _MIB,
         got_total * _MIB if all_locked else None,
         tested_total * _MIB,
@@ -375,7 +422,7 @@ def _build_memtester_plan(profile: dict[str, Any], inventory: dict[str, Any], ru
         total_mb = sum(mb for _, mb in node_plan)
         _, info = _safe_alloc(profile, run_config, None)
         mem_inv = inventory.get("memory") or {}
-        phys_installed_bytes = int(mem_inv.get("total_installed_bytes") or info["total_bytes"])
+        phys_installed_bytes = int(mem_inv.get("total_installed_bytes") or info.get("total_bytes") or 0)
         _, hi = memtester_estimate(max(mb for _, mb in node_plan), passes)
         safety_timeout_s = max(3600, int(hi * 2.0) + 1800)
 
@@ -386,28 +433,31 @@ def _build_memtester_plan(profile: dict[str, Any], inventory: dict[str, Any], ru
             except InsufficientMemory as exc:
                 return False, str(exc)
 
+        eff_req_b = info.get("effective_requested_bytes")
         return CommandPlan(
             internal_fn=_run_memtester_numa_parallel,
             timeout_s=safety_timeout_s,
             target=f"{total_mb} MiB across {len(node_plan)} NUMA nodes",
-            parameters={"requested_mb": (info["effective_requested_bytes"] // _MIB) if info.get("effective_requested_bytes") else total_mb,
-                        "allocated_mb": total_mb, "safe_budget_mb": int(info["allocated_mb"]),
+            parameters={"requested_mb": (int(eff_req_b) // _MIB) if eff_req_b is not None else total_mb,
+                        "allocated_mb": total_mb, "safe_budget_mb": int(info.get("allocated_mb") or 0),
                         "effective_mem_alloc_pct": info.get("effective_mem_alloc_pct"),
                         "passes": passes, "numa_parallel": True,
                         "node_plan": node_plan, "total_mb": phys_installed_bytes // _MIB,
-                        "os_visible_mb": info["total_bytes"] // _MIB},
-            limitations=[info["limitation"], "Bounded NUMA-parallel userspace memtester; excludes kernel-reserved RAM."],
+                        "os_visible_mb": int(info.get("total_bytes") or 0) // _MIB},
+            limitations=[str(info.get("limitation") or ""), "Bounded NUMA-parallel userspace memtester; excludes kernel-reserved RAM."],
             pre_exec_check=_pre_exec_numa,
             components=("cpu", "dimm"),
         )
 
     _, info = _safe_alloc(profile, run_config, node)
+    if info.get("error"):
+        raise InsufficientMemory(str(info["error"]))
     mem_inv = inventory.get("memory") or {}
-    phys_installed_bytes = int(mem_inv.get("total_installed_bytes") or info["total_bytes"])
+    phys_installed_bytes = int(mem_inv.get("total_installed_bytes") or info.get("total_bytes") or 0)
     phys_source = str(mem_inv.get("total_installed_source") or "os")
-    os_visible_bytes = int(info["total_bytes"])
+    os_visible_bytes = int(info.get("total_bytes") or phys_installed_bytes)
     cap_mb = run_config.get("memtester_mb") or params.get("memtester_mb")
-    mb = min(int(info["allocated_mb"]), int(cap_mb)) if cap_mb else int(info["allocated_mb"])
+    mb = min(int(info.get("allocated_mb") or 0), int(cap_mb)) if cap_mb else int(info.get("allocated_mb") or 0)
     if mb < 64:
         raise InsufficientMemory(f"Safe memory budget allows only {mb} MiB (< 64 MiB); memtester blocked.")
     passes = max(1, int(run_config.get("memtester_passes") or params.get("memtester_passes") or 1))
@@ -419,28 +469,32 @@ def _build_memtester_plan(profile: dict[str, Any], inventory: dict[str, Any], ru
             raise RuntimeError("NUMA node selected but numactl is not installed.")
         argv = ["numactl", f"--cpunodebind={node}", f"--membind={node}", *argv]
     limit = _prlimit_prefix((mb + 512) * _MIB)
-    safe_budget_mb = int(info["allocated_mb"])
-    floor_note = info["limitation"]
+    safe_budget_mb = int(info.get("allocated_mb") or 0)
+    floor_note = str(info.get("limitation") or "")
 
     def _pre_exec() -> tuple[bool, str]:
         _, now_info = _safe_alloc(profile, run_config, node)
-        if mb > int(now_info["allocated_mb"]):
-            return False, (f"Memory availability changed: planned {mb} MiB but only {now_info['allocated_mb']} MiB is now safe "
+        if now_info.get("error"):
+            return False, f"Mandatory memory telemetry unavailable: {now_info['error']}."
+        now_mb = int(now_info.get("allocated_mb") or 0)
+        if mb > now_mb:
+            return False, (f"Memory availability changed: planned {mb} MiB but only {now_mb} MiB is now safe "
                            f"(limited by {now_info.get('limiting_factor')}); not started.")
         return True, ""
 
+    eff_req_b = info.get("effective_requested_bytes")
     return CommandPlan(
         argv=[*limit, *argv],
         timeout_s=safety_timeout_s,
         target=f"{mb} MiB userspace" + (f" on NUMA node {node}" if node is not None else ""),
-        parameters={"requested_mb": (info["effective_requested_bytes"] // _MIB) if info.get("effective_requested_bytes") else mb,
+        parameters={"requested_mb": (int(eff_req_b) // _MIB) if eff_req_b is not None else mb,
                     "allocated_mb": mb, "safe_budget_mb": safe_budget_mb,
                     "effective_mem_alloc_pct": info.get("effective_mem_alloc_pct"),
                     "passes": passes, "numa_node": node,
                     "total_mb": phys_installed_bytes // _MIB, "physically_installed_bytes": phys_installed_bytes,
                     "installed_source": phys_source, "os_visible_bytes": os_visible_bytes,
                     "available_bytes": int(info.get("available_bytes") or 0),
-                    "reserved_mb": info["reserved_bytes"] // _MIB,
+                    "reserved_mb": int(info.get("reserved_bytes") or 0) // _MIB,
                     "estimated_range_s": [lo, hi], "safety_timeout_s": safety_timeout_s,
                     "duration_basis": "completion-based (uncertain estimate; separate from safety timeout)"},
         limitations=[floor_note, "Userspace memtester cannot test kernel-reserved or locked physical RAM; tested memory "
@@ -510,6 +564,8 @@ def _build_mem_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], r
     node = run_config.get("mem_numa_node")
     node = None if node in (None, "", "auto") else node
     alloc_bytes, info = _safe_alloc(profile, run_config, node)
+    if info.get("error"):
+        raise InsufficientMemory(str(info["error"]))
     desired = max(1, min(os.cpu_count() or 2, 8))
     workers, per_worker_bytes = allocate_workers(alloc_bytes, desired)     # raises InsufficientMemory -> test blocked
     per_mb = per_worker_bytes // _MIB
@@ -522,15 +578,19 @@ def _build_mem_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], r
         argv = ["numactl", f"--cpunodebind={node}", f"--membind={node}", *argv]
     limit = _prlimit_prefix(int((per_mb * 2.0 + 1024) * _MIB))
     mem_inv = inventory.get("memory") or {}
-    phys_installed_mb = int((mem_inv.get("total_installed_bytes") or info["total_bytes"]) // _MIB)
-    os_visible_mb = int(info["total_bytes"] // _MIB)
+    phys_installed_mb = int((mem_inv.get("total_installed_bytes") or info.get("total_bytes") or 0) // _MIB)
+    os_visible_mb = int((info.get("total_bytes") or 0) // _MIB)
 
     def _pre_exec() -> tuple[bool, str]:
         _, ni = _safe_alloc(profile, run_config, node)
-        if total_planned > int(ni["allocated_mb"]):
-            return False, f"Memory availability changed: planned {total_planned} MiB but only {ni['allocated_mb']} MiB is now safe; not started."
+        if ni.get("error"):
+            return False, f"Mandatory memory telemetry unavailable: {ni['error']}."
+        now_mb = int(ni.get("allocated_mb") or 0)
+        if total_planned > now_mb:
+            return False, f"Memory availability changed: planned {total_planned} MiB but only {now_mb} MiB is now safe; not started."
         return True, ""
 
+    eff_req_b = info.get("effective_requested_bytes")
     return CommandPlan(
         argv=[*limit, *argv],
         timeout_s=compute_process_timeout(dur),
@@ -540,22 +600,22 @@ def _build_mem_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], r
             "workers": workers,
             "requested_workers": desired,
             "per_worker_mb": per_mb,
-            "requested_mb": (info["effective_requested_bytes"] // _MIB) if info.get("effective_requested_bytes") else total_planned,
+            "requested_mb": (int(eff_req_b) // _MIB) if eff_req_b is not None else total_planned,
             "total_mb": total_planned,
-            "safe_budget_mb": info["allocated_mb"],
+            "safe_budget_mb": int(info.get("allocated_mb") or 0),
             "effective_mem_alloc_pct": info.get("effective_mem_alloc_pct"),
             "physically_installed_mb": phys_installed_mb,
             "installed_mb": phys_installed_mb,
             "installed_source": str(mem_inv.get("total_installed_source") or "os"),
             "os_visible_mb": os_visible_mb,
             "available_bytes": int(info.get("available_bytes") or 0),
-            "reserved_mb": info["reserved_bytes"] // _MIB,
+            "reserved_mb": int(info.get("reserved_bytes") or 0) // _MIB,
             "numa_node": node,
             "duration_s": dur,
             "configured_duration": dspec.to_dict(),
             "coverage_pct": round(100.0 * total_planned * _MIB / max(1, phys_installed_mb * _MIB), 2),
         },
-        limitations=[info["limitation"],
+        limitations=[str(info.get("limitation") or ""),
                      "stress-ng does not report the memory it actually touched: only the requested/planned allocation is known; "
                      "tested-memory coverage is not claimed."],
         pre_exec_check=_pre_exec,

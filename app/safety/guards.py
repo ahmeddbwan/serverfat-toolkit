@@ -530,6 +530,16 @@ class InsufficientMemory(RuntimeError):
     pass
 
 
+def _coerce_nonneg_int(v: Any) -> int | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        iv = int(v)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv >= 0 else None
+
+
 def calculate_safe_memory_bytes(requested_pct: float = 0.75, mem_info_map: dict[str, int] | None = None,
                                 min_reserve_gb: float = 4.0, *, requested_bytes: int | None = None,
                                 numa_available_bytes: int | None = None, cgroup_headroom_bytes: int | None = None,
@@ -541,12 +551,25 @@ def calculate_safe_memory_bytes(requested_pct: float = 0.75, mem_info_map: dict[
     the OS, SSH/management services, the telemetry monitor and allocator overhead (>= min_reserve_gb,
     15 % of installed RAM, +512 MiB service allowance, and 25 % of RAM on live/VM small hosts).
     """
-    mi = mem_info_map if mem_info_map is not None else meminfo()
-    total = int(mi.get("MemTotal", 0))
-    avail = int(mi.get("MemAvailable", total))
-    if total <= 0:
-        return 0, {"error": "Unable to read MemTotal", "coverage_pct": 0.0, "allocated_mb": 0,
-                   "limitation": "Unable to read MemTotal; memory workloads blocked."}
+    mi = mem_info_map if isinstance(mem_info_map, dict) else meminfo()
+    total = _coerce_nonneg_int(mi.get("MemTotal")) or 0
+    avail = _coerce_nonneg_int(mi.get("MemAvailable"))
+    if total <= 0 or avail is None:
+        err = "Unable to read MemTotal" if total <= 0 else "Unable to read MemAvailable"
+        return 0, {
+            "error": err,
+            "total_bytes": total,
+            "available_bytes": 0,
+            "reserved_bytes": 0,
+            "requested_bytes": requested_bytes,
+            "effective_requested_bytes": requested_bytes,
+            "allocated_bytes": 0,
+            "allocated_mb": 0,
+            "coverage_pct": 0.0,
+            "limiting_factor": "telemetry_unavailable",
+            "limits": {},
+            "limitation": f"{err}; memory workloads blocked.",
+        }
     gib = 1024 ** 3
     if total < 8 * gib:
         reserve = max(1 * gib, int(total * 0.25))
@@ -559,10 +582,11 @@ def calculate_safe_memory_bytes(requested_pct: float = 0.75, mem_info_map: dict[
     max_safe = max(0, avail - reserve)
     limits: dict[str, int] = {"available_minus_reserve": max_safe}
     if requested_bytes is not None:
-        desired = int(requested_bytes)
+        desired = max(0, int(requested_bytes))
         limits["requested_bytes"] = desired
     else:
-        desired = int(avail * max(0.01, min(float(requested_pct), 0.90)))
+        pct_val = 0.50 if requested_pct is None else float(requested_pct)
+        desired = int(avail * max(0.01, min(pct_val, 0.90)))
         limits["requested_pct_of_available"] = desired
     if numa_available_bytes is not None:
         limits["numa_local_free"] = max(0, int(numa_available_bytes) - reserve // 4)
@@ -584,6 +608,7 @@ def calculate_safe_memory_bytes(requested_pct: float = 0.75, mem_info_map: dict[
         "available_bytes": avail,
         "reserved_bytes": reserve,
         "requested_bytes": requested_bytes,
+        "effective_requested_bytes": desired,
         "allocated_bytes": alloc_bytes,
         "allocated_mb": alloc_mb,
         "coverage_pct": coverage_pct,
@@ -1558,17 +1583,33 @@ def evaluate_pre_test_safety_gate(
 
     # 7. Safe memory allocation
     try:
-        _, mem_info = calculate_safe_memory_bytes(
-            requested_pct=float(run_config.get("mem_alloc_pct") or 0.50),
-            mem_info_map=meminfo(),
-            min_reserve_gb=float(pol.get("min_free_memory_reserve_gb", 4.0)),
-            live_os=bool(getattr(env_report, "is_live_os", False)),
-        )
-        if mem_info.get("allocated_mb", 0) < 64:
+        params = (profile.get("tests") or {}).get("parameters") or {}
+        mem_kw: dict[str, Any] = {
+            "mem_info_map": meminfo(),
+            "min_reserve_gb": float(pol.get("min_free_memory_reserve_gb", 4.0)),
+            "live_os": bool(getattr(env_report, "is_live_os", False)),
+        }
+        if run_config.get("mem_custom_mib") is not None:
+            try:
+                cust_mib = int(float(run_config["mem_custom_mib"]))
+            except (TypeError, ValueError) as exc:
+                raise InsufficientMemory(f"Invalid custom memory size '{run_config['mem_custom_mib']}': {exc}") from exc
+            if cust_mib <= 0:
+                raise InsufficientMemory("Custom memory size must be positive.")
+            mem_kw["requested_bytes"] = cust_mib * 1024 * 1024
+        else:
+            raw_pct = run_config.get("mem_alloc_pct")
+            if raw_pct is None:
+                raw_pct = params.get("mem_alloc_pct")
+            mem_kw["requested_pct"] = float(raw_pct) if raw_pct is not None else 0.50
+        _, mem_info = calculate_safe_memory_bytes(**mem_kw)
+        if mem_info.get("error"):
+            _add("memory", "safe_memory_budget", "component_blocker", f"Memory telemetry unavailable: {mem_info['error']}.")
+        elif (mem_info.get("allocated_mb") or 0) < 64:
             _add("memory", "safe_memory_budget", "component_blocker", "Insufficient free memory above safety reserve (>= 64 MiB required).")
         else:
             _add("memory", "safe_memory_budget", "normal", f"Approved safe memory budget: {mem_info['allocated_mb']} MiB")
-    except InsufficientMemory as exc:
+    except (InsufficientMemory, TypeError, ValueError) as exc:
         _add("memory", "safe_memory_budget", "component_blocker", str(exc))
 
     # 8. Network dedicated NIC & management connectivity protection

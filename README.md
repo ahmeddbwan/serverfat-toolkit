@@ -4,7 +4,7 @@
 
 > **Design Principle:** *Simple to operate, powerful and reliable internally.*
 >
-> **Release & Qualification Status:** `v0.9.5` (**Pre-Release**). Addresses `SF-033`–`SF-041` (burn-in `--vm-keep --vm-madvise normal` + process swap attribution, authoritative effective memory policy reporting, mandatory `--approve-storage-writes` across `standard` and `dell-r760` + partial-write budget persistence, SMART unit provenance, CPU/NUMA/PCIe topology discovery & report views, persistent safety incident states, accurate `execution_completed` vs aborted status semantics, strictly active-load RAPL/BMC power timing, and partial vs full PCIe AER/EDAC/MCE coverage) while preserving `SF-001`–`SF-032` and `v0.9.3` presigned AWS S3 delivery. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes; stress testing is never risk-free).
+> **Release & Qualification Status:** `v0.9.6` (**Pre-Release**). Fixes the `v0.9.5` Full Inspection TUI crash under clamped percentage memory allocation, hardens nullable memory/readiness consumers (`calculate_safe_memory_bytes`, `memory.py`, `burnin.py`, `app.py`, `report.html.j2`), and isolates unexpected preflight errors fail-closed — while preserving `SF-001`–`SF-041` and `v0.9.3` presigned AWS S3 delivery. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes; stress testing is never risk-free).
 
 ---
 
@@ -57,7 +57,7 @@ On a clean Ubuntu 24.04 Server with internet access (or an offline bundle placed
 git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
 cd serverfat-toolkit
 # Recommended: check out a specific verified tag across all servers under test
-git checkout v0.9.5
+git checkout v0.9.6
 sudo ./serverfat.sh
 ```
 

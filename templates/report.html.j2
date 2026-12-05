@@ -256,7 +256,7 @@
     </tr>
     <tr>
       <th>Approved Workload Limits</th>
-      <td>CPU Stages: <code>{{ safety_compliance.approved_workload_limits.cpu_stress_load_stages_pct }}</code> | Burn-in CPU: {{ safety_compliance.approved_workload_limits.burnin_cpu_load_pct }}% | Effective Mem Policy: {{ (safety_compliance.approved_workload_limits.effective_mem_alloc_pct * 100)|int }}% (Profile={{ (safety_compliance.approved_workload_limits.profile_default_mem_alloc_pct * 100)|int }}%) | UDP: <code>{{ safety_compliance.approved_workload_limits.udp_bitrate }}</code></td>
+      <td>CPU Stages: <code>{{ safety_compliance.approved_workload_limits.cpu_stress_load_stages_pct }}</code> | Burn-in CPU: {{ safety_compliance.approved_workload_limits.burnin_cpu_load_pct }}% | Effective Mem Policy: {{ ((safety_compliance.approved_workload_limits.effective_mem_alloc_pct * 100)|int ~ "%") if safety_compliance.approved_workload_limits.effective_mem_alloc_pct is not none else "Custom MiB" }} (Profile={{ ((safety_compliance.approved_workload_limits.profile_default_mem_alloc_pct * 100)|int ~ "%") if safety_compliance.approved_workload_limits.profile_default_mem_alloc_pct is not none else "N/A" }}) | UDP: <code>{{ safety_compliance.approved_workload_limits.udp_bitrate }}</code></td>
       <th>Peak Observed Temps</th>
       <td>{% if safety_compliance.max_observed_temperatures_c %}{% for ck, cv in safety_compliance.max_observed_temperatures_c.items() %}<code>{{ ck }}={{ cv }}C</code> {% endfor %}{% else %}Unavailable{% endif %}</td>
     </tr>

@@ -209,7 +209,10 @@ def build_safety_compliance_summary(
         if p_pct is not None:
             exec_mem_pcts.append(float(p_pct))
     prof_mem_default = float(params.get("mem_alloc_pct") if params.get("mem_alloc_pct") is not None else 0.50)
-    op_mem_override = float(rcfg["mem_alloc_pct"]) if rcfg.get("mem_alloc_pct") is not None else None
+    try:
+        op_mem_override = float(rcfg["mem_alloc_pct"]) if rcfg.get("mem_alloc_pct") is not None else None
+    except (TypeError, ValueError):
+        op_mem_override = None
     eff_mem_alloc_pct = exec_mem_pcts[0] if exec_mem_pcts else (op_mem_override if op_mem_override is not None else prof_mem_default)
 
     hist_inc = dict(tel_sum.get("historical_incident_state") or {})

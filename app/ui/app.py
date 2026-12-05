@@ -468,6 +468,23 @@ class ServerFATApp(App):
             self.inspection_selected = list(ordered)
         if reset_durations:
             self.run_config["test_durations"] = {}
+            self.run_config.pop("mem_alloc_pct", None)
+            self.run_config.pop("mem_custom_mib", None)
+
+    def _safe_readiness(self, spec: TestSpec, profile: dict[str, Any]) -> PreconditionResult:
+        """Fail-closed readiness check ensuring an unexpected error blocks that test without crashing TUI."""
+        try:
+            return resolve_test_readiness(spec, self.env_report, self.inventory, profile, self.run_config)
+        except Exception as exc:
+            return PreconditionResult(
+                ready=False,
+                execution_status=ExecutionStatus.BLOCKED,
+                blocker_scope=BlockerScope.TEST,
+                readiness_state=TestReadinessState.BLOCKED,
+                action_target="setup",
+                reason=f"Preflight evaluation error ({type(exc).__name__}): {exc}",
+                remediation="Inspect system telemetry and test configuration.",
+            )
 
     def _profile_diff_notes(self) -> list[str]:
         if self.selected_profile == "custom":
@@ -907,8 +924,13 @@ class ServerFATApp(App):
                 cur_numa = "parallel" if self.run_config.get("mem_numa_parallel") else str(self.run_config.get("mem_numa_node") or "auto")
                 if cur_numa not in {v for _, v in numa_opts}:
                     cur_numa = "auto"
-                prof_mem_pct = ((self._current_profile_dict().get("tests") or {}).get("parameters") or {}).get("mem_alloc_pct", 0.50)
-                cur_pct = f"{float(self.run_config.get('mem_alloc_pct') or prof_mem_pct):.2f}"
+                raw_pct = self.run_config.get("mem_alloc_pct")
+                if raw_pct is None:
+                    raw_pct = ((self._current_profile_dict().get("tests") or {}).get("parameters") or {}).get("mem_alloc_pct")
+                try:
+                    cur_pct = f"{float(raw_pct if raw_pct is not None else 0.50):.2f}"
+                except (TypeError, ValueError):
+                    cur_pct = "0.50"
                 pct_opts = [("Safe Auto: 25%", "0.25"), ("Safe Auto: 50%", "0.50"), ("Safe Auto: 65%", "0.65"), ("Safe Auto: 75%", "0.75")]
                 if cur_pct not in {v for _, v in pct_opts}:
                     cur_pct = "0.50"
@@ -965,7 +987,7 @@ class ServerFATApp(App):
             if cat not in self.component_selected:
                 self.component_selected[cat] = [
                     s.test_id for s in specs
-                    if resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config).ready
+                    if self._safe_readiness(s, prof).ready
                 ]
             selected_set = set(self.component_selected[cat])
 
@@ -973,7 +995,7 @@ class ServerFATApp(App):
             await pane.mount(dt)
             dt.add_columns("Sel", "Test Name", "Readiness", "Duration / Mode", "Blocking Reason")
             for s in specs:
-                pre = resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config)
+                pre = self._safe_readiness(s, prof)
                 rstate = pre.effective_readiness()
                 dur_txt = self._format_test_duration_cell(s, prof)
                 dt.add_row(
@@ -1005,14 +1027,18 @@ class ServerFATApp(App):
         await pane.mount(Static("5. System Stability & Combined Burn-in", classes="section-title"))
         spec = REGISTRY["system_burnin"]
         prof = self._current_profile_dict()
-        pre = resolve_test_readiness(spec, self.env_report, self.inventory, prof, self.run_config)
-        dspec = resolve_test_duration(spec, prof, self.run_config)
+        pre = self._safe_readiness(spec, prof)
+        try:
+            dspec = resolve_test_duration(spec, prof, self.run_config)
+            dur_lbl = dspec.display() if dspec else "-"
+        except Exception as exc:
+            dur_lbl = f"Invalid ({exc})"
 
         approved = self.run_config.get("approved_storage_targets") or []
         peer = self.run_config.get("network_peer")
         reduced = not (approved and peer)
         cov_txt = (
-            f"Burn-in Duration : {dspec.display() if dspec else '-'}\n"
+            f"Burn-in Duration : {dur_lbl}\n"
             f"Readiness        : {_READINESS_BADGE[pre.effective_readiness()]} {('— ' + pre.reason) if pre.reason else ''}\n"
             f"Subsystems       : CPU=Included | Memory=Included | "
             f"Storage={'Included (' + approved[0] + ')' if approved else 'Excluded (no approved dir)'} | "
@@ -1071,7 +1097,7 @@ class ServerFATApp(App):
             selected_set = set(self.inspection_selected)
             readiness_map: dict[str, Any] = {}
             for s in REGISTRY.values():
-                readiness_map[s.test_id] = resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config)
+                readiness_map[s.test_id] = self._safe_readiness(s, prof)
 
             pane = await self._clear_content()
             await pane.mount(Static("7. Full Inspection Plan & Profile Builder", classes="section-title"))
@@ -1502,7 +1528,7 @@ class ServerFATApp(App):
         if not spec:
             return
         prof = self._current_profile_dict()
-        pre = resolve_test_readiness(spec, self.env_report, self.inventory, prof, self.run_config)
+        pre = self._safe_readiness(spec, prof)
         if pre.action_target == "setup":
             await self.navigate_to("setup")
         elif pre.action_target == "config:storage":
@@ -1576,7 +1602,7 @@ class ServerFATApp(App):
             spec = REGISTRY.get(tid)
             if not spec:
                 continue
-            pre = resolve_test_readiness(spec, self.env_report, self.inventory, prof, self.run_config)
+            pre = self._safe_readiness(spec, prof)
             readiness_map[tid] = pre
             cls_txt = "Mandatory" if tid in mandatory_set else "Optional"
             dur_txt = self._format_test_duration_cell(spec, prof)
@@ -1627,20 +1653,37 @@ class ServerFATApp(App):
         intensity_summary = f"CPU stress stages={stages}% | Burn-in CPU={burn_cpu}% | UDP={udp_rate}"
 
         try:
-            _, mem_info = calculate_safe_memory_bytes(
-                requested_pct=float(self.run_config.get("mem_alloc_pct") or params.get("mem_alloc_pct") or 0.50),
-                mem_info_map=meminfo(),
-                min_reserve_gb=float(pol.get("min_free_memory_reserve_gb", 4.0)),
-                live_os=bool(getattr(self.env_report, "is_live_os", False)),
-            )
-            memory_summary = f"{mem_info['allocated_mb']} MiB safe ({mem_info['coverage_pct']}% of OS-visible, 1 pass default)"
+            mem_kw: dict[str, Any] = {
+                "mem_info_map": meminfo(),
+                "min_reserve_gb": float(pol.get("min_free_memory_reserve_gb") if pol.get("min_free_memory_reserve_gb") is not None else 4.0),
+                "live_os": bool(getattr(self.env_report, "is_live_os", False)),
+            }
+            if self.run_config.get("mem_custom_mib") is not None:
+                mem_kw["requested_bytes"] = int(float(self.run_config["mem_custom_mib"])) * 1024 * 1024
+            else:
+                raw_pct = self.run_config.get("mem_alloc_pct")
+                if raw_pct is None:
+                    raw_pct = params.get("mem_alloc_pct")
+                mem_kw["requested_pct"] = float(raw_pct) if raw_pct is not None else 0.50
+            _, mem_info = calculate_safe_memory_bytes(**mem_kw)
+            if mem_info.get("error"):
+                memory_summary = f"Blocked ({mem_info['error']})"
+            elif int(mem_info.get("allocated_mb") or 0) < 64:
+                memory_summary = f"Blocked (<64 MiB safe: {mem_info.get('limitation', 'insufficient free RAM')})"
+            else:
+                memory_summary = f"{mem_info['allocated_mb']} MiB safe ({mem_info['coverage_pct']}% of OS-visible, 1 pass default)"
         except Exception as exc:
             memory_summary = f"Blocked ({exc})"
 
-        wb_spec = resolve_target_write_budget(prof, self.run_config, self.inventory)
+        try:
+            wb_spec = resolve_target_write_budget(prof, self.run_config, self.inventory)
+        except Exception as exc:
+            wb_spec = {"approved": False, "error": str(exc)}
         if not approved_st:
             storage_budget_summary = "No approved storage dir (fio writes blocked)"
-        elif wb_spec["approved"] and wb_spec.get("approved_budget_gb") is not None:
+        elif wb_spec.get("error"):
+            storage_budget_summary = f"Unavailable ({wb_spec['error']})"
+        elif wb_spec.get("approved") and wb_spec.get("approved_budget_gb") is not None:
             storage_budget_summary = f"{wb_spec['approved_budget_gb']} GiB cumulative limit ({wb_spec['budget_source']})"
         else:
             storage_budget_summary = "Approval required before write-intensive fio tests"

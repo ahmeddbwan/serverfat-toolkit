@@ -516,7 +516,16 @@ class ExecutionEngine:
 
         # 3. Module-specific precondition check (hardware target, peer, approved storage, etc.)
         if spec.precheck:
-            pre = spec.precheck(self.profile, self.inventory, eff_rc, self.env_report)
+            try:
+                pre = spec.precheck(self.profile, self.inventory, eff_rc, self.env_report)
+            except Exception as exc:
+                res.execution_status = ExecutionStatus.BLOCKED
+                res.acceptance_status = AcceptanceStatus.NOT_EVALUATED
+                res.blocker_scope = BlockerScope.TEST.value
+                res.blocker_reason = f"Preflight evaluation error ({type(exc).__name__}): {exc}"
+                res.remediation = "Inspect configuration and mandatory telemetry; workload blocked safely."
+                res.acceptance_notes = [res.blocker_reason]
+                return
             if not pre.ready:
                 res.execution_status = pre.execution_status
                 res.acceptance_status = AcceptanceStatus.NOT_EVALUATED

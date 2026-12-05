@@ -120,18 +120,29 @@ def resolve_test_readiness(
             remediation="Use 'dell-r760' (Controlled Performance) or explicitly approve Extended Stability.",
         )
 
-    # 1. Hardware/scope applicability & target preconditions first if N/A
+    # 1. Hardware/scope applicability & target preconditions first if N/A (fail-closed on unexpected errors)
     pre_res: PreconditionResult | None = None
     if spec.precheck:
         rc_for_pre = {**(run_config or {}), "_current_precheck_test_id": spec.test_id}
-        pre_res = spec.precheck(profile, inventory, rc_for_pre, env_report)
+        try:
+            pre_res = spec.precheck(profile, inventory, rc_for_pre, env_report)
+        except Exception as exc:
+            return PreconditionResult(
+                ready=False,
+                execution_status=ExecutionStatus.BLOCKED,
+                blocker_scope=BlockerScope.TEST,
+                readiness_state=TestReadinessState.BLOCKED,
+                action_target="setup",
+                reason=f"Preflight evaluation error ({type(exc).__name__}): {exc}",
+                remediation="Inspect system configuration and mandatory telemetry; workload remains blocked safely.",
+            )
         if not pre_res.ready and pre_res.execution_status == ExecutionStatus.NOT_APPLICABLE:
             if pre_res.readiness_state is None:
                 pre_res.readiness_state = TestReadinessState.NOT_APPLICABLE
             return pre_res
 
     # 2. Tool availability / version check
-    tools = env_report.tools or {}
+    tools = (env_report.tools or {}) if env_report else {}
     missing = [t for t in spec.required_tools if not tools.get(t) or tools[t].get("status") != "ready"]
     if missing:
         return PreconditionResult(
@@ -148,7 +159,7 @@ def resolve_test_readiness(
     if spec.supports_duration:
         try:
             resolve_test_duration(spec, profile, run_config)
-        except ValueError as exc:
+        except Exception as exc:
             return PreconditionResult(
                 ready=False,
                 execution_status=ExecutionStatus.BLOCKED,
@@ -160,7 +171,18 @@ def resolve_test_readiness(
 
     # 4. Thermal monitoring gate for stress tests (component-specific, no universal fallback)
     if spec.requires_thermal_monitoring:
-        mon_ok, mon_msg = _thermal_monitoring_available(env_report, inventory, profile, run_config, spec)
+        try:
+            mon_ok, mon_msg = _thermal_monitoring_available(env_report, inventory, profile, run_config, spec)
+        except Exception as exc:
+            return PreconditionResult(
+                ready=False,
+                execution_status=ExecutionStatus.BLOCKED,
+                blocker_scope=BlockerScope.SAFETY_ABORT,
+                readiness_state=TestReadinessState.BLOCKED,
+                action_target="setup",
+                reason=f"Thermal monitoring precheck error ({type(exc).__name__}): {exc}",
+                remediation="Enable lm-sensors / hwmon / ipmitool / Redfish monitoring.",
+            )
         if not mon_ok:
             return PreconditionResult(
                 ready=False,

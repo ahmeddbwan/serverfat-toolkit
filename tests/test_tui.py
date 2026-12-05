@@ -129,11 +129,13 @@ async def test_tui_full_inspection_profile_duration_preview_and_export(monkeypat
         app.inspection_selected = ["cpu_spec_verify"]
         await app._render_inspection()
         await pilot.pause()
+        app.query_one("#btn-insp-preview").scroll_visible(animate=False)
+        await pilot.pause()
         await pilot.click("#btn-insp-preview")
         await pilot.pause()
         # Confirm Launch Ready Tests in ExecutionPreviewModal
         await pilot.click("#preview-launch")
-        await pilot.pause()
+        await pilot.pause(0.4)
 
         assert app.active_run_dir is not None
         assert (app.active_run_dir / "report.html").is_file()
