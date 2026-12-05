@@ -3,6 +3,21 @@
 All notable changes to ServerFAT are documented in this file.
 Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`). Releases before physical hardware pilot sign-off use `0.x.y` pre-release versions; `1.0.0` is reserved for post-qualification on physical target servers.
 
+## [0.9.5] - 2026-12-05 (Pre-Release)
+
+> **Qualification Status:** Evidence-driven safety, topology, power-timing, and reporting fixes (`SF-033`–`SF-041`) validated against physical workstation evidence and automated software/fault-injection/TUI CI checks. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING (`v1.0.0` reserved).**
+
+### Fixed & Improved (`SF-033`–`SF-041`)
+- **Burn-in VM Flags, Core Coordination & Process Swap Attribution (`SF-033`):** Added `--vm-keep` and `--vm-madvise normal` + `prlimit` to `system_burnin` `stress-ng`, coordinated CPU + VM worker counts (`<= total_cpus`), re-baselined `SafetyMonitor` immediately after burn-in warmup, and added on-demand `/proc` descendant `VmSwap` attribution distinguishing uncorroborated kernel reclaim bursts from workload swapping and real memory pressure while keeping conservative safety thresholds intact.
+- **Effective Memory Policy Reporting (`SF-034`):** Removed the stale TUI default `mem_alloc_pct: 0.65`, surfaced authoritative resolved `effective_mem_alloc_pct`, `profile_default_mem_alloc_pct`, and `operator_override_mem_alloc_pct`, and reported requested/approved/allocated/locked/tested RAM separately across `mem_integrity`, `mem_stress`, and `system_burnin`.
+- **Mandatory Storage Write Approval & Budget Persistence (`SF-035`):** Set `require_storage_write_approval: true` in `profiles/standard.yaml`; ensured a predefined ceiling (`32.0 GiB` or `--storage-write-budget-gb`) never acts as write approval without explicit `--approve-storage-writes` / TUI **Approve Write Budget**; gated dataset init, writes, verify, and burn-in storage; and persisted partial writes on interrupt/abort before cleanup.
+- **SMART / NVMe / SAS Counter Accuracy (`SF-036`):** Preserved raw ATA SMART attributes, units, and conversion formulas; added ATA GP Log 0x04 and SAS `gigabytes_processed` parsing; and avoided guessing 512B/sector scaling on unverified vendor-specific ATA attributes (`raw_only_unreliable_unit`).
+- **CPU, NUMA & PCIe Topology Discovery & Reports (`SF-037`):** Extended read-only sysfs/`lscpu`/`numactl`/`lspci`/SMBIOS/optional Redfish discovery for socket/core/thread maps, NUMA capacities and distance matrices, cache hierarchy, PCIe parent bridge & root port chains, link speeds/widths, unambiguous NUMA->socket links, slot/riser provenance, and NIC/storage associations; added topology sections to `results.json` and `report.html`.
+- **Safety Incident Persistence (`SF-038`):** Separated `current_safety_state` from immutable `historical_incident_state` (`highest_severity_observed`, timestamps, affected workloads, abort reasons, and `final_inspection_disposition`) so subsequent normal samples never conceal an earlier safety abort.
+- **Execution Status Semantics (`SF-039`):** Separated `execution_finalized`, `all_selected_tests_completed`, `all_mandatory_completed`, `safety_aborted`, `execution_outcome`, and `engineering_acceptance_status` so an aborted inspection never reports `execution_completed: true` or `COMPLETE`.
+- **Active-Load Power Measurement Timing (`SF-040`):** Moved RAPL/BMC load power sampling strictly inside active `stress-ng` execution (`proc.poll() is None`), discarding post-exit cooldown intervals and recording timestamped baseline and sustained-load average/peak metrics without conflating CPU package power with total server power.
+- **PCIe AER & Error Evidence Coverage (`SF-041`):** Distinguished full (`N/N`), partial (`X/Y`), and unavailable PCIe AER/EDAC/MCE monitoring across discovery, health diff, `pcie_aer_check`, `results.json`, and `report.html` so partial monitoring returns `REVIEW_REQUIRED` instead of `PASS`.
+
 ## [0.9.4] - 2026-12-05 (Pre-Release)
 
 > **Qualification Status:** Preserves all `v0.9.2` safety hardening and `v0.9.3` AWS S3 delivery while enforcing controlled hardware inspection limits and cumulative storage write budgets. Verified in automated software/fault-injection/Textual TUI tests and CI. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING (`v1.0.0` reserved).**

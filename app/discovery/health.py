@@ -54,27 +54,74 @@ def _read_mce_count() -> int | None:
     return None
 
 
-def _read_pcie_aer_counts() -> dict[str, dict[str, int]]:
+def _inspect_pcie_aer_evidence(
+    inventory: dict[str, Any] | None = None,
+    pci_root: str = "/sys/bus/pci/devices",
+) -> tuple[dict[str, dict[str, int]], dict[str, Any]]:
+    """Inspect sysfs AER counter readability and lspci AER capabilities across all PCIe devices."""
     out: dict[str, dict[str, int]] = {}
-    pci_root = Path("/sys/bus/pci/devices")
-    if not pci_root.is_dir():
-        return out
-    for dev in sorted(pci_root.iterdir()):
-        dev_counts: dict[str, int] = {}
-        for kind in ("aer_dev_correctable", "aer_dev_nonfatal", "aer_dev_fatal"):
-            p = dev / kind
-            if p.is_file():
-                total = 0
-                for line in read_text(p).splitlines():
-                    parts = line.split()
-                    if len(parts) == 2 and parts[0].startswith("TOTAL_ERR"):
-                        try:
-                            total = int(parts[1])
-                        except ValueError:
-                            pass
-                dev_counts[kind] = total
-        if dev_counts:
-            out[dev.name] = dev_counts
+    root = Path(pci_root)
+    total_pci = 0
+    readable_devs = 0
+    unreadable_devs = 0
+    unreadable_bdfs: list[str] = []
+
+    if root.is_dir():
+        for dev in sorted(root.iterdir()):
+            total_pci += 1
+            dev_counts: dict[str, int] = {}
+            saw_file = False
+            saw_err = False
+            for kind in ("aer_dev_correctable", "aer_dev_nonfatal", "aer_dev_fatal"):
+                p = dev / kind
+                if p.is_file():
+                    saw_file = True
+                    try:
+                        txt = p.read_text(encoding="utf-8", errors="replace")
+                        parsed_total = False
+                        total = 0
+                        for line in txt.splitlines():
+                            parts = line.split()
+                            if len(parts) == 2 and parts[0].startswith("TOTAL_ERR"):
+                                total = int(parts[1])
+                                parsed_total = True
+                        if parsed_total:
+                            dev_counts[kind] = total
+                        else:
+                            saw_err = True
+                    except (OSError, ValueError):
+                        saw_err = True
+            if dev_counts:
+                out[dev.name] = dev_counts
+                readable_devs += 1
+            elif saw_file or saw_err:
+                unreadable_devs += 1
+                unreadable_bdfs.append(dev.name)
+
+    inv_pcie = ((inventory or {}).get("pcie") or {}).get("pcie_devices") or []
+    total_pcie = len(inv_pcie)
+    aer_lspci_capable = sum(1 for d in inv_pcie if d.get("aer_cesta") or d.get("aer_uesta"))
+    if readable_devs == 0 and aer_lspci_capable == 0:
+        cov_status = "unavailable"
+    elif readable_devs > 0 and unreadable_devs == 0 and (total_pcie == 0 or readable_devs >= total_pcie):
+        cov_status = "full"
+    else:
+        cov_status = "partial"
+
+    meta = {
+        "total_pci_devices": total_pci,
+        "total_pcie_devices": total_pcie or readable_devs,
+        "aer_sysfs_readable_devices": readable_devs,
+        "aer_sysfs_unreadable_devices": unreadable_devs,
+        "unreadable_bdfs": unreadable_bdfs[:20],
+        "aer_capable_lspci_devices": aer_lspci_capable,
+        "coverage_status": cov_status,
+    }
+    return out, meta
+
+
+def _read_pcie_aer_counts(pci_root: str = "/sys/bus/pci/devices") -> dict[str, dict[str, int]]:
+    out, _ = _inspect_pcie_aer_evidence(pci_root=pci_root)
     return out
 
 
@@ -185,8 +232,28 @@ def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None
     mce = _read_mce_count()
     if mce is None:
         limitations.append("MCE counter unavailable (rasdaemon / ras-mc-ctl not active)")
-    aer = _read_pcie_aer_counts()
+    aer, aer_meta = _inspect_pcie_aer_evidence(inventory)
+    if aer_meta["coverage_status"] == "unavailable":
+        limitations.append("PCIe AER sysfs/lspci counters unavailable in this environment.")
+    elif aer_meta["coverage_status"] == "partial":
+        limitations.append(
+            f"PCIe AER coverage is partial: sysfs readable on {aer_meta['aer_sysfs_readable_devices']}/"
+            f"{aer_meta['total_pcie_devices']} PCIe device(s) (lspci AER registers={aer_meta['aer_capable_lspci_devices']})."
+        )
     throttle = _read_thermal_throttle_count()
+    err_cov = {
+        "ecc_edac": {
+            "readable": ecc_ue is not None,
+            "status": "readable" if ecc_ue is not None else "unavailable",
+        },
+        "mce": {
+            "readable": mce is not None,
+            "sysfs_present": Path("/sys/devices/system/machinecheck").is_dir(),
+            "ras_mc_ctl_available": bool(which("ras-mc-ctl")),
+            "status": "readable" if mce is not None else "unavailable",
+        },
+        "pcie_aer": aer_meta,
+    }
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         f_dmesg = pool.submit(_read_dmesg, evidence_dir, label)
@@ -247,6 +314,7 @@ def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None
         bmc_sel_count=sel_count,
         bmc_sel_critical=sel_crit,
         kernel_hw_errors=hw_errors,
+        error_monitoring_coverage=err_cov,
         limitations=limitations,
     )
 
@@ -279,6 +347,8 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
     aer_fatal: int | None
     aer_nonfatal: int | None
     aer_corr: int | None
+    aer_meta_post = (post.error_monitoring_coverage or {}).get("pcie_aer") or {}
+    aer_cov_status = aer_meta_post.get("coverage_status") or ("unavailable" if not post.pcie_aer_counts else "full")
     if baseline.pcie_aer_counts and post.pcie_aer_counts:
         aer_fatal = aer_nonfatal = aer_corr = 0
         for bdf, pcounts in post.pcie_aer_counts.items():
@@ -286,7 +356,10 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
             aer_fatal += max(0, pcounts.get("aer_dev_fatal", 0) - bcounts.get("aer_dev_fatal", 0))
             aer_nonfatal += max(0, pcounts.get("aer_dev_nonfatal", 0) - bcounts.get("aer_dev_nonfatal", 0))
             aer_corr += max(0, pcounts.get("aer_dev_correctable", 0) - bcounts.get("aer_dev_correctable", 0))
-        metric_status["pcie_aer"] = "measured_delta" if (aer_fatal or aer_nonfatal or aer_corr) else "measured_zero"
+        if aer_cov_status == "partial":
+            metric_status["pcie_aer"] = "measured_delta_partial" if (aer_fatal or aer_nonfatal or aer_corr) else "measured_zero_partial"
+        else:
+            metric_status["pcie_aer"] = "measured_delta" if (aer_fatal or aer_nonfatal or aer_corr) else "measured_zero"
     else:
         aer_fatal = aer_nonfatal = aer_corr = None
         if not baseline.pcie_aer_counts and not post.pcie_aer_counts:
@@ -316,6 +389,10 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
         b_hw = binfo.get("host_bytes_written") if binfo.get("host_bytes_written") is not None else b_nv.get("host_bytes_written")
         p_hw = pinfo.get("host_bytes_written") if pinfo.get("host_bytes_written") is not None else p_nv.get("host_bytes_written")
         hw_delta, hw_status = _counter_delta(b_hw, p_hw)
+        b_wmeta = (binfo.get("io_counters") or {}).get("write") or b_nv.get("io_counters", {}).get("write") or {}
+        p_wmeta = (pinfo.get("io_counters") or {}).get("write") or p_nv.get("io_counters", {}).get("write") or {}
+        if hw_status == "unavailable" and (b_wmeta.get("raw_value") is not None or p_wmeta.get("raw_value") is not None) and p_wmeta.get("unit_reliable") is False:
+            hw_status = "raw_only_unreliable_unit"
         b_poh = binfo.get("power_on_hours") if binfo.get("power_on_hours") is not None else b_nv.get("power_on_hours")
         p_poh = pinfo.get("power_on_hours") if pinfo.get("power_on_hours") is not None else p_nv.get("power_on_hours")
         b_pc = binfo.get("power_cycles") if binfo.get("power_cycles") is not None else b_nv.get("power_cycles")
@@ -334,6 +411,12 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
             "host_bytes_written_post": p_hw,
             "host_bytes_written_delta": hw_delta,
             "host_bytes_written_status": hw_status,
+            "host_bytes_written_unit": p_wmeta.get("unit") or b_wmeta.get("unit"),
+            "host_bytes_written_provenance": p_wmeta.get("provenance") or b_wmeta.get("provenance"),
+            "host_bytes_written_conversion_formula": p_wmeta.get("conversion_formula") or b_wmeta.get("conversion_formula"),
+            "host_bytes_written_unit_reliable": p_wmeta.get("unit_reliable") if p_wmeta else b_wmeta.get("unit_reliable"),
+            "host_bytes_written_raw_baseline": b_wmeta.get("raw_value"),
+            "host_bytes_written_raw_post": p_wmeta.get("raw_value"),
             "temperature_baseline_c": binfo.get("temperature_c") if binfo.get("temperature_c") is not None else b_nv.get("temperature_c"),
             "temperature_post_c": pinfo.get("temperature_c") if pinfo.get("temperature_c") is not None else p_nv.get("temperature_c"),
         }
@@ -442,6 +525,12 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
     for mk, st in metric_status.items():
         if st == "counter_reset":
             warns.append(f"Hardware counter reset observed for {mk}; delta could not be computed cleanly.")
+        elif st in ("measured_zero_partial", "measured_delta_partial"):
+            ameta = (post.error_monitoring_coverage or {}).get("pcie_aer") or {}
+            warns.append(
+                f"PCIe AER monitoring is partial ({ameta.get('aer_sysfs_readable_devices', '?')}/"
+                f"{ameta.get('total_pcie_devices', '?')} PCIe device(s) readable); cannot claim complete PCIe error-free validation."
+            )
 
     return HealthDiff(
         baseline_label=baseline.label,
@@ -465,6 +554,7 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
         metric_status=metric_status,
         storage_endurance_deltas=storage_endurance_deltas,
         fan_psu_changes=fan_psu_changes,
+        error_monitoring_coverage=dict(post.error_monitoring_coverage or baseline.error_monitoring_coverage or {}),
         unavailable_metrics=unavailable_metrics,
         critical_findings=crit,
         warnings=warns,

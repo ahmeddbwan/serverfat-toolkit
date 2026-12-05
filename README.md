@@ -4,7 +4,7 @@
 
 > **Design Principle:** *Simple to operate, powerful and reliable internally.*
 >
-> **Release & Qualification Status:** `v0.9.4` (**Pre-Release**). Strengthened with three explicit inspection safety scopes, mandatory pre-test safety gating, progressive CPU stress (`25% -> 50% -> 75%`), 50% conservative memory defaults, cumulative storage write-budget enforcement, 5-state safety response policy, and Safety Compliance Summary reporting — while preserving `v0.9.2` safety fixes and `v0.9.3` presigned AWS S3 delivery. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes; stress testing is never risk-free).
+> **Release & Qualification Status:** `v0.9.5` (**Pre-Release**). Addresses `SF-033`–`SF-041` (burn-in `--vm-keep --vm-madvise normal` + process swap attribution, authoritative effective memory policy reporting, mandatory `--approve-storage-writes` across `standard` and `dell-r760` + partial-write budget persistence, SMART unit provenance, CPU/NUMA/PCIe topology discovery & report views, persistent safety incident states, accurate `execution_completed` vs aborted status semantics, strictly active-load RAPL/BMC power timing, and partial vs full PCIe AER/EDAC/MCE coverage) while preserving `SF-001`–`SF-032` and `v0.9.3` presigned AWS S3 delivery. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes; stress testing is never risk-free).
 
 ---
 
@@ -57,7 +57,7 @@ On a clean Ubuntu 24.04 Server with internet access (or an offline bundle placed
 git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
 cd serverfat-toolkit
 # Recommended: check out a specific verified tag across all servers under test
-git checkout v0.9.4
+git checkout v0.9.5
 sudo ./serverfat.sh
 ```
 

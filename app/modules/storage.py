@@ -155,16 +155,19 @@ def _fio_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config
     pol = profile.get("safety_policies") or {}
     tid = str(run_config.get("_current_precheck_test_id") or "")
     wprof = STORAGE_WORKLOAD_PROFILES.get(tid)
-    if wprof and wprof["is_write_intensive"] and pol.get("require_storage_write_approval"):
-        if not run_config.get("approve_storage_writes") and run_config.get("storage_write_budget_gb") is None:
+    if wprof and (wprof["is_write_intensive"] or wprof.get("dataset_prep_writes")) and pol.get("require_storage_write_approval"):
+        if not run_config.get("approve_storage_writes"):
             return PreconditionResult(
                 ready=False,
                 execution_status=ExecutionStatus.BLOCKED,
                 blocker_scope=BlockerScope.TEST,
                 readiness_state=TestReadinessState.REQUIRES_CONFIGURATION,
                 action_target="config:storage",
-                reason="Write-intensive storage workload requires explicit write-budget approval (--approve-storage-writes --storage-write-budget-gb).",
-                remediation="Approve a storage logical write budget derived from SSD DWPD/TBW endurance and project policy.",
+                reason=(
+                    "Storage workload requires explicit operator write approval (--approve-storage-writes); "
+                    "a profile budget ceiling does not grant approval."
+                ),
+                remediation="Explicitly approve storage writes and set a logical write budget (--approve-storage-writes --storage-write-budget-gb).",
             )
     return PreconditionResult(ready=True, readiness_state=TestReadinessState.READY, target_meta=meta)
 
@@ -274,7 +277,8 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
                 "ioengine": fio_ioengine, "direct": fio_direct,
                 "size_mb": size_mb, "rwmixread": rwmix, "verify": verify,
                 "cache_policies": cache_policies, "job_file": str(job_file),
-                "workdir": str(wd.path), "backing_disks": list(backing),
+                "workdir": str(wd.path), "test_file_path": str(test_file),
+                "backing_disks": list(backing),
                 "write_budget_plan": bplan, "target_meta": meta,
             },
             pre_exec_check=_pre_exec,

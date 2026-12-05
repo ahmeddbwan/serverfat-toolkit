@@ -272,7 +272,6 @@ def main(argv: list[str] | None = None) -> int:
                 print("ERROR: --storage-write-budget-gb must be > 0.", file=sys.stderr)
                 return 2
             rcfg["storage_write_budget_gb"] = float(args.storage_write_budget_gb)
-            rcfg["approve_storage_writes"] = True
         if args.cpu_stress_stages:
             try:
                 stages = [int(x.strip()) for x in args.cpu_stress_stages.split(",") if x.strip()]

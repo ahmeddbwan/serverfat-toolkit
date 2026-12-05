@@ -122,8 +122,13 @@ def _alloc_kwargs(profile: dict[str, Any], run_config: dict[str, Any], node: int
 
 
 def _safe_alloc(profile: dict[str, Any], run_config: dict[str, Any], node: int | str | None = None) -> tuple[int, dict[str, Any]]:
-    alloc, info = calculate_safe_memory_bytes(mem_info_map=meminfo(), **_alloc_kwargs(profile, run_config, node))
+    kw = _alloc_kwargs(profile, run_config, node)
+    alloc, info = calculate_safe_memory_bytes(mem_info_map=meminfo(), **kw)
     req = info.get("requested_bytes")
+    if req is None:
+        req = (info.get("limits") or {}).get("requested_pct_of_available")
+    info["effective_requested_bytes"] = req
+    info["effective_mem_alloc_pct"] = kw.get("requested_pct")
     info["requested_exceeds_safe"] = bool(req is not None and req > alloc)
     return alloc, info
 
@@ -341,6 +346,7 @@ def _run_memtester_numa_parallel(profile: dict[str, Any], inventory: dict[str, A
     return {
         "numa_parallel": True,
         "per_node": per_node,
+        "effective_mem_alloc_pct": agg_info.get("effective_mem_alloc_pct"),
         "planned_mb": total_planned_mb,
         "got_mb": got_total,
         "tested_mb": tested_total if all_complete else 0,
@@ -384,7 +390,10 @@ def _build_memtester_plan(profile: dict[str, Any], inventory: dict[str, Any], ru
             internal_fn=_run_memtester_numa_parallel,
             timeout_s=safety_timeout_s,
             target=f"{total_mb} MiB across {len(node_plan)} NUMA nodes",
-            parameters={"allocated_mb": total_mb, "passes": passes, "numa_parallel": True,
+            parameters={"requested_mb": (info["effective_requested_bytes"] // _MIB) if info.get("effective_requested_bytes") else total_mb,
+                        "allocated_mb": total_mb, "safe_budget_mb": int(info["allocated_mb"]),
+                        "effective_mem_alloc_pct": info.get("effective_mem_alloc_pct"),
+                        "passes": passes, "numa_parallel": True,
                         "node_plan": node_plan, "total_mb": phys_installed_bytes // _MIB,
                         "os_visible_mb": info["total_bytes"] // _MIB},
             limitations=[info["limitation"], "Bounded NUMA-parallel userspace memtester; excludes kernel-reserved RAM."],
@@ -424,8 +433,10 @@ def _build_memtester_plan(profile: dict[str, Any], inventory: dict[str, Any], ru
         argv=[*limit, *argv],
         timeout_s=safety_timeout_s,
         target=f"{mb} MiB userspace" + (f" on NUMA node {node}" if node is not None else ""),
-        parameters={"requested_mb": (info["requested_bytes"] // _MIB) if info.get("requested_bytes") else None,
-                    "allocated_mb": mb, "safe_budget_mb": safe_budget_mb, "passes": passes, "numa_node": node,
+        parameters={"requested_mb": (info["effective_requested_bytes"] // _MIB) if info.get("effective_requested_bytes") else mb,
+                    "allocated_mb": mb, "safe_budget_mb": safe_budget_mb,
+                    "effective_mem_alloc_pct": info.get("effective_mem_alloc_pct"),
+                    "passes": passes, "numa_node": node,
                     "total_mb": phys_installed_bytes // _MIB, "physically_installed_bytes": phys_installed_bytes,
                     "installed_source": phys_source, "os_visible_bytes": os_visible_bytes,
                     "available_bytes": int(info.get("available_bytes") or 0),
@@ -447,6 +458,7 @@ def _parse_memtester_res(stdout: str, stderr: str, plan: CommandPlan, ev_dir: Pa
     got = m.get("got_mb")
     tested = m.get("tested_mb") or 0
     m["planned_mb"] = req
+    m["effective_mem_alloc_pct"] = plan.parameters.get("effective_mem_alloc_pct")
     m["coverage"] = memory_coverage_report(
         phys_bytes,
         (plan.parameters.get("requested_mb") or req or 0) * _MIB if (plan.parameters.get("requested_mb") or req) else None,
@@ -503,7 +515,7 @@ def _build_mem_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], r
     per_mb = per_worker_bytes // _MIB
     total_planned = workers * per_mb
     argv = ["stress-ng", "--vm", str(workers), "--vm-bytes", f"{per_mb}M", "--vm-method", "all",
-            "--vm-keep", "--verify", "--metrics-brief", "--timeout", f"{dur}s"]
+            "--vm-keep", "--vm-madvise", "normal", "--verify", "--metrics-brief", "--timeout", f"{dur}s"]
     if node is not None:
         if not which("numactl"):
             raise RuntimeError("NUMA node selected but numactl is not installed.")
@@ -528,11 +540,16 @@ def _build_mem_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], r
             "workers": workers,
             "requested_workers": desired,
             "per_worker_mb": per_mb,
+            "requested_mb": (info["effective_requested_bytes"] // _MIB) if info.get("effective_requested_bytes") else total_planned,
             "total_mb": total_planned,
             "safe_budget_mb": info["allocated_mb"],
+            "effective_mem_alloc_pct": info.get("effective_mem_alloc_pct"),
             "physically_installed_mb": phys_installed_mb,
             "installed_mb": phys_installed_mb,
+            "installed_source": str(mem_inv.get("total_installed_source") or "os"),
             "os_visible_mb": os_visible_mb,
+            "available_bytes": int(info.get("available_bytes") or 0),
+            "reserved_mb": info["reserved_bytes"] // _MIB,
             "numa_node": node,
             "duration_s": dur,
             "configured_duration": dspec.to_dict(),
@@ -544,6 +561,29 @@ def _build_mem_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], r
         pre_exec_check=_pre_exec,
         components=("cpu", "dimm"),
     )
+
+
+def _parse_mem_stress_res(stdout: str, stderr: str, plan: CommandPlan, ev_dir: Path) -> dict[str, Any]:
+    m = parse_stress_ng(stdout + "\n" + stderr)
+    phys_bytes = int((plan.parameters.get("physically_installed_mb") or plan.parameters.get("total_mb") or 0) * _MIB)
+    os_vis_bytes = int((plan.parameters.get("os_visible_mb") or 0) * _MIB) or phys_bytes
+    req_mb = plan.parameters.get("requested_mb") or plan.parameters.get("total_mb")
+    alloc_mb = plan.parameters.get("total_mb")
+    safe_mb = plan.parameters.get("safe_budget_mb") or alloc_mb
+    m["effective_mem_alloc_pct"] = plan.parameters.get("effective_mem_alloc_pct")
+    m["coverage"] = memory_coverage_report(
+        phys_bytes,
+        int(req_mb * _MIB) if req_mb is not None else None,
+        int(alloc_mb * _MIB) if alloc_mb is not None else None,
+        None,
+        None,
+        os_visible_bytes=os_vis_bytes,
+        available_bytes=plan.parameters.get("available_bytes"),
+        reserved_bytes=(plan.parameters.get("reserved_mb") or 0) * _MIB if plan.parameters.get("reserved_mb") is not None else None,
+        approved_safe_bytes=int(safe_mb * _MIB) if safe_mb is not None else None,
+        installed_source=str(plan.parameters.get("installed_source") or "os"),
+    )
+    return m
 
 
 def _eval_mem_stress(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
@@ -720,7 +760,7 @@ def get_tests() -> list[TestSpec]:
             estimated_duration_s=600,
             precheck=_mem_alloc_precheck,
             build_plan=_build_mem_stress_plan,
-            parse_result=lambda out, err, *_: parse_stress_ng(out + "\n" + err),
+            parse_result=_parse_mem_stress_res,
             evaluate_acceptance=_eval_mem_stress,
         ),
         TestSpec(

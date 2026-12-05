@@ -136,12 +136,30 @@ def collect_redfish(bmc: dict[str, Any] | None) -> dict[str, Any]:
         ch_href = ((ch_col.get("Members") or [{}])[0]).get("@odata.id", "/redfish/v1/Chassis/System.Embedded.1")
         thermal_doc: dict[str, Any] = {}
         power_doc: dict[str, Any] = {}
+        pcie_slots_norm: list[dict[str, Any]] = []
         try:
             thermal_doc = _make_request(bmc, f"{ch_href}/Thermal")
         except Exception:
             pass
         try:
             power_doc = _make_request(bmc, f"{ch_href}/Power")
+        except Exception:
+            pass
+        try:
+            slots_doc = _make_request(bmc, f"{ch_href}/PCIeSlots")
+            for sl in slots_doc.get("Slots") or []:
+                if not isinstance(sl, dict):
+                    continue
+                loc = sl.get("Location") or {}
+                part = (loc.get("PartLocation") or {}) if isinstance(loc, dict) else {}
+                lbl = part.get("ServiceLabel") or sl.get("SlotType") or loc.get("Info")
+                pcie_slots_norm.append({
+                    "slot_label": lbl,
+                    "location": part.get("LocationType") or loc.get("Info"),
+                    "lanes": sl.get("Lanes"),
+                    "pcie_type": sl.get("PCIeType"),
+                    "links": [lnk.get("@odata.id") for lnk in ((sl.get("Links") or {}).get("PCIeDevice") or []) if isinstance(lnk, dict)],
+                })
         except Exception:
             pass
 
@@ -154,6 +172,8 @@ def collect_redfish(bmc: dict[str, Any] | None) -> dict[str, Any]:
             pass
 
         norm = parse_redfish_payloads(sys_doc, thermal_doc, power_doc, sel_doc)
+        if pcie_slots_norm:
+            norm["pcie_slots"] = pcie_slots_norm
         return {"available": True, **norm}
     except Exception as exc:
         return {"available": False, "reason": str(exc)}

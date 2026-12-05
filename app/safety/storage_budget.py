@@ -75,24 +75,24 @@ def resolve_target_write_budget(
 
     approved_bytes: int | None = None
     source = "unapproved"
-    if op_budget_gb is not None:
-        approved_bytes = max(0, int(float(op_budget_gb) * _GIB))
-        source = "operator_approved"
-    elif pol_budget_gb is not None:
-        if not approval_required or explicit_approved:
+    if explicit_approved or not approval_required:
+        if op_budget_gb is not None:
+            approved_bytes = max(0, int(float(op_budget_gb) * _GIB))
+            source = "operator_approved" if explicit_approved else "operator_budget_no_gate"
+        elif pol_budget_gb is not None:
             approved_bytes = max(0, int(float(pol_budget_gb) * _GIB))
-            source = "profile_policy"
+            source = "operator_approved_profile_ceiling" if explicit_approved else "profile_policy"
         else:
-            source = "awaiting_operator_approval"
-    elif not approval_required or explicit_approved:
-        free_b = int((target_meta or {}).get("free_bytes") or (64 * _GIB))
-        approved_bytes = max(256 * _MIB, min(32 * _GIB, int(free_b * 0.25)))
-        source = "operator_approved_derived" if explicit_approved else "derived_conservative_cap"
+            free_b = int((target_meta or {}).get("free_bytes") or (64 * _GIB))
+            approved_bytes = max(256 * _MIB, min(32 * _GIB, int(free_b * 0.25)))
+            source = "operator_approved_derived" if explicit_approved else "derived_conservative_cap"
     else:
         source = "awaiting_operator_approval"
 
-    is_approved = (approved_bytes is not None and approved_bytes > 0) and (
-        not approval_required or explicit_approved or op_budget_gb is not None
+    is_approved = bool(
+        (not approval_required or explicit_approved)
+        and approved_bytes is not None
+        and approved_bytes > 0
     )
     raid_info = _raid_attribution_info(inventory, target_meta)
     return {
@@ -100,6 +100,8 @@ def resolve_target_write_budget(
         "approved": is_approved,
         "approved_budget_bytes": approved_bytes,
         "approved_budget_gb": round(approved_bytes / _GIB, 3) if approved_bytes is not None else None,
+        "policy_ceiling_gb": float(pol_budget_gb) if pol_budget_gb is not None else None,
+        "requested_budget_gb": float(op_budget_gb) if op_budget_gb is not None else None,
         "budget_source": source,
         "policy_note": pol.get("storage_write_budget_policy_note")
         or "Cumulative logical write budget tracks dataset init, seq/rand/mixed writes, verify, and burn-in I/O.",
@@ -187,10 +189,10 @@ class StorageWriteBudgetTracker:
         )
         tkey, rec = self.ensure_target(target_meta, target_path)
 
-        if wprof["is_write_intensive"] and rec["approval_required"] and not rec["approved"]:
+        if (wprof["is_write_intensive"] or wprof.get("dataset_prep_writes")) and rec["approval_required"] and not rec["approved"]:
             return False, (
-                f"Write-intensive storage workload '{test_id}' requires explicit operator approval and an approved "
-                "write budget (set --approve-storage-writes / --storage-write-budget-gb)."
+                f"Storage workload '{test_id}' writes to storage (dataset init or write/verify I/O) and requires "
+                "explicit operator approval (--approve-storage-writes); a profile budget ceiling is not approval."
             ), {"target_path": tkey, "remaining_budget_bytes": 0}
 
         budget_total = rec.get("approved_budget_bytes")
@@ -272,6 +274,7 @@ class StorageWriteBudgetTracker:
         runtime_limit_s: int | None,
         capped_io_size_bytes: int | None,
         target_path: str | Path | None = None,
+        attempt_status: str = "completed",
     ) -> dict[str, Any]:
         tkey, rec = self.ensure_target(target_meta, target_path)
         total_written = max(0, int(dataset_prep_bytes)) + max(0, int(fio_write_bytes))
@@ -280,15 +283,17 @@ class StorageWriteBudgetTracker:
         if budget is not None:
             rec["remaining_budget_bytes"] = max(0, int(budget) - int(rec["actual_logical_write_bytes"]))
 
-        stopped_by = "completed"
-        if capped_io_size_bytes and fio_write_bytes > 0 and runtime_limit_s and actual_runtime_s < 0.9 * float(runtime_limit_s):
-            stopped_by = "write_budget_limit"
-        elif runtime_limit_s and actual_runtime_s >= 0.9 * float(runtime_limit_s):
-            stopped_by = "runtime_limit"
+        stopped_by = attempt_status if attempt_status not in ("completed", "") else "completed"
+        if attempt_status == "completed":
+            if capped_io_size_bytes and fio_write_bytes > 0 and runtime_limit_s and actual_runtime_s < 0.9 * float(runtime_limit_s):
+                stopped_by = "write_budget_limit"
+            elif runtime_limit_s and actual_runtime_s >= 0.9 * float(runtime_limit_s):
+                stopped_by = "runtime_limit"
 
         ev = {
             "recorded_at": now_iso(),
             "test_id": test_id,
+            "attempt_status": attempt_status,
             "dataset_prep_bytes": int(dataset_prep_bytes),
             "fio_write_bytes": int(fio_write_bytes),
             "total_logical_write_bytes": total_written,

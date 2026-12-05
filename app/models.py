@@ -353,6 +353,7 @@ class HealthSnapshot:
     bmc_sel_count: int | None = None
     bmc_sel_critical: list[str] = field(default_factory=list)
     kernel_hw_errors: list[dict[str, Any]] = field(default_factory=list)
+    error_monitoring_coverage: dict[str, Any] = field(default_factory=dict)
     limitations: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -360,7 +361,8 @@ class HealthSnapshot:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "HealthSnapshot":
-        return cls(**d)
+        allowed = {f.name for f in cls.__dataclass_fields__.values()}
+        return cls(**{k: v for k, v in d.items() if k in allowed})
 
 
 @dataclass
@@ -386,6 +388,7 @@ class HealthDiff:
     metric_status: dict[str, str] = field(default_factory=dict)
     storage_endurance_deltas: dict[str, dict[str, Any]] = field(default_factory=dict)
     fan_psu_changes: list[str] = field(default_factory=list)
+    error_monitoring_coverage: dict[str, Any] = field(default_factory=dict)
     unavailable_metrics: list[str] = field(default_factory=list)
     critical_findings: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -445,6 +448,7 @@ class RunState:
     human_approval: dict[str, str] = field(default_factory=default_human_approval)
     safety_gate_report: dict[str, Any] = field(default_factory=dict)
     safety_warnings: list[dict[str, Any]] = field(default_factory=list)
+    safety_incidents: list[dict[str, Any]] = field(default_factory=list)
     storage_write_budget: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -483,6 +487,7 @@ class RunState:
             "human_approval": dict(self.human_approval),
             "safety_gate_report": dict(self.safety_gate_report),
             "safety_warnings": list(self.safety_warnings),
+            "safety_incidents": list(self.safety_incidents),
             "storage_write_budget": dict(self.storage_write_budget),
         }
 

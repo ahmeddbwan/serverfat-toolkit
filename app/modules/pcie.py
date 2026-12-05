@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from app.discovery.health import _read_pcie_aer_counts
+from app.discovery.health import _inspect_pcie_aer_evidence, _read_pcie_aer_counts
 from app.models import AcceptanceStatus, CommandPlan, TestResult, TestSpec
 
 
@@ -86,10 +86,11 @@ def _eval_pcie_link(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[st
 
 
 def _run_pcie_aer(inventory: dict[str, Any], **_: Any) -> dict[str, Any]:
-    aer_sysfs = _read_pcie_aer_counts()
+    aer_sysfs, aer_meta = _inspect_pcie_aer_evidence(inventory)
     lspci_aer = []
     aer_capable_lspci = 0
-    for d in (inventory.get("pcie") or {}).get("pcie_devices") or []:
+    pcie_devs = (inventory.get("pcie") or {}).get("pcie_devices") or []
+    for d in pcie_devs:
         ce = d.get("aer_cesta") or ""
         ue = d.get("aer_uesta") or ""
         if ce or ue:
@@ -103,27 +104,59 @@ def _run_pcie_aer(inventory: dict[str, Any], **_: Any) -> dict[str, Any]:
     fatal_total = sum(v.get("aer_dev_fatal", 0) for v in aer_sysfs.values())
     nonfatal_total = sum(v.get("aer_dev_nonfatal", 0) for v in aer_sysfs.values())
     corr_total = sum(v.get("aer_dev_correctable", 0) for v in aer_sysfs.values())
+    total_pcie = max(len(pcie_devs), int(aer_meta.get("total_pcie_devices") or 0))
+    cov_status = aer_meta.get("coverage_status") or ("unavailable" if (len(aer_sysfs) == 0 and aer_capable_lspci == 0) else "partial")
+    limitations: list[str] = []
+    if cov_status == "partial":
+        limitations.append(
+            f"Partial PCIe AER evidence: sysfs AER readable on {len(aer_sysfs)}/{total_pcie} PCIe device(s) "
+            f"(lspci AER={aer_capable_lspci}, sysfs unreadable={aer_meta.get('aer_sysfs_unreadable_devices', 0)}); "
+            "complete PCIe error-free validation cannot be claimed."
+        )
+    elif cov_status == "unavailable":
+        limitations.append("PCIe AER counters/registers are unavailable in this environment.")
+
     return {
+        "total_pci_devices": aer_meta.get("total_pci_devices", 0),
+        "total_pcie_devices": total_pcie,
         "aer_sysfs_devices": len(aer_sysfs),
+        "aer_sysfs_unreadable_devices": aer_meta.get("aer_sysfs_unreadable_devices", 0),
         "aer_capable_lspci_devices": aer_capable_lspci,
+        "aer_coverage_status": cov_status,
+        "verified_zero_devices": len(aer_sysfs) if (fatal_total == 0 and nonfatal_total == 0 and corr_total == 0) else 0,
         "fatal_total": fatal_total,
         "nonfatal_total": nonfatal_total,
         "correctable_total": corr_total,
         "active_lspci_aer": lspci_aer,
-        "_stdout_log": f"PCIe AER: sysfs_devs={len(aer_sysfs)} lspci_aer_devs={aer_capable_lspci} fatal={fatal_total} nonfatal={nonfatal_total} correctable={corr_total}\n",
+        "limitations": limitations,
+        "_stdout_log": (
+            f"PCIe AER: coverage={cov_status} sysfs_readable={len(aer_sysfs)}/{total_pcie} "
+            f"lspci_aer_devs={aer_capable_lspci} fatal={fatal_total} nonfatal={nonfatal_total} correctable={corr_total}\n"
+        ),
     }
 
 
 def _eval_pcie_aer(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
-    if (res.metrics.get("aer_sysfs_devices") or 0) == 0 and (res.metrics.get("aer_capable_lspci_devices") or 0) == 0:
+    sysfs_cnt = int(res.metrics.get("aer_sysfs_devices") or 0)
+    lspci_cnt = int(res.metrics.get("aer_capable_lspci_devices") or 0)
+    total_pcie = int(res.metrics.get("total_pcie_devices") or 0)
+    if sysfs_cnt == 0 and lspci_cnt == 0:
         return AcceptanceStatus.NOT_EVALUATED, ["PCIe AER counters/registers unavailable in this environment."]
-    if res.metrics.get("fatal_total", 0) > 0 or res.metrics.get("nonfatal_total", 0) > 0:
+    if (res.metrics.get("fatal_total") or 0) > 0 or (res.metrics.get("nonfatal_total") or 0) > 0 or any(
+        e.get("type") == "uncorrectable" for e in (res.metrics.get("active_lspci_aer") or [])
+    ):
         return AcceptanceStatus.FAIL, [
             f"PCIe AER fatal={res.metrics.get('fatal_total')} nonfatal={res.metrics.get('nonfatal_total')}"
         ]
-    if res.metrics.get("correctable_total", 0) > 0 or res.metrics.get("active_lspci_aer"):
+    if (res.metrics.get("correctable_total") or 0) > 0 or res.metrics.get("active_lspci_aer"):
         return AcceptanceStatus.REVIEW_REQUIRED, ["PCIe AER correctable/historical flags observed; review baseline vs post-test diff."]
-    return AcceptanceStatus.PASS, ["Zero PCIe AER errors reported."]
+    cov = res.metrics.get("aer_coverage_status") or ("full" if (sysfs_cnt > 0 and (total_pcie == 0 or sysfs_cnt >= total_pcie)) else "partial")
+    if cov == "partial" or sysfs_cnt == 0:
+        return AcceptanceStatus.REVIEW_REQUIRED, [
+            f"Partial PCIe AER monitoring: verified 0 errors on {sysfs_cnt}/{total_pcie or lspci_cnt} PCIe device(s) "
+            f"(sysfs={sysfs_cnt}, lspci={lspci_cnt}); complete PCIe error-free validation not proven."
+        ]
+    return AcceptanceStatus.PASS, [f"Verified zero PCIe AER errors across all {sysfs_cnt}/{total_pcie or sysfs_cnt} readable PCIe device(s)."]
 
 
 def get_tests() -> list[TestSpec]:

@@ -27,8 +27,9 @@ from app.models import (
     TestSpec,
 )
 from app.execution.guard import WorkloadGuard
+from app.adapters.parsers import parse_fio_json
 from app.monitoring.bmc import poll_bmc
-from app.monitoring.collector import TelemetryCollector
+from app.monitoring.collector import TelemetryCollector, collect_swap_process_attribution
 from app.safety.guards import SafetyMonitor, evaluate_pre_test_safety_gate
 from app.safety.storage_budget import StorageWriteBudgetTracker
 from app.util import boot_id, now_iso, redact, tool_search_path, which, write_json
@@ -61,18 +62,23 @@ class ExecutionEngine:
         self.exec_class = getattr(env_report, "execution_class", "bare_metal_supported")
         self.bare_metal = str(self.exec_class).startswith("bare_metal")
         self.software_validation = bool(run_state.run_config.get("software_validation_mode"))
+        self.workloads_registry = self.run_dir / "workloads.json"
         self.safety = self._new_safety()
         self.write_budget = StorageWriteBudgetTracker(self.run_dir, self.profile, self.inventory, self.state.run_config)
         self.state.storage_write_budget = self.write_budget.snapshot()
         self._bmc_baseline: dict[str, Any] = {}
         want_bmc = self.bare_metal and (bool(bmc_cfg and bmc_cfg.get("host")) or bool(which("ipmitool")))
         self.telemetry = TelemetryCollector(self.run_dir, bmc_poll=self._bmc_poll if want_bmc else None)
-        self.workloads_registry = self.run_dir / "workloads.json"
         self._state_lock = threading.Lock()
 
     def _new_safety(self) -> SafetyMonitor:
-        return SafetyMonitor(self.profile, self.state.baseline_health, bare_metal=self.bare_metal,
-                             software_validation=self.software_validation)
+        return SafetyMonitor(
+            self.profile,
+            self.state.baseline_health,
+            bare_metal=self.bare_metal,
+            software_validation=self.software_validation,
+            swap_attribution_fn=lambda: collect_swap_process_attribution(self.workloads_registry),
+        )
 
     def _bmc_poll(self) -> dict[str, Any]:
         res = poll_bmc(self._bmc_baseline.get("sel"), bmc_cfg=self.bmc_cfg)
@@ -302,16 +308,40 @@ class ExecutionEngine:
             self.state.current_test_started_at = None
             self.state.current_test_configured_duration_s = None
             self.state.safety_warnings = list(getattr(self.safety, "warnings_log", []) or [])
-            self.state.storage_write_budget = self.write_budget.snapshot()
-            try:
-                write_json(self.evidence_dir / "safety_telemetry_summary.json", {
+            if self.state.global_safety_abort and hasattr(self.safety, "record_incident"):
+                self.safety.record_incident(
+                    "critical_abort",
+                    self.state.global_safety_reason or "Safety abort triggered.",
+                    test_id=self.state.global_safety_abort_test_id,
+                    metric="global_safety_abort",
+                )
+            elif self.state.status == "stopped" and hasattr(self.safety, "record_incident"):
+                self.safety.record_incident(
+                    "controlled_stop",
+                    "Run stopped safely by operator request.",
+                    metric="stop_request",
+                )
+            final_disp = (
+                "aborted_by_safety_policy"
+                if self.state.global_safety_abort
+                else ("stopped_by_operator" if self.state.status == "stopped" else "finalized")
+            )
+            tel_sum = (
+                self.safety.build_telemetry_summary(final_disp, self.state)
+                if hasattr(self.safety, "build_telemetry_summary")
+                else {
                     "recorded_at": now_iso(),
                     "max_observed_temps_c": dict(getattr(self.safety, "max_observed_temps_c", {}) or {}),
                     "observed_power_watts": list(getattr(self.safety, "observed_power_watts", []) or [])[-20:],
                     "warnings_log": list(getattr(self.safety, "warnings_log", []) or []),
                     "last_response_level": getattr(self.safety.last_response_level, "value", "normal"),
                     "last_response_detail": getattr(self.safety, "last_response_detail", ""),
-                })
+                }
+            )
+            self.state.safety_incidents = list((tel_sum.get("historical_incident_state") or {}).get("incidents") or [])
+            self.state.storage_write_budget = self.write_budget.snapshot()
+            try:
+                write_json(self.evidence_dir / "safety_telemetry_summary.json", tel_sum)
             except Exception:
                 pass
             self.save_state()
@@ -559,6 +589,7 @@ class ExecutionEngine:
         status = ExecutionStatus.COMPLETED
         fail_msg = ""
         guard = self._make_guard(spec)
+        storage_writes_recorded = False
 
         try:
             # Immediately-before-execution revalidation (target identity, memory, ...)
@@ -567,7 +598,7 @@ class ExecutionEngine:
                 if not ok_pre:
                     raise PreExecBlocked(why_pre)
             fresh_tel = self.telemetry.sample_once()
-            self.safety.begin_workload(fresh_tel)
+            self.safety.begin_workload(fresh_tel, test_id=spec.test_id)
             ok_g, why_g = self.safety.check_live(fresh_tel, requires_thermal=spec.requires_thermal_monitoring)
             if not ok_g:
                 raise SafetyAbortError(why_g)
@@ -638,8 +669,11 @@ class ExecutionEngine:
                                     runtime_limit_s=bplan.get("runtime_limit_s"),
                                     capped_io_size_bytes=bplan.get("capped_io_size_bytes"),
                                     target_path=bplan.get("target_path"),
+                                    attempt_status="completed",
                                 )
                                 res.metrics["write_budget_recorded"] = ev
+                                self.state.storage_write_budget = self.write_budget.snapshot()
+                                storage_writes_recorded = True
                         if spec.test_id == "system_burnin":
                             self.state.storage_write_budget = self.write_budget.snapshot()
         except PreExecBlocked as exc:
@@ -674,6 +708,38 @@ class ExecutionEngine:
                 guard.reap()
             except Exception:
                 pass
+            # Persist partial/interrupted/failed storage writes BEFORE cleanup removes the scratch file (SF-035)
+            if spec.test_id.startswith("storage_fio_") and not storage_writes_recorded and status != ExecutionStatus.BLOCKED:
+                bplan = (plan.parameters or {}).get("write_budget_plan") or {}
+                if bplan:
+                    raw_out = stdout_path.read_text(errors="replace") if stdout_path.exists() else ""
+                    parsed_part = parse_fio_json(raw_out) if raw_out.strip() else {}
+                    partial_write_bytes = int(parsed_part.get("write_io_bytes") or 0)
+                    prep_bytes = int(bplan.get("dataset_prep_bytes") or 0)
+                    tfile = (plan.parameters or {}).get("test_file_path")
+                    file_bytes = 0
+                    if tfile and os.path.isfile(str(tfile)):
+                        try:
+                            file_bytes = int(os.path.getsize(str(tfile)))
+                        except OSError:
+                            file_bytes = 0
+                    charged_fio = partial_write_bytes if partial_write_bytes > 0 else (file_bytes if prep_bytes == 0 else 0)
+                    charged_prep = min(prep_bytes, file_bytes) if (prep_bytes > 0 and file_bytes > 0) else 0
+                    ev = self.write_budget.record_actual_writes(
+                        spec.test_id,
+                        target_meta_for_budget,
+                        dataset_prep_bytes=charged_prep,
+                        fio_write_bytes=charged_fio,
+                        actual_runtime_s=round(time.monotonic() - t0, 2),
+                        runtime_limit_s=bplan.get("runtime_limit_s"),
+                        capped_io_size_bytes=bplan.get("capped_io_size_bytes"),
+                        target_path=bplan.get("target_path"),
+                        attempt_status=status.value,
+                    )
+                    res.metrics.setdefault("write_budget_recorded", ev)
+                    self.state.storage_write_budget = self.write_budget.snapshot()
+            elif spec.test_id == "system_burnin":
+                self.state.storage_write_budget = self.write_budget.snapshot()
             if plan.cleanup_fn:
                 try:
                     left = plan.cleanup_fn()

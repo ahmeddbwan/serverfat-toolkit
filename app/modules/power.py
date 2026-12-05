@@ -12,7 +12,7 @@ from app.duration import compute_process_timeout, resolve_test_duration
 from app.models import AcceptanceStatus, CommandPlan, RunInterruptedError, SafetyAbortError, TestResult, TestSpec
 from app.monitoring.collector import sample_telemetry
 from app.safety.guards import classify_sensor, sensor_limit, valid_temp
-from app.util import capture, read_text, terminate_process_group, which
+from app.util import capture, now_iso, read_text, terminate_process_group, which
 
 _POWER_LOAD_PRESETS = (("15s", 15, "seconds"), ("1m", 1, "minutes"), ("5m", 5, "minutes"), ("15m", 15, "minutes"))
 
@@ -53,52 +53,53 @@ def _read_rapl_domains_uj() -> dict[str, tuple[str, int, int | None]]:
     return domains
 
 
-def _measure_power_provenance(sample_s: float = 1.5, inventory: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Collect power measurements with explicit scope/source provenance.
-
-    Never labels Intel RAPL CPU package power as total system power.
-    """
+def _compute_rapl_interval_watts(
+    d0: dict[str, tuple[str, int, int | None]],
+    d1: dict[str, tuple[str, int, int | None]],
+    dt_s: float,
+) -> dict[str, Any]:
     measurements: list[dict[str, Any]] = []
-    d0 = _read_rapl_domains_uj()
-    if d0:
-        time.sleep(sample_s)
-        d1 = _read_rapl_domains_uj()
-        pkg_total = 0.0
-        has_pkg = False
-        dram_total = 0.0
-        has_dram = False
-        plat_w = None
-        for key, (scope, e0, mx) in d0.items():
-            if key not in d1:
-                continue
-            _, e1, _ = d1[key]
-            diff = (e1 - e0) if e1 >= e0 else ((mx - e0 + e1) if mx else -1)
-            if diff < 0:
-                continue
-            watts = round(diff / (sample_s * 1_000_000.0), 2)
-            measurements.append({
-                "sensor": key.split(":", 1)[1],
-                "scope": scope,
-                "watts": watts,
-                "unit": "W",
-                "source": "linux_rapl_powercap",
-                "method": f"energy_uj delta over {sample_s}s",
-            })
-            if scope == "cpu_package_power":
-                pkg_total += watts
-                has_pkg = True
-            elif scope == "dram_power":
-                dram_total += watts
-                has_dram = True
-            elif scope == "platform_power":
-                plat_w = watts
-    else:
-        has_pkg = has_dram = False
-        pkg_total = dram_total = 0.0
-        plat_w = None
+    pkg_total = dram_total = 0.0
+    has_pkg = has_dram = False
+    plat_w: float | None = None
+    if dt_s <= 0:
+        return {"cpu_package_watts": None, "dram_watts": None, "platform_watts": None, "measurements": []}
+    for key, (scope, e0, mx) in d0.items():
+        if key not in d1:
+            continue
+        _, e1, _ = d1[key]
+        diff = (e1 - e0) if e1 >= e0 else ((mx - e0 + e1) if mx else -1)
+        if diff < 0:
+            continue
+        watts = round(diff / (dt_s * 1_000_000.0), 2)
+        measurements.append({
+            "sensor": key.split(":", 1)[1],
+            "scope": scope,
+            "watts": watts,
+            "unit": "W",
+            "source": "linux_rapl_powercap",
+            "method": f"energy_uj delta over {dt_s:.2f}s",
+        })
+        if scope == "cpu_package_power":
+            pkg_total += watts
+            has_pkg = True
+        elif scope == "dram_power":
+            dram_total += watts
+            has_dram = True
+        elif scope == "platform_power":
+            plat_w = watts
+    return {
+        "cpu_package_watts": round(pkg_total, 2) if has_pkg else None,
+        "dram_watts": round(dram_total, 2) if has_dram else None,
+        "platform_watts": plat_w,
+        "measurements": measurements,
+    }
 
+
+def _sample_bmc_power(inventory: dict[str, Any] | None = None) -> tuple[float | None, str | None, list[dict[str, Any]]]:
     total_sys_w: float | None = None
     total_src: str | None = None
+    measurements: list[dict[str, Any]] = []
     rf_sys = ((inventory or {}).get("power_cooling") or {}).get("power_watts")
     if rf_sys is not None:
         total_sys_w = float(rf_sys)
@@ -131,9 +132,33 @@ def _measure_power_provenance(sample_s: float = 1.5, inventory: dict[str, Any] |
                     if total_sys_w is None and scope == "total_system_power":
                         total_sys_w = float(w)
                         total_src = "ipmitool_sdr"
+    return total_sys_w, total_src, measurements
 
-    pkg_w = round(pkg_total, 2) if has_pkg else None
-    dram_w = round(dram_total, 2) if has_dram else None
+
+def _measure_power_provenance(sample_s: float = 1.5, inventory: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Collect timestamped power measurements with explicit scope/source provenance.
+
+    Never labels Intel RAPL CPU package power as total system power.
+    """
+    measurements: list[dict[str, Any]] = []
+    d0 = _read_rapl_domains_uj()
+    pkg_w = dram_w = plat_w = None
+    if d0:
+        t0 = time.monotonic()
+        time.sleep(sample_s)
+        d1 = _read_rapl_domains_uj()
+        t1 = time.monotonic()
+        dt = t1 - t0
+        dt_s = dt if dt >= 0.5 * sample_s else sample_s
+        rapl = _compute_rapl_interval_watts(d0, d1, dt_s)
+        pkg_w = rapl["cpu_package_watts"]
+        dram_w = rapl["dram_watts"]
+        plat_w = rapl["platform_watts"]
+        measurements.extend(rapl["measurements"])
+
+    total_sys_w, total_src, bmc_meas = _sample_bmc_power(inventory)
+    measurements.extend(bmc_meas)
+
     limitations: list[str] = []
     if total_sys_w is None and pkg_w is not None:
         limitations.append(
@@ -225,13 +250,42 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
     dspec = resolve_test_duration(REGISTRY["power_cooling_load_check"], profile, run_config or {})
     dur = dspec.seconds if dspec else 15
 
+    # 1. Timestamped idle baseline before launching stress workload
+    base_start_iso = now_iso()
+    base_t0 = time.monotonic()
     idle_sample, prev_cpu = sample_telemetry()
-    idle_pwr = _measure_power_provenance(1.0, inventory=inventory)
-    load_pwr: dict[str, Any] = {}
+    idle_pwr = _measure_power_provenance(min(2.0, max(1.0, dur * 0.25)), inventory=inventory)
+    base_dt = round(time.monotonic() - base_t0, 2)
+    base_end_iso = now_iso()
+    baseline_meas = {
+        "started_at": base_start_iso,
+        "ended_at": base_end_iso,
+        "sampling_duration_s": base_dt,
+        "sample_count": 1 if idle_pwr.get("power_scope") != "unavailable" else 0,
+        "power_scope": idle_pwr.get("power_scope"),
+        "cpu_package_avg_watts": idle_pwr.get("cpu_package_power_watts"),
+        "cpu_package_peak_watts": idle_pwr.get("cpu_package_power_watts"),
+        "dram_avg_watts": idle_pwr.get("dram_power_watts"),
+        "platform_avg_watts": idle_pwr.get("platform_power_watts"),
+        "total_system_avg_watts": idle_pwr.get("total_system_power_watts"),
+        "total_system_peak_watts": idle_pwr.get("total_system_power_watts"),
+    }
+
     load_sample = idle_sample
     peak_temp = idle_sample.get("max_temp_c")
     stop_flag = (evidence_dir.parent.parent / "stop.request") if evidence_dir else None
     stress_executed = False
+
+    pkg_samples: list[float] = []
+    dram_samples: list[float] = []
+    plat_samples: list[float] = []
+    sys_samples: list[float] = []
+    util_samples: list[float] = []
+    last_load_meas: list[dict[str, Any]] = []
+    load_start_iso: str | None = None
+    load_end_iso: str | None = None
+    load_t0: float | None = None
+    load_t1: float | None = None
 
     def _check_live() -> None:
         if stop_flag and stop_flag.exists():
@@ -251,15 +305,62 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
         )
         try:
             deadline = time.monotonic() + compute_process_timeout(dur, min_overhead_s=30)
+            # Short settle wait while verifying process remains alive
+            settle_end = time.monotonic() + min(1.5, max(0.25, dur * 0.15))
+            while proc.poll() is None and time.monotonic() < settle_end:
+                _check_live()
+                time.sleep(min(0.25, max(0.05, settle_end - time.monotonic())))
+
+            load_start_iso = now_iso()
+            load_t0 = time.monotonic()
+            last_bmc_poll = 0.0
             while proc.poll() is None:
                 _check_live()
                 if time.monotonic() > deadline:
                     terminate_process_group(proc, grace_s=3.0)
                     raise RuntimeError("Power load check timed out.")
+
                 cur_s, prev_cpu = sample_telemetry(prev_cpu)
                 if cur_s.get("max_temp_c") is not None:
                     peak_temp = cur_s["max_temp_c"] if peak_temp is None else max(peak_temp, cur_s["max_temp_c"])
-                time.sleep(0.5)
+                if isinstance(cur_s.get("cpu_util_pct"), (int, float)):
+                    util_samples.append(float(cur_s["cpu_util_pct"]))
+                load_sample = cur_s
+
+                # Measure RAPL energy delta STRICTLY while stress-ng is alive (discard if it exits mid-interval)
+                d0 = _read_rapl_domains_uj()
+                t_a = time.monotonic()
+                step_end = t_a + 1.0
+                while proc.poll() is None and time.monotonic() < step_end:
+                    _check_live()
+                    time.sleep(min(0.25, max(0.05, step_end - time.monotonic())))
+                if proc.poll() is not None:
+                    break
+                d1 = _read_rapl_domains_uj()
+                t_b = time.monotonic()
+                if d0 and d1 and (t_b - t_a) >= 0.2:
+                    rapl = _compute_rapl_interval_watts(d0, d1, t_b - t_a)
+                    if rapl["cpu_package_watts"] is not None:
+                        pkg_samples.append(rapl["cpu_package_watts"])
+                    if rapl["dram_watts"] is not None:
+                        dram_samples.append(rapl["dram_watts"])
+                    if rapl["platform_watts"] is not None:
+                        plat_samples.append(rapl["platform_watts"])
+                    if rapl["measurements"]:
+                        last_load_meas = rapl["measurements"]
+                else:
+                    time.sleep(0.25)
+
+                if (time.monotonic() - last_bmc_poll) >= 3.0 and proc.poll() is None:
+                    last_bmc_poll = time.monotonic()
+                    sys_w, _, bmc_m = _sample_bmc_power(inventory)
+                    if sys_w is not None and proc.poll() is None:
+                        sys_samples.append(sys_w)
+                        last_load_meas = [*last_load_meas, *bmc_m]
+
+                load_t1 = time.monotonic()
+                load_end_iso = now_iso()
+
             stress_executed = (proc.returncode == 0)
             if proc.returncode != 0:
                 raise RuntimeError(f"stress-ng exited with code {proc.returncode}")
@@ -267,16 +368,49 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
             terminate_process_group(proc, grace_s=2.0)
             if guard is not None:
                 guard.reap()
-        load_sample, _ = sample_telemetry(prev_cpu)
-        if load_sample.get("max_temp_c") is not None:
-            peak_temp = load_sample["max_temp_c"] if peak_temp is None else max(peak_temp, load_sample["max_temp_c"])
-        load_pwr = _measure_power_provenance(1.0, inventory=inventory)
+        end_s, _ = sample_telemetry(prev_cpu)
+        if end_s.get("max_temp_c") is not None:
+            peak_temp = end_s["max_temp_c"] if peak_temp is None else max(peak_temp, end_s["max_temp_c"])
+        load_sample = end_s
     else:
         end_t = time.monotonic() + dur
         while time.monotonic() < end_t:
             _check_live()
             time.sleep(min(0.5, max(0.05, end_t - time.monotonic())))
         load_sample, _ = sample_telemetry(prev_cpu)
+
+    load_pkg_avg = round(sum(pkg_samples) / len(pkg_samples), 2) if pkg_samples else None
+    load_pkg_peak = round(max(pkg_samples), 2) if pkg_samples else None
+    load_dram_avg = round(sum(dram_samples) / len(dram_samples), 2) if dram_samples else None
+    load_plat_avg = round(sum(plat_samples) / len(plat_samples), 2) if plat_samples else None
+    load_sys_avg = round(sum(sys_samples) / len(sys_samples), 2) if sys_samples else None
+    load_sys_peak = round(max(sys_samples), 2) if sys_samples else None
+
+    eff_scope = (
+        "total_system_and_cpu" if ((load_sys_avg is not None or idle_pwr.get("total_system_power_watts") is not None)
+                                   and (load_pkg_avg is not None or idle_pwr.get("cpu_package_power_watts") is not None))
+        else ("total_system_power" if (load_sys_avg is not None or idle_pwr.get("total_system_power_watts") is not None)
+              else ("cpu_package_power_only" if (load_pkg_avg is not None or idle_pwr.get("cpu_package_power_watts") is not None)
+                    else "unavailable"))
+    )
+    sustained_meas = {
+        "started_at": load_start_iso,
+        "ended_at": load_end_iso,
+        "sampling_duration_s": round((load_t1 - load_t0), 2) if (load_t0 is not None and load_t1 is not None) else 0.0,
+        "sample_count": max(len(pkg_samples), len(sys_samples)),
+        "measured_during_active_load": bool(pkg_samples or sys_samples),
+        "power_scope": eff_scope,
+        "avg_cpu_util_pct": round(sum(util_samples) / len(util_samples), 1) if util_samples else None,
+        "cpu_package_avg_watts": load_pkg_avg,
+        "cpu_package_peak_watts": load_pkg_peak,
+        "dram_avg_watts": load_dram_avg,
+        "platform_avg_watts": load_plat_avg,
+        "total_system_avg_watts": load_sys_avg,
+        "total_system_peak_watts": load_sys_peak,
+    }
+    lims = list(idle_pwr.get("limitations") or [])
+    if stress_executed and eff_scope != "unavailable" and sustained_meas["sample_count"] == 0:
+        lims.append("Power sensor present, but no active-load sample completed before workload termination.")
 
     idle_thr = idle_sample.get("thermal_throttle_events")
     load_thr = load_sample.get("thermal_throttle_events")
@@ -287,19 +421,24 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
         "stress_executed": stress_executed,
         "idle_max_temp_c": idle_sample.get("max_temp_c"),
         "load_max_temp_c": peak_temp if peak_temp is not None else load_sample.get("max_temp_c"),
-        "idle_total_system_watts": idle_pwr.get("total_system_power_watts"),
-        "load_total_system_watts": load_pwr.get("total_system_power_watts"),
-        "idle_cpu_package_watts": idle_pwr.get("cpu_package_power_watts"),
-        "load_cpu_package_watts": load_pwr.get("cpu_package_power_watts"),
-        "power_scope": (load_pwr or idle_pwr).get("power_scope"),
-        "power_measurements": (load_pwr or idle_pwr).get("power_measurements", []),
+        "idle_total_system_watts": baseline_meas["total_system_avg_watts"],
+        "load_total_system_watts": load_sys_avg,
+        "load_total_system_peak_watts": load_sys_peak,
+        "idle_cpu_package_watts": baseline_meas["cpu_package_avg_watts"],
+        "load_cpu_package_watts": load_pkg_avg,
+        "load_cpu_package_peak_watts": load_pkg_peak,
+        "baseline_measurement": baseline_meas,
+        "sustained_load_measurement": sustained_meas,
+        "power_scope": eff_scope,
+        "power_measurements": last_load_meas or idle_pwr.get("power_measurements", []),
         "throttle_events": load_thr,
         "new_throttle_events": new_thr,
-        "limitations": (load_pwr or idle_pwr).get("limitations", []),
+        "limitations": lims,
         "_stdout_log": (
-            f"Duration={dur}s | Stress={stress_executed} | Idle={idle_sample.get('max_temp_c')}C -> Peak={peak_temp}C | "
-            f"SysPower={idle_pwr.get('total_system_power_watts')}W->{load_pwr.get('total_system_power_watts')}W | "
-            f"CpuPkgPower={idle_pwr.get('cpu_package_power_watts')}W->{load_pwr.get('cpu_package_power_watts')}W | "
+            f"Duration={dur}s | Stress={stress_executed} | ActiveLoadSamples={sustained_meas['sample_count']} | "
+            f"Idle={idle_sample.get('max_temp_c')}C -> Peak={peak_temp}C | "
+            f"SysPower={baseline_meas['total_system_avg_watts']}W->{load_sys_avg}W (peak={load_sys_peak}W) | "
+            f"CpuPkgPower={baseline_meas['cpu_package_avg_watts']}W->{load_pkg_avg}W (peak={load_pkg_peak}W) | "
             f"NewThrottles={new_thr}\n"
         ),
     }
@@ -327,6 +466,9 @@ def _eval_power_load(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[s
         return AcceptanceStatus.REVIEW_REQUIRED, ["Temperature telemetry unavailable during load check."]
     if new_thr is None:
         return AcceptanceStatus.REVIEW_REQUIRED, [f"Load peak temp {m.get('load_max_temp_c')}C recorded; kernel throttle counter unavailable."]
+    smeas = m.get("sustained_load_measurement") or {}
+    if m.get("power_scope") not in (None, "unavailable") and not smeas.get("measured_during_active_load"):
+        return AcceptanceStatus.REVIEW_REQUIRED, ["Power sensors present but sustained-load power samples were not captured during active load."]
     return AcceptanceStatus.PASS, [f"Load thermal & power check completed without throttling (peak={m.get('load_max_temp_c')}C)."]
 
 

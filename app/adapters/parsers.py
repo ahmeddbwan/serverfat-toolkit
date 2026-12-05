@@ -247,21 +247,91 @@ def _float_or_none(v: str | None) -> float | None:
     return float(m.group(1)) if m else None
 
 
+def parse_numactl_hardware(text: str) -> dict[str, Any]:
+    """Parse `numactl --hardware` output into NUMA node CPU lists, memory capacities, and distance matrix."""
+    nodes: dict[str, dict[str, Any]] = {}
+    distances: dict[str, dict[str, int]] = {}
+    node_ids_order: list[str] = []
+    in_distances = False
+
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.lower().startswith("node distances:"):
+            in_distances = True
+            continue
+        if in_distances:
+            if s.lower().startswith("node"):
+                node_ids_order = s.split()[1:]
+                continue
+            m_row = re.match(r"^(\d+):\s+(.+)$", s)
+            if m_row:
+                nid = m_row.group(1)
+                vals = []
+                for tok in m_row.group(2).split():
+                    if tok.isdigit():
+                        vals.append(int(tok))
+                row_map: dict[str, int] = {}
+                for idx, val in enumerate(vals):
+                    col = node_ids_order[idx] if idx < len(node_ids_order) else str(idx)
+                    row_map[col] = val
+                distances[nid] = row_map
+                if nid in nodes:
+                    nodes[nid]["distances"] = row_map
+            continue
+
+        m_cpus = re.match(r"^node\s+(\d+)\s+cpus:\s*(.*)$", s, re.I)
+        if m_cpus:
+            nid = m_cpus.group(1)
+            nd = nodes.setdefault(nid, {"cpulist": "", "cpus": [], "mem_total_mb": None, "mem_free_mb": None, "distances": {}})
+            cpus = [int(x) for x in m_cpus.group(2).split() if x.isdigit()]
+            nd["cpus"] = cpus
+            nd["cpulist"] = ",".join(str(c) for c in cpus)
+            continue
+        m_sz = re.match(r"^node\s+(\d+)\s+size:\s*(\d+)\s*(MB|MiB|GB|GiB)", s, re.I)
+        if m_sz:
+            nid = m_sz.group(1)
+            nd = nodes.setdefault(nid, {"cpulist": "", "cpus": [], "mem_total_mb": None, "mem_free_mb": None, "distances": {}})
+            val = int(m_sz.group(2))
+            if m_sz.group(3).lower().startswith("g"):
+                val *= 1024
+            nd["mem_total_mb"] = val
+            continue
+        m_fr = re.match(r"^node\s+(\d+)\s+free:\s*(\d+)\s*(MB|MiB|GB|GiB)", s, re.I)
+        if m_fr:
+            nid = m_fr.group(1)
+            nd = nodes.setdefault(nid, {"cpulist": "", "cpus": [], "mem_total_mb": None, "mem_free_mb": None, "distances": {}})
+            val = int(m_fr.group(2))
+            if m_fr.group(3).lower().startswith("g"):
+                val *= 1024
+            nd["mem_free_mb"] = val
+
+    return {"nodes": nodes, "distance_matrix": distances}
+
+
 def parse_lspci_vvv(text: str) -> list[dict[str, Any]]:
-    """Parse `lspci -vvv` output into PCIe device records with link cap/sta & AER."""
+    """Parse `lspci -vvv` output into PCIe device records with BDF components, port type, link cap/sta & AER."""
     devices: list[dict[str, Any]] = []
     blocks = re.split(r"\n(?=[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]|[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])", text.strip())
     for blk in blocks:
         lines = blk.splitlines()
         if not lines:
             continue
-        hdr = re.match(r"^((?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])\s+([^:]+):\s*(.+)$", lines[0].strip())
+        hdr = re.match(r"^((?:([0-9a-fA-F]{4}):)?([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-9a-fA-F]))\s+([^:]+):\s*(.+)$", lines[0].strip())
         if not hdr:
             continue
-        bdf, dev_class, name = hdr.group(1), hdr.group(2).strip(), hdr.group(3).strip()
+        raw_bdf = hdr.group(1)
+        dom = (hdr.group(2) or "0000").lower()
+        bus = hdr.group(3).lower()
+        dev_no = hdr.group(4).lower()
+        func_no = hdr.group(5).lower()
+        bdf = f"{dom}:{bus}:{dev_no}.{func_no}"
+        dev_class, name = hdr.group(6).strip(), hdr.group(7).strip()
         slot = None
         numa_node = None
         driver = None
+        pcie_port_type = None
         lnkcap_speed = None
         lnkcap_width = None
         lnksta_speed = None
@@ -272,7 +342,11 @@ def parse_lspci_vvv(text: str) -> list[dict[str, Any]]:
 
         for line in lines[1:]:
             s = line.strip()
-            if "Express (" in s:
+            m_exp = re.search(r"Express\s*\([^)]*\)\s+([^,\n]+)", s)
+            if m_exp:
+                is_pcie = True
+                pcie_port_type = m_exp.group(1).strip()
+            elif "Express (" in s:
                 is_pcie = True
             if s.startswith("Physical Slot:"):
                 slot = s.split(":", 1)[1].strip()
@@ -302,9 +376,15 @@ def parse_lspci_vvv(text: str) -> list[dict[str, Any]]:
 
         devices.append({
             "bdf": bdf,
+            "raw_bdf": raw_bdf,
+            "domain": dom,
+            "bus": bus,
+            "device": dev_no,
+            "function": func_no,
             "class": dev_class,
             "name": name,
             "is_pcie": is_pcie,
+            "pcie_port_type": pcie_port_type,
             "physical_slot": slot,
             "numa_node": numa_node,
             "driver": driver,
@@ -361,8 +441,102 @@ def parse_lsblk(json_text: str) -> dict[str, Any]:
     return {"blockdevices": tree, "flat": flat}
 
 
+_PRESERVED_ATA_SMART_IDS = frozenset({5, 9, 12, 177, 197, 198, 231, 233, 241, 242, 246, 247, 248, 249})
+
+
+def _resolve_ata_io_counter(
+    attr_row: dict[str, Any] | None,
+    logical_block_size: int | None,
+    has_drive_db_family: bool,
+    direction: str,
+) -> dict[str, Any] | None:
+    if not attr_row:
+        return None
+    raw_val = attr_row.get("raw_value")
+    attr_name = str(attr_row.get("name") or "")
+    lname = attr_name.lower()
+    attr_id = attr_row.get("id")
+    raw_str = attr_row.get("raw_string")
+
+    if raw_val is None:
+        return None
+
+    # Only normalize ATA SMART 241/242 when smartmontools explicitly identifies an unambiguous unit
+    norm_bytes: int | None = None
+    unit = "vendor_specific_unknown"
+    formula: str | None = None
+    provenance = "ata_smart_vendor_specific_unverified"
+    unit_reliable = False
+    note = (
+        f"ATA SMART attribute {attr_id} ({attr_name or 'unnamed'}) raw={raw_val}: vendor-specific counter unit "
+        "cannot be established reliably; normalized bytes left unavailable."
+    )
+
+    if "32mib" in lname:
+        norm_bytes = int(raw_val) * 33554432
+        unit = "32MiB"
+        formula = "raw_value * 33554432"
+        provenance = "smartmontools_drivedb_ata_attr"
+        unit_reliable = True
+        note = f"Converted via explicit smartmontools 32MiB unit ({attr_name})."
+    elif "gib" in lname:
+        norm_bytes = int(raw_val) * 1073741824
+        unit = "GiB"
+        formula = "raw_value * 1073741824"
+        provenance = "smartmontools_drivedb_ata_attr"
+        unit_reliable = True
+        note = f"Converted via explicit smartmontools GiB unit ({attr_name})."
+    elif "mib" in lname:
+        norm_bytes = int(raw_val) * 1048576
+        unit = "MiB"
+        formula = "raw_value * 1048576"
+        provenance = "smartmontools_drivedb_ata_attr"
+        unit_reliable = True
+        note = f"Converted via explicit smartmontools MiB unit ({attr_name})."
+    elif "lba" in lname and has_drive_db_family and isinstance(logical_block_size, int) and logical_block_size > 0:
+        norm_bytes = int(raw_val) * int(logical_block_size)
+        unit = f"ata_lba_{logical_block_size}B"
+        formula = f"raw_value * {logical_block_size}"
+        provenance = "smartmontools_drivedb_ata_lba"
+        unit_reliable = True
+        note = f"Converted via drive-database LBA attribute ({attr_name}) and reported logical_block_size={logical_block_size}B."
+
+    return {
+        "direction": direction,
+        "attribute_id": attr_id,
+        "attribute_name": attr_name,
+        "raw_value": int(raw_val),
+        "raw_string": raw_str,
+        "unit": unit,
+        "conversion_formula": formula,
+        "bytes": norm_bytes,
+        "provenance": provenance,
+        "unit_reliable": unit_reliable,
+        "note": note,
+    }
+
+
+def _extract_ata_devstat_sectors(d: dict[str, Any]) -> tuple[int | None, int | None]:
+    written = None
+    read = None
+    for page in (d.get("ata_device_statistics") or {}).get("pages") or []:
+        if not isinstance(page, dict):
+            continue
+        for ent in page.get("table") or []:
+            if not isinstance(ent, dict):
+                continue
+            name = str(ent.get("name") or "").lower()
+            val = ent.get("value")
+            if isinstance(val, int) and not isinstance(val, bool):
+                if "logical sectors written" in name:
+                    written = val
+                elif "logical sectors read" in name:
+                    read = val
+    return written, read
+
+
 def parse_smartctl_json(json_text: str) -> dict[str, Any]:
-    """Parse `smartctl -a -j` JSON output for SATA/SAS/NVMe devices."""
+    """Parse `smartctl -a -j` JSON output for SATA/SAS/NVMe devices with strict counter provenance."""
     try:
         d = json.loads(json_text)
     except ValueError:
@@ -377,31 +551,105 @@ def parse_smartctl_json(json_text: str) -> dict[str, Any]:
     critical_warning = nvme_log.get("critical_warning")
 
     attrs: dict[int, int] = {}
+    attrs_by_id: dict[int, dict[str, Any]] = {}
+    preserved_ata_attrs: list[dict[str, Any]] = []
     for a in (d.get("ata_smart_attributes") or {}).get("table") or []:
         if "id" in a and "raw" in a:
-            attrs[int(a["id"])] = int((a["raw"] or {}).get("value", 0))
+            aid = int(a["id"])
+            raw_obj = a.get("raw") or {}
+            raw_v = raw_obj.get("value")
+            if isinstance(raw_v, int) and not isinstance(raw_v, bool):
+                attrs[aid] = raw_v
+            row = {
+                "id": aid,
+                "name": a.get("name"),
+                "value": a.get("value"),
+                "worst": a.get("worst"),
+                "thresh": a.get("thresh"),
+                "raw_value": int(raw_v) if isinstance(raw_v, int) and not isinstance(raw_v, bool) else None,
+                "raw_string": raw_obj.get("string"),
+            }
+            attrs_by_id[aid] = row
+            if aid in _PRESERVED_ATA_SMART_IDS:
+                preserved_ata_attrs.append(row)
         if a.get("name") in ("Wear_Leveling_Count", "Media_Wearout_Indicator", "Percent_Lifetime_Remain") and wear_pct is None:
             wear_pct = 100 - int(a.get("value", 100)) if a.get("value") is not None else None
 
     reallocated = attrs.get(5)
     pending = attrs.get(197)
     offline_unc = attrs.get(198)
-    host_written = (
-        int(nvme_log["data_units_written"]) * 512000
-        if isinstance(nvme_log.get("data_units_written"), int)
-        else (int(attrs[241]) * 512 if isinstance(attrs.get(241), int) else None)
-    )
-    host_read = (
-        int(nvme_log["data_units_read"]) * 512000
-        if isinstance(nvme_log.get("data_units_read"), int)
-        else (int(attrs[242]) * 512 if isinstance(attrs.get(242), int) else None)
-    )
+
+    lbs = d.get("logical_block_size")
+    has_family = bool(str(d.get("model_family") or "").strip())
+    scsi_ec = d.get("scsi_error_counter_log") or {}
+    devstat_w, devstat_r = _extract_ata_devstat_sectors(d)
+
+    def _build_io_meta(direction: str) -> dict[str, Any] | None:
+        nv_key = "data_units_written" if direction == "write" else "data_units_read"
+        if isinstance(nvme_log.get(nv_key), int):
+            rv = int(nvme_log[nv_key])
+            return {
+                "direction": direction,
+                "attribute_id": nv_key,
+                "attribute_name": nv_key,
+                "raw_value": rv,
+                "raw_string": str(rv),
+                "unit": "nvme_data_units_512000B",
+                "conversion_formula": "raw_value * 1000 * 512",
+                "bytes": rv * 512000,
+                "provenance": "nvme_spec_standard",
+                "unit_reliable": True,
+                "note": "NVMe specification standard 1 Data Unit = 1000 * 512 bytes.",
+            }
+        scsi_sec = scsi_ec.get(direction) or {}
+        if scsi_sec.get("gigabytes_processed") is not None:
+            try:
+                gb_f = float(scsi_sec["gigabytes_processed"])
+                return {
+                    "direction": direction,
+                    "attribute_id": f"scsi_{direction}_gb",
+                    "attribute_name": "gigabytes_processed",
+                    "raw_value": gb_f,
+                    "raw_string": str(scsi_sec["gigabytes_processed"]),
+                    "unit": "scsi_decimal_gb",
+                    "conversion_formula": "float(raw_value) * 1000000000",
+                    "bytes": int(round(gb_f * 1_000_000_000)),
+                    "provenance": "scsi_error_counter_log",
+                    "unit_reliable": True,
+                    "note": "SCSI/SAS error counter log gigabytes_processed (decimal GB = 1e9 bytes).",
+                }
+            except (TypeError, ValueError):
+                pass
+        ds_val = devstat_w if direction == "write" else devstat_r
+        if ds_val is not None and isinstance(lbs, int) and lbs > 0:
+            return {
+                "direction": direction,
+                "attribute_id": "ata_devstat_gp04",
+                "attribute_name": f"Logical Sectors {'Written' if direction == 'write' else 'Read'}",
+                "raw_value": ds_val,
+                "raw_string": str(ds_val),
+                "unit": f"ata_logical_sectors_{lbs}B",
+                "conversion_formula": f"raw_value * {lbs}",
+                "bytes": int(ds_val) * int(lbs),
+                "provenance": "ata_device_statistics_standard",
+                "unit_reliable": True,
+                "note": f"ATA Device Statistics GP Log 0x04 logical sectors multiplied by logical_block_size={lbs}B.",
+            }
+        aid = 241 if direction == "write" else 242
+        return _resolve_ata_io_counter(attrs_by_id.get(aid), lbs if isinstance(lbs, int) else None, has_family, direction)
+
+    io_w = _build_io_meta("write")
+    io_r = _build_io_meta("read")
+    host_written = io_w["bytes"] if io_w else None
+    host_read = io_r["bytes"] if io_r else None
 
     scsi_err = d.get("scsi_grown_defect_list")
     return {
         "model": d.get("model_name"),
+        "model_family": d.get("model_family"),
         "serial": d.get("serial_number"),
         "protocol": (d.get("device") or {}).get("protocol"),
+        "logical_block_size": lbs,
         "smart_passed": passed,
         "temperature_c": temp if temp is not None else nvme_log.get("temperature"),
         "power_on_hours": poh if poh is not None else nvme_log.get("power_on_hours"),
@@ -410,6 +658,8 @@ def parse_smartctl_json(json_text: str) -> dict[str, Any]:
         "available_spare": nvme_log.get("available_spare"),
         "host_bytes_written": host_written,
         "host_bytes_read": host_read,
+        "io_counters": {"write": io_w, "read": io_r},
+        "ata_smart_raw_attributes": preserved_ata_attrs,
         "media_errors": media_errors,
         "critical_warning": critical_warning,
         "reallocated_sectors": reallocated,
@@ -432,6 +682,38 @@ def parse_nvme_smart(text: str) -> dict[str, Any]:
             temp_c = temp_val
         duw = d.get("data_units_written")
         dur = d.get("data_units_read")
+        io_w = (
+            {
+                "direction": "write",
+                "attribute_id": "data_units_written",
+                "attribute_name": "data_units_written",
+                "raw_value": int(duw),
+                "raw_string": str(duw),
+                "unit": "nvme_data_units_512000B",
+                "conversion_formula": "raw_value * 1000 * 512",
+                "bytes": int(duw) * 512000,
+                "provenance": "nvme_spec_standard",
+                "unit_reliable": True,
+            }
+            if isinstance(duw, int)
+            else None
+        )
+        io_r = (
+            {
+                "direction": "read",
+                "attribute_id": "data_units_read",
+                "attribute_name": "data_units_read",
+                "raw_value": int(dur),
+                "raw_string": str(dur),
+                "unit": "nvme_data_units_512000B",
+                "conversion_formula": "raw_value * 1000 * 512",
+                "bytes": int(dur) * 512000,
+                "provenance": "nvme_spec_standard",
+                "unit_reliable": True,
+            }
+            if isinstance(dur, int)
+            else None
+        )
         return {
             "critical_warning": d.get("critical_warning", 0),
             "temperature_c": temp_c,
@@ -445,6 +727,7 @@ def parse_nvme_smart(text: str) -> dict[str, Any]:
             "data_units_read": dur,
             "host_bytes_written": int(duw) * 512000 if isinstance(duw, int) else None,
             "host_bytes_read": int(dur) * 512000 if isinstance(dur, int) else None,
+            "io_counters": {"write": io_w, "read": io_r},
         }
     except ValueError:
         out: dict[str, Any] = {}

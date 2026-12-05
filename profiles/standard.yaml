@@ -84,8 +84,10 @@ safety_policies:
   max_cpu_stress_load_without_extended_approval: 75
   max_burnin_duration_without_extended_approval_s: 3600
   max_memtester_passes_without_extended_approval: 1
-  require_storage_write_approval: false
+  require_storage_write_approval: true
   storage_write_budget_gb: 32.0
+  storage_write_budget_policy_note: >-
+    Default conservative write ceiling (32.0 GiB); explicit operator write-budget approval is still mandatory.
   max_host_load_per_cpu_pretest: 0.75
   # Universal fallback temperatures are disallowed (SF-019); component limits come from hw crit/max or validated policy
   telemetry_max_failed_samples: 3

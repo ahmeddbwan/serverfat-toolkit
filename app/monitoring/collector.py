@@ -158,6 +158,89 @@ def _read_psi_memory_avg10(kind: str = "full") -> float | None:
     return None
 
 
+def collect_swap_process_attribution(workload_registry: Path | None = None, proc_root: str = "/proc") -> dict[str, Any]:
+    """On-demand process VmSwap attribution distinguishing ServerFAT workloads from other host activity."""
+    root = Path(proc_root)
+    if not root.is_dir():
+        return {"available": False, "workload_vmswap_kb": None, "workload_vmrss_kb": None, "other_top_vmswap": [], "workload_pids": []}
+
+    reg_pids: set[int] = set()
+    if workload_registry and Path(workload_registry).is_file():
+        try:
+            raw = json.loads(Path(workload_registry).read_text(encoding="utf-8", errors="replace"))
+            for ent in (raw.get("pids") or []):
+                if isinstance(ent, dict) and isinstance(ent.get("pid"), int):
+                    reg_pids.add(int(ent["pid"]))
+                elif isinstance(ent, int):
+                    reg_pids.add(int(ent))
+        except Exception:
+            pass
+
+    proc_info: dict[int, dict[str, Any]] = {}
+    children_by_ppid: dict[int, list[int]] = {}
+    for entry in root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        st_file = entry / "status"
+        try:
+            txt = st_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        comm = ""
+        ppid = 0
+        vmswap_kb = 0
+        vmrss_kb = 0
+        for line in txt.splitlines():
+            if line.startswith("Name:"):
+                comm = line.split(":", 1)[1].strip()
+            elif line.startswith("PPid:"):
+                try:
+                    ppid = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    ppid = 0
+            elif line.startswith("VmSwap:"):
+                try:
+                    vmswap_kb = int(line.split(":", 1)[1].split()[0])
+                except (ValueError, IndexError):
+                    pass
+            elif line.startswith("VmRSS:"):
+                try:
+                    vmrss_kb = int(line.split(":", 1)[1].split()[0])
+                except (ValueError, IndexError):
+                    pass
+        proc_info[pid] = {"pid": pid, "ppid": ppid, "comm": comm, "vmswap_kb": vmswap_kb, "vmrss_kb": vmrss_kb}
+        children_by_ppid.setdefault(ppid, []).append(pid)
+
+    # Walk descendants of registered workload PIDs so stress-ng/fio workers are included
+    wl_pids: set[int] = set()
+    stack = [p for p in reg_pids if p in proc_info]
+    while stack:
+        cur = stack.pop()
+        if cur in wl_pids:
+            continue
+        wl_pids.add(cur)
+        stack.extend(children_by_ppid.get(cur, []))
+
+    wl_swap = sum(proc_info[p]["vmswap_kb"] for p in wl_pids) if wl_pids else (0 if reg_pids else None)
+    wl_rss = sum(proc_info[p]["vmrss_kb"] for p in wl_pids) if wl_pids else (0 if reg_pids else None)
+    others = sorted(
+        (info for pid, info in proc_info.items() if pid not in wl_pids and info["vmswap_kb"] > 0),
+        key=lambda x: x["vmswap_kb"],
+        reverse=True,
+    )[:5]
+    return {
+        "available": True,
+        "workload_pids": sorted(wl_pids),
+        "workload_vmswap_kb": wl_swap,
+        "workload_vmrss_kb": wl_rss,
+        "total_attributed_vmswap_kb": sum(i["vmswap_kb"] for i in proc_info.values()),
+        "other_top_vmswap": [
+            {"pid": i["pid"], "comm": i["comm"], "vmswap_kb": i["vmswap_kb"]} for i in others
+        ],
+    }
+
+
 def sample_telemetry(prev_cpu: tuple[int, int] | None = None) -> tuple[dict[str, Any], tuple[int, int] | None]:
     """Take a single non-blocking hardware telemetry sample (never invents missing values)."""
     cur_cpu = _read_cpu_stat()
@@ -179,6 +262,11 @@ def sample_telemetry(prev_cpu: tuple[int, int] | None = None) -> tuple[dict[str,
             from app.safety.guards import classify_sensor
             t["category"] = classify_sensor(t.get("chip"), t.get("label"))
 
+    swap_total = mi.get("SwapTotal")
+    swap_free = mi.get("SwapFree")
+    swap_cached = mi.get("SwapCached")
+    swap_used = max(0, swap_total - swap_free) if (swap_total is not None and swap_free is not None) else None
+
     sample = {
         "timestamp": now_iso(),
         "monotonic_s": time.monotonic(),
@@ -188,6 +276,10 @@ def sample_telemetry(prev_cpu: tuple[int, int] | None = None) -> tuple[dict[str,
         "thermal_throttle_events": _read_thermal_throttle_count(),
         "mem_available_mb": round(mi.get("MemAvailable", 0) / (1024 * 1024), 1) if "MemAvailable" in mi else None,
         "mem_total_mb": round(mi.get("MemTotal", 0) / (1024 * 1024), 1) if "MemTotal" in mi else None,
+        "swap_total_mb": round(swap_total / (1024 * 1024), 1) if swap_total is not None else None,
+        "swap_free_mb": round(swap_free / (1024 * 1024), 1) if swap_free is not None else None,
+        "swap_used_mb": round(swap_used / (1024 * 1024), 1) if swap_used is not None else None,
+        "swap_cached_mb": round(swap_cached / (1024 * 1024), 1) if swap_cached is not None else None,
         "ecc_ce_total": ecc_ce,
         "ecc_ue_total": ecc_ue,
         "mce_count": _read_mce_count(),

@@ -396,7 +396,6 @@ class ServerFATApp(App):
             "network_peer": None,
             "network_direction": "tx",
             "cpu_scope": "all",
-            "mem_alloc_pct": 0.65,
             "fio_size_gb": 2,
             "test_durations": {},
         }
@@ -908,10 +907,11 @@ class ServerFATApp(App):
                 cur_numa = "parallel" if self.run_config.get("mem_numa_parallel") else str(self.run_config.get("mem_numa_node") or "auto")
                 if cur_numa not in {v for _, v in numa_opts}:
                     cur_numa = "auto"
-                cur_pct = str(self.run_config.get("mem_alloc_pct", "0.65"))
+                prof_mem_pct = ((self._current_profile_dict().get("tests") or {}).get("parameters") or {}).get("mem_alloc_pct", 0.50)
+                cur_pct = f"{float(self.run_config.get('mem_alloc_pct') or prof_mem_pct):.2f}"
                 pct_opts = [("Safe Auto: 25%", "0.25"), ("Safe Auto: 50%", "0.50"), ("Safe Auto: 65%", "0.65"), ("Safe Auto: 75%", "0.75")]
                 if cur_pct not in {v for _, v in pct_opts}:
-                    cur_pct = "0.65"
+                    cur_pct = "0.50"
                 cur_passes = str(self.run_config.get("memtester_passes", "1"))
                 if cur_passes not in ("1", "2", "4"):
                     cur_passes = "1"
@@ -929,8 +929,12 @@ class ServerFATApp(App):
                 ))
             elif cat == "storage":
                 approved = self.run_config.get("approved_storage_targets") or []
+                wb_approved = bool(self.run_config.get("approve_storage_writes"))
+                wb_gb = self.run_config.get("storage_write_budget_gb") or ((self._current_profile_dict().get("safety_policies") or {}).get("storage_write_budget_gb"))
                 await pane.mount(Static(
-                    f"Approved Non-OS Target: {approved[0] if approved else 'None configured (required for fio benchmarks)'}",
+                    f"Approved Non-OS Target: {approved[0] if approved else 'None configured (required for fio benchmarks)'} | "
+                    f"Write Approval: {'APPROVED' if wb_approved else 'REQUIRED'} "
+                    f"(Budget: {wb_gb if wb_gb is not None else 'Policy Pending'} GiB)",
                     classes="info-box",
                 ))
                 await pane.mount(Horizontal(
@@ -939,6 +943,7 @@ class ServerFATApp(App):
                         value=str(self.run_config.get("fio_size_gb", 2)), id="sel-fio-size",
                     ),
                     Button("Approve Storage Directory", id="btn-open-storage-modal", variant="primary"),
+                    Button("Approve Write Budget", id="btn-approve-storage-writes"),
                     classes="field-row",
                 ))
             elif cat == "network":
@@ -1531,6 +1536,30 @@ class ServerFATApp(App):
             _on_path,
         )
 
+    def _open_storage_write_approval_modal(self) -> None:
+        prof = self._current_profile_dict()
+        cur_b = self.run_config.get("storage_write_budget_gb") or (prof.get("safety_policies") or {}).get("storage_write_budget_gb") or "16"
+
+        async def _on_budget(val: str | None) -> None:
+            if not val:
+                return
+            try:
+                gb = float(val.strip())
+                if gb <= 0:
+                    raise ValueError("Budget must be > 0 GiB")
+            except ValueError as exc:
+                self.notify(f"Invalid write budget: {exc}", severity="error")
+                return
+            self.run_config["storage_write_budget_gb"] = gb
+            self.run_config["approve_storage_writes"] = True
+            self.notify(f"Explicitly approved storage writes with cumulative budget {gb:g} GiB.")
+            await self.navigate_to(self.current_section)
+
+        self.push_screen(
+            TextInputModal("Explicitly Approve Storage Writes (Logical Budget GiB)", "16", str(cur_b)),
+            _on_budget,
+        )
+
     def _open_execution_preview(self, title: str, profile_name: str, selected_ids: list[str]) -> None:
         if not selected_ids:
             self.notify("Select at least one test first.", severity="warning")
@@ -1816,6 +1845,8 @@ class ServerFATApp(App):
             )
         elif bid == "btn-open-storage-modal":
             self._open_storage_modal()
+        elif bid == "btn-approve-storage-writes":
+            self._open_storage_write_approval_modal()
         elif bid == "btn-save-net":
             peer = self.query_one("#in-net-peer", Input).value.strip()
             self.run_config["network_peer"] = peer or None

@@ -25,6 +25,7 @@ from app.safety.guards import (
     allocate_workers,
     calculate_safe_memory_bytes,
     management_interfaces_for_run,
+    memory_coverage_report,
     validate_network_route,
     validate_storage_target,
     verify_traffic_binding,
@@ -249,14 +250,16 @@ def _run_system_burnin(
         workloads["network"]["exclusion_reason"] = msg
         limitations.append(f"Network excluded from burn-in: {msg}")
 
-    # 3. Coordinate CPU + Memory budgets BEFORE launch (never max-out blindly)
+    # 3. Coordinate CPU + Memory budgets BEFORE launch (never oversubscribe cores or blindly mmap/munmap)
     include_io_net = workloads["storage"]["planned"] or workloads["network"]["planned"]
     default_cpu_load = int(run_config.get("burnin_cpu_load_pct") or params.get("burnin_cpu_load_pct") or (65 if include_io_net else 70))
     if not run_config.get("allow_extended_stability"):
         default_cpu_load = min(default_cpu_load, int(pol.get("max_cpu_stress_load_without_extended_approval", 75)))
+    desired_vm = max(1, min(4, max(1, total_cpus // 4)))
     cpu_factor = 0.65 if include_io_net else 0.75
-    cpu_workers = max(1, int(total_cpus * cpu_factor))
-    req_mem_pct = min(0.50, float(run_config.get("mem_alloc_pct") or params.get("burnin_mem_alloc_pct") or 0.50))
+    cpu_workers = max(1, min(int(total_cpus * cpu_factor), max(1, total_cpus - desired_vm)))
+    raw_mem_pct = float(run_config.get("burnin_mem_alloc_pct") or run_config.get("mem_alloc_pct") or params.get("burnin_mem_alloc_pct") or params.get("mem_alloc_pct") or 0.50)
+    req_mem_pct = raw_mem_pct if run_config.get("allow_extended_stability") else min(0.50, raw_mem_pct)
     budget_bytes, mem_info = calculate_safe_memory_bytes(
         requested_pct=req_mem_pct,
         mem_info_map=meminfo(),
@@ -264,7 +267,6 @@ def _run_system_burnin(
         live_os=bool(run_config.get("_is_live_os")),
     )
     limitations.append(mem_info["limitation"])
-    desired_vm = max(1, min(4, total_cpus // 2 or 1))
     try:
         vm_workers, vm_per_worker_bytes = allocate_workers(budget_bytes, desired_vm, min_per_worker_bytes=32 * _MIB)
     except InsufficientMemory as exc:
@@ -272,10 +274,28 @@ def _run_system_burnin(
             wd.cleanup()
         raise RuntimeError(str(exc)) from exc
     vm_per_worker_mb = vm_per_worker_bytes // _MIB
-    workloads["cpu_memory"]["planned_scope"] = f"{cpu_workers} CPU + {vm_workers}x{vm_per_worker_mb} MiB VM"
+    vm_total_mb = vm_workers * vm_per_worker_mb
+    requested_vm_bytes = int(mem_info.get("available_bytes", 0) * req_mem_pct)
+    phys_inst_bytes = int(((inventory.get("memory") or {}).get("total_installed_bytes") or mem_info.get("total_bytes") or 0))
+    os_vis_bytes = int(mem_info.get("total_bytes") or phys_inst_bytes)
+    mem_cov = memory_coverage_report(
+        phys_inst_bytes or os_vis_bytes,
+        requested_vm_bytes,
+        vm_total_mb * _MIB,
+        None,
+        None,
+        os_visible_bytes=os_vis_bytes,
+        available_bytes=mem_info.get("available_bytes"),
+        reserved_bytes=mem_info.get("reserved_bytes"),
+        approved_safe_bytes=budget_bytes,
+        installed_source=str((inventory.get("memory") or {}).get("total_installed_source") or "os"),
+    )
+    workloads["cpu_memory"]["planned_scope"] = f"{cpu_workers} CPU ({default_cpu_load}%) + {vm_workers}x{vm_per_worker_mb} MiB VM (--vm-keep)"
 
     cpu_log = evidence_dir / "burnin_stressng.log"
     critical_abort_msg = ""
+    f_bin: Path | None = locals().get("f_bin")
+    storage_writes_recorded = False
 
     try:
         # 4. Progressive thermal warm-up for sustained bare-metal runs (>= 60s)
@@ -295,6 +315,9 @@ def _run_system_burnin(
                 raise RunInterruptedError("Burn-in warmup interrupted by stop request.")
             warmup_done = True
 
+        # Re-baseline safety deltas after warm-up immediately before coordinated child launch
+        guard.safety.begin_workload(sample_telemetry()[0], test_id="system_burnin")
+
         # 5. Revalidate storage target immediately before launch
         if storage_recheck is not None:
             ok_re, why_re = storage_recheck()
@@ -302,12 +325,18 @@ def _run_system_burnin(
                 raise RuntimeError(f"Storage target revalidation failed before burn-in launch: {why_re}")
 
         # 6. Launch all planned workloads under WorkloadGuard
+        prlimit_exe = which("prlimit")
+        prlimit_prefix = [prlimit_exe, f"--as={int((vm_per_worker_mb * 2 + 1024) * _MIB)}", "--"] if prlimit_exe else []
         stress_cmd = [
+            *prlimit_prefix,
             which("stress-ng") or "stress-ng",
             "--cpu", str(cpu_workers),
             "--cpu-load", str(default_cpu_load),
             "--vm", str(vm_workers),
             "--vm-bytes", f"{vm_per_worker_mb}M",
+            "--vm-keep",
+            "--vm-madvise", "normal",
+            "--vm-method", "all",
             "--verify",
             "--metrics-brief",
             "--timeout", f"{dur}s",
@@ -411,6 +440,29 @@ def _run_system_burnin(
             except OSError:
                 pass
         guard.reap()
+        if workloads["storage"]["planned"] and wb_tracker is not None and wb_meta_st is not None and not storage_writes_recorded:
+            # Record fio JSON writes or on-disk file bytes BEFORE cleanup so aborts/interrupts never bypass write budget
+            partial_bytes = 0
+            if fio_log and fio_log.is_file():
+                pm_part = parse_fio_json(fio_log.read_text(errors="replace"))
+                partial_bytes = int(pm_part.get("write_io_bytes") or 0)
+            if partial_bytes <= 0 and f_bin is not None and f_bin.is_file():
+                try:
+                    partial_bytes = int(f_bin.stat().st_size)
+                except OSError:
+                    partial_bytes = 0
+            wb_tracker.record_actual_writes(
+                "system_burnin_storage",
+                wb_meta_st,
+                dataset_prep_bytes=int(wb_plan_st.get("dataset_prep_bytes") or 0),
+                fio_write_bytes=partial_bytes,
+                actual_runtime_s=float(workloads["storage"].get("actual_runtime_s") or 0.0),
+                runtime_limit_s=dur,
+                capped_io_size_bytes=wb_plan_st.get("capped_io_size_bytes"),
+                target_path=wb_meta_st.get("resolved_path"),
+                attempt_status="aborted" if aborted_reason else ("interrupted" if interrupted else "ended"),
+            )
+            storage_writes_recorded = True
         if wd is not None:
             leftovers = wd.cleanup()
             wd.write_manifest(storage_manifest)
@@ -445,7 +497,7 @@ def _run_system_burnin(
                     w["tool_errors"].append(f"fio I/O errors={pm.get('io_errors', 0)}")
                 if not pm.get("total_io_bytes"):
                     w["tool_errors"].append("fio transferred 0 bytes")
-                if wb_tracker is not None and wb_meta_st is not None:
+                if wb_tracker is not None and wb_meta_st is not None and not storage_writes_recorded:
                     wb_tracker.record_actual_writes(
                         "system_burnin_storage",
                         wb_meta_st,
@@ -456,6 +508,7 @@ def _run_system_burnin(
                         capped_io_size_bytes=wb_plan_st.get("capped_io_size_bytes"),
                         target_path=wb_meta_st.get("resolved_path"),
                     )
+                    storage_writes_recorded = True
         elif name == "network":
             pm = parse_iperf3_json(txt)
             w["metrics"] = pm
@@ -496,8 +549,12 @@ def _run_system_burnin(
         "duration_requested_s": dur,
         "cpu_workers": cpu_workers,
         "cpu_load_pct": default_cpu_load,
+        "effective_mem_alloc_pct": round(req_mem_pct, 4),
         "vm_workers": vm_workers,
-        "vm_total_mb": vm_workers * vm_per_worker_mb,
+        "vm_per_worker_mb": vm_per_worker_mb,
+        "vm_total_mb": vm_total_mb,
+        "coverage": mem_cov,
+        "memory_allocation": mem_cov,
         "warmup_executed": warmup_done,
         "storage_write_budget_plan": wb_plan_st,
         "planned_subsystems": planned_subsystems,

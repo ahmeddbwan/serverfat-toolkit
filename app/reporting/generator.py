@@ -147,16 +147,23 @@ def build_safety_compliance_summary(
                 "workload_coverage": rm.get("workload_coverage"),
                 "reduced_scope": rm.get("reduced_scope"),
             }
-        elif tid in ("mem_integrity", "mem_stress") and isinstance(rm.get("memory_coverage"), dict):
-            mem_cov[tid] = rm["memory_coverage"]
+        elif tid in ("mem_integrity", "mem_stress", "system_burnin"):
+            cov_dict = rm.get("coverage") or rm.get("memory_coverage")
+            if isinstance(cov_dict, dict):
+                mem_cov[tid] = cov_dict
         elif tid in ("power_cooling_baseline", "power_cooling_load_check"):
             power_provenance.append({
                 "test_id": tid,
                 "power_scope": rm.get("power_scope"),
                 "cpu_package_power_watts": rm.get("cpu_package_power_watts"),
+                "load_cpu_package_watts": rm.get("load_cpu_package_watts"),
+                "load_cpu_package_peak_watts": rm.get("load_cpu_package_peak_watts"),
                 "dram_power_watts": rm.get("dram_power_watts"),
                 "platform_power_watts": rm.get("platform_power_watts"),
                 "total_system_power_watts": rm.get("total_system_power_watts"),
+                "load_total_system_watts": rm.get("load_total_system_watts"),
+                "baseline_measurement": rm.get("baseline_measurement"),
+                "sustained_load_measurement": rm.get("sustained_load_measurement"),
             })
         if tid.startswith("storage_fio_"):
             total_logical_writes += int(rm.get("logical_write_bytes") or 0)
@@ -190,6 +197,43 @@ def build_safety_compliance_summary(
 
     hdiff = state.health_diff or {}
     gate_rep = state.safety_gate_report or {}
+    # Authoritative effective memory allocation %: prefer actual executed parameter over override over profile default
+    exec_mem_pcts: list[float] = []
+    for mtid in ("mem_integrity", "mem_stress", "system_burnin"):
+        mr = state.results.get(mtid)
+        if not mr:
+            continue
+        p_pct = (mr.metrics or {}).get("effective_mem_alloc_pct")
+        if p_pct is None:
+            p_pct = (mr.parameters or {}).get("effective_mem_alloc_pct")
+        if p_pct is not None:
+            exec_mem_pcts.append(float(p_pct))
+    prof_mem_default = float(params.get("mem_alloc_pct") if params.get("mem_alloc_pct") is not None else 0.50)
+    op_mem_override = float(rcfg["mem_alloc_pct"]) if rcfg.get("mem_alloc_pct") is not None else None
+    eff_mem_alloc_pct = exec_mem_pcts[0] if exec_mem_pcts else (op_mem_override if op_mem_override is not None else prof_mem_default)
+
+    hist_inc = dict(tel_sum.get("historical_incident_state") or {})
+    if not hist_inc:
+        raw_inc = list(state.safety_incidents or [])
+        if state.global_safety_abort and not any(i.get("severity") == "critical_abort" for i in raw_inc):
+            raw_inc.append({
+                "timestamp": state.updated_at,
+                "severity": "critical_abort",
+                "test_id": state.global_safety_abort_test_id,
+                "metric": "global_safety_abort",
+                "reason": redact(state.global_safety_reason),
+            })
+        hist_inc = {
+            "had_safety_incident": bool(raw_inc or state.safety_warnings or tel_sum.get("warnings_log") or state.global_safety_abort),
+            "had_safety_abort": bool(state.global_safety_abort or aborts),
+            "highest_severity_observed": "critical_abort" if (state.global_safety_abort or aborts) else ("warning" if (state.safety_warnings or tel_sum.get("warnings_log")) else "normal"),
+            "incident_count": len(raw_inc),
+            "affected_workloads": list(dict.fromkeys([i.get("test_id") for i in raw_inc if i.get("test_id")])),
+            "abort_reasons": aborts,
+            "incidents": raw_inc,
+        }
+    err_cov = dict(hdiff.get("error_monitoring_coverage") or (state.post_health or {}).get("error_monitoring_coverage") or (state.baseline_health or {}).get("error_monitoring_coverage") or {})
+
     unverified = list(dict.fromkeys([
         *(gate_rep.get("unverified_conditions") or []),
         *[f"health_metric:{m}" for m in (hdiff.get("unavailable_metrics") or [])],
@@ -214,11 +258,14 @@ def build_safety_compliance_summary(
             "max_cpu_load_without_extended_approval": pol.get("max_cpu_stress_load_without_extended_approval", 75),
             "burnin_cpu_load_pct": rcfg.get("burnin_cpu_load_pct") or params.get("burnin_cpu_load_pct") or 65,
             "max_burnin_duration_without_extended_approval_s": pol.get("max_burnin_duration_without_extended_approval_s", 3600),
-            "default_mem_alloc_pct": rcfg.get("mem_alloc_pct") or params.get("mem_alloc_pct") or 0.50,
+            "profile_default_mem_alloc_pct": prof_mem_default,
+            "operator_override_mem_alloc_pct": op_mem_override,
+            "effective_mem_alloc_pct": eff_mem_alloc_pct,
+            "default_mem_alloc_pct": eff_mem_alloc_pct,
             "memtester_passes_default": params.get("memtester_passes", 1),
             "udp_bitrate": rcfg.get("udp_bitrate") or params.get("udp_bitrate") or "100M",
             "storage_write_approval_required": bool(pol.get("require_storage_write_approval", False)),
-            "storage_write_approved": bool(rcfg.get("approve_storage_writes") or rcfg.get("storage_write_budget_gb") is not None),
+            "storage_write_approved": bool(rcfg.get("approve_storage_writes")),
         },
         "actual_workload_intensity": intensities,
         "requested_vs_actual_durations": durations_cmp,
@@ -235,8 +282,17 @@ def build_safety_compliance_summary(
             "targets": wb_targets,
             "preview_policy": wb_preview,
         },
+        "current_safety_state": tel_sum.get("current_safety_state") or {
+            "response_level": tel_sum.get("last_response_level", "normal"),
+            "detail": tel_sum.get("last_response_detail", ""),
+        },
+        "historical_safety_incidents": hist_inc,
+        "final_inspection_disposition": tel_sum.get("final_inspection_disposition") or (
+            "aborted_by_safety_policy" if state.global_safety_abort else state.status
+        ),
         "safety_warnings": list(state.safety_warnings or tel_sum.get("warnings_log") or []),
         "safety_abort_events": aborts,
+        "hardware_error_monitoring_coverage": err_cov,
         "mandatory_telemetry_availability": mon_selftest or {
             "recorded": False,
             "note": "No live worker telemetry selftest recorded.",
@@ -337,6 +393,38 @@ def generate_reports(
             "findings": redact(r.blocker_reason or "; ".join(r.acceptance_notes)),
         })
 
+    # Concise topology summary (SF-037)
+    cpu_topo = (inv_safe.get("cpu") or {}).get("topology") or {}
+    pcie_topo = (inv_safe.get("pcie") or {}).get("topology") or {}
+    topology_summary = {
+        "cpu_topology": {
+            "sockets": [
+                {
+                    "socket_id": s.get("socket_id"),
+                    "core_count": s.get("core_count"),
+                    "logical_cpu_count": s.get("logical_cpu_count"),
+                    "logical_cpus": s.get("logical_cpus"),
+                }
+                for s in (cpu_topo.get("sockets") or [])
+            ],
+            "numa_topology": cpu_topo.get("numa_topology") or {},
+            "numa_distance_matrix": cpu_topo.get("numa_distance_matrix") or {},
+            "cache_hierarchy": cpu_topo.get("cache_hierarchy") or [],
+        },
+        "pcie_topology": {
+            "devices": [
+                d for d in (pcie_topo.get("devices") or [])
+                if d.get("associated_nics")
+                or d.get("associated_storage")
+                or d.get("physical_slot")
+                or "bridge" not in str(d.get("class") or "").lower()
+            ][:40],
+            "root_count": len(pcie_topo.get("topology_tree") or []),
+            "total_devices": len(pcie_topo.get("devices") or []),
+            "limitations": pcie_topo.get("limitations") or [],
+        },
+    }
+
     # 1. results.json
     results_payload = {
         "generated_at": generated_at,
@@ -350,10 +438,12 @@ def generate_reports(
         "qualification_scope": summary.get("qualification_scope"),
         "status": state.status,
         "summary": summary,
+        "topology": topology_summary,
         "monitoring_selftest": mon_selftest,
         "global_safety_abort": state.global_safety_abort,
         "global_safety_abort_test_id": state.global_safety_abort_test_id,
         "global_safety_reason": state.global_safety_reason,
+        "safety_incidents": list(state.safety_incidents or (safety_compliance.get("historical_safety_incidents") or {}).get("incidents") or []),
         "health_diff": state.health_diff,
         "safety_compliance": safety_compliance,
         "tests": {k: v.to_dict() for k, v in state.results.items()},
@@ -434,6 +524,7 @@ def generate_reports(
     html = tpl.render(
         state=state,
         summary=summary,
+        topology=redact_obj(topology_summary),
         safety_compliance=safety_compliance,
         inventory=redact_obj(inv_safe),
         env=redact_obj(env_safe),

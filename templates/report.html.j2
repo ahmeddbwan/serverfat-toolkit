@@ -67,9 +67,9 @@
 {% endif %}
 
 <div class="grid">
-  <div class="card"><div>Run Execution</div><div class="kpi">{{ "COMPLETE" if summary.execution_completed else "INCOMPLETE" }}</div>
-    <div class="meta" style="color:#475569">Mandatory completed: {{ summary.all_mandatory_completed }}</div></div>
-  <div class="card"><div>Evaluated Acceptance</div><div class="kpi">{{ "SATISFIED" if summary.all_applicable_criteria_satisfied else "REVIEW / PENDING" }}</div>
+  <div class="card"><div>Run Execution</div><div class="kpi">{{ "ALL SELECTED COMPLETE" if summary.execution_completed else ("SAFETY ABORTED" if summary.safety_aborted else ("STOPPED BY OPERATOR" if summary.execution_outcome == "stopped_by_operator" else ("FINALIZED (PARTIAL/BLOCKED)" if summary.execution_finalized else "IN PROGRESS"))) }}</div>
+    <div class="meta" style="color:#475569">Finalized={{ summary.execution_finalized }} | AllSelected={{ summary.all_selected_tests_completed }} | Mandatory={{ summary.all_mandatory_completed }} | SafetyAborted={{ summary.safety_aborted }}</div></div>
+  <div class="card"><div>Evaluated Acceptance</div><div class="kpi">{{ summary.engineering_acceptance_status or ("SATISFIED" if summary.all_applicable_criteria_satisfied else "REVIEW / PENDING") }}</div>
     <div class="meta" style="color:#475569">Pass={{ summary.acceptance_counts.pass }} Fail={{ summary.acceptance_counts.fail }} Review={{ summary.acceptance_counts.review_required }} NotEval={{ summary.acceptance_counts.not_evaluated }}</div></div>
   <div class="card"><div>Health Error Diff</div><div class="kpi">{{ "CRITICAL FINDINGS" if (state.health_diff or {}).get("critical_findings") else ("UNAVAILABLE METRICS" if summary.unavailable_health_metrics else "NO NEW CRITICAL") }}</div>
     <div class="meta" style="color:#475569">New ECC UE={{ state.health_diff.new_ecc_ue if (state.health_diff and state.health_diff.new_ecc_ue is not none) else "Unavailable" }} MCE={{ state.health_diff.new_mce if (state.health_diff and state.health_diff.new_mce is not none) else "Unavailable" }}</div></div>
@@ -89,6 +89,48 @@
     <tr><th>Storage</th><td>Controllers={{ inventory.storage.controllers|length }}, VDs={{ inventory.storage.virtual_disks|length }}, PDs={{ inventory.storage.physical_disks|length }}, OS Disks={{ inventory.storage.os_disks|length }} (System: {{ inventory.storage.system_disks|join(", ") or "none" }})</td>
         <th>Network</th><td>{{ inventory.network.physical_ports|length }} physical port(s) | Protected Mgmt: {{ inventory.network.management_interfaces|join(", ") or "none" }}</td></tr>
   </table>
+  {% if topology and (topology.cpu_topology.sockets or topology.cpu_topology.numa_topology or topology.pcie_topology.devices) %}
+    <h3 style="font-size:14px;margin:12px 0 6px 0">1b. CPU, NUMA &amp; PCIe Topology</h3>
+    {% if topology.cpu_topology.numa_topology %}
+      <table>
+        <thead><tr><th>NUMA Node</th><th>CPUs</th><th>Memory (MiB Total / Free)</th><th>Socket</th><th>Distances</th></tr></thead>
+        <tbody>
+        {% for nid, nd in topology.cpu_topology.numa_topology.items() %}
+          <tr>
+            <td>Node {{ nid }}</td>
+            <td><code>{{ nd.cpulist or "-" }}</code></td>
+            <td>{{ (nd.mem_total_bytes // (1024*1024)) if nd.mem_total_bytes is not none else "?" }} / {{ (nd.mem_free_bytes // (1024*1024)) if nd.mem_free_bytes is not none else "?" }}</td>
+            <td>{{ nd.cpu_socket if nd.cpu_socket is not none else "Unverified" }}</td>
+            <td><code>{{ nd.distances }}</code></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+    {% if topology.cpu_topology.cache_hierarchy %}
+      <p style="font-size:12px;color:#475569"><strong>Caches:</strong>
+        {% for c in topology.cpu_topology.cache_hierarchy %}<code>{{ c.level }} {{ c.type or "" }}={{ c.size }}</code> {% endfor %}
+      </p>
+    {% endif %}
+    {% if topology.pcie_topology.devices %}
+      <table>
+        <thead><tr><th>PCIe BDF</th><th>Device</th><th>Parent / Root Port</th><th>Link (Cur / Max)</th><th>NUMA / Socket</th><th>Slot / Riser</th><th>NIC / Storage</th></tr></thead>
+        <tbody>
+        {% for pd in topology.pcie_topology.devices[:16] %}
+          <tr>
+            <td><code>{{ pd.bdf }}</code></td>
+            <td>{{ pd.name }}<div style="font-size:11px;color:#475569">{{ pd.class }}</div></td>
+            <td><code>{{ pd.parent_bridge_bdf or "-" }}</code> / <code>{{ pd.root_port_bdf or "-" }}</code></td>
+            <td>{{ pd.cur_link_speed or "?" }} {{ pd.cur_link_width or "?" }} / {{ pd.max_link_speed or "?" }} {{ pd.max_link_width or "?" }}</td>
+            <td>N{{ pd.numa_node if pd.numa_node is not none else "?" }} / S{{ pd.cpu_socket if pd.cpu_socket is not none else "Unverified" }}</td>
+            <td>{{ pd.physical_slot or "Unverified" }}{% if pd.riser %} ({{ pd.riser }}){% endif %}</td>
+            <td>{{ (pd.associated_nics + pd.associated_storage) | join(", ") or "-" }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+  {% endif %}
 </div>
 
 <div class="card">
@@ -214,16 +256,22 @@
     </tr>
     <tr>
       <th>Approved Workload Limits</th>
-      <td>CPU Stages: <code>{{ safety_compliance.approved_workload_limits.cpu_stress_load_stages_pct }}</code> | Burn-in CPU: {{ safety_compliance.approved_workload_limits.burnin_cpu_load_pct }}% | Mem Default: {{ (safety_compliance.approved_workload_limits.default_mem_alloc_pct * 100)|int }}% | UDP: <code>{{ safety_compliance.approved_workload_limits.udp_bitrate }}</code></td>
+      <td>CPU Stages: <code>{{ safety_compliance.approved_workload_limits.cpu_stress_load_stages_pct }}</code> | Burn-in CPU: {{ safety_compliance.approved_workload_limits.burnin_cpu_load_pct }}% | Effective Mem Policy: {{ (safety_compliance.approved_workload_limits.effective_mem_alloc_pct * 100)|int }}% (Profile={{ (safety_compliance.approved_workload_limits.profile_default_mem_alloc_pct * 100)|int }}%) | UDP: <code>{{ safety_compliance.approved_workload_limits.udp_bitrate }}</code></td>
       <th>Peak Observed Temps</th>
       <td>{% if safety_compliance.max_observed_temperatures_c %}{% for ck, cv in safety_compliance.max_observed_temperatures_c.items() %}<code>{{ ck }}={{ cv }}C</code> {% endfor %}{% else %}Unavailable{% endif %}</td>
     </tr>
     <tr>
       <th>Storage Write Budget</th>
-      <td>Approved: {{ (safety_compliance.storage_write_budget.approved_budget_bytes / (1024**3))|round(2) ~ " GiB" if safety_compliance.storage_write_budget.approved_budget_bytes is not none else "Unapproved / Policy Pending" }} | Consumed Logical: {{ (safety_compliance.storage_write_budget.consumed_logical_write_bytes / (1024**2))|round(1) }} MiB | Remaining: {{ (safety_compliance.storage_write_budget.remaining_budget_bytes / (1024**2))|round(1) }} MiB</td>
-      <th>Safety Warnings / Aborts</th>
-      <td>Warnings={{ safety_compliance.safety_warnings | length }} | Aborts={{ safety_compliance.safety_abort_events | length }}</td>
+      <td>Approved: {{ (safety_compliance.storage_write_budget.approved_budget_bytes / (1024**3))|round(2) ~ " GiB" if safety_compliance.storage_write_budget.approved_budget_bytes is not none else "Unapproved / Approval Required" }} | Consumed Logical: {{ (safety_compliance.storage_write_budget.consumed_logical_write_bytes / (1024**2))|round(1) }} MiB | Remaining: {{ (safety_compliance.storage_write_budget.remaining_budget_bytes / (1024**2))|round(1) }} MiB</td>
+      <th>Safety Incident State</th>
+      <td>Current: <code>{{ safety_compliance.current_safety_state.response_level }}</code> | Highest Observed: <code>{{ safety_compliance.historical_safety_incidents.highest_severity_observed }}</code> | Warnings={{ safety_compliance.safety_warnings | length }} | Incidents={{ safety_compliance.historical_safety_incidents.incident_count }} | Disposition: <code>{{ safety_compliance.final_inspection_disposition }}</code></td>
     </tr>
+    {% if safety_compliance.hardware_error_monitoring_coverage and safety_compliance.hardware_error_monitoring_coverage.pcie_aer %}
+    <tr>
+      <th>Hardware Error Coverage</th>
+      <td colspan="3">PCIe AER: <code>{{ safety_compliance.hardware_error_monitoring_coverage.pcie_aer.coverage_status }}</code> ({{ safety_compliance.hardware_error_monitoring_coverage.pcie_aer.aer_sysfs_readable_devices }}/{{ safety_compliance.hardware_error_monitoring_coverage.pcie_aer.total_pcie_devices }} sysfs, lspci={{ safety_compliance.hardware_error_monitoring_coverage.pcie_aer.aer_capable_lspci_devices }}) | ECC EDAC: <code>{{ (safety_compliance.hardware_error_monitoring_coverage.ecc_edac or {}).get("status", "unknown") }}</code> | MCE: <code>{{ (safety_compliance.hardware_error_monitoring_coverage.mce or {}).get("status", "unknown") }}</code></td>
+    </tr>
+    {% endif %}
   </table>
   {% if safety_compliance.unverified_safety_conditions %}
     <p style="font-size:12px;color:#b45309"><strong>Unverified Safety Conditions:</strong> {{ safety_compliance.unverified_safety_conditions | join("; ") }}</p>

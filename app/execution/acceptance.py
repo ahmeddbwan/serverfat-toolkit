@@ -224,10 +224,42 @@ def compute_run_summary(
         if tid not in results or results[tid].execution_status != ExecutionStatus.COMPLETED
     ]
 
-    execution_completed = bool(results) and all(
-        r.execution_status not in (ExecutionStatus.PENDING, ExecutionStatus.RUNNING, ExecutionStatus.INTERRUPTED, ExecutionStatus.NOT_EXECUTED)
+    all_selected_tests_completed = bool(results) and all(
+        r.execution_status == ExecutionStatus.COMPLETED for r in results.values()
+    )
+    execution_finalized = (run_state.status in ("completed", "aborted", "stopped")) and bool(results) and all(
+        r.execution_status not in (ExecutionStatus.PENDING, ExecutionStatus.RUNNING)
         for r in results.values()
     )
+    safety_aborted = bool(
+        run_state.global_safety_abort
+        or run_state.status == "aborted"
+        or exec_counts.get(ExecutionStatus.ABORTED.value, 0) > 0
+        or safety_incidents
+    )
+    # Distill execution status cleanly: a finalized run that aborted/stopped/errored is NEVER marked execution_completed=True
+    execution_completed = bool(
+        execution_finalized
+        and not safety_aborted
+        and run_state.status == "completed"
+        and not incomplete_tests
+        and exec_counts.get(ExecutionStatus.ABORTED.value, 0) == 0
+        and exec_counts.get(ExecutionStatus.INTERRUPTED.value, 0) == 0
+        and exec_counts.get(ExecutionStatus.ERROR.value, 0) == 0
+        and exec_counts.get(ExecutionStatus.TIMED_OUT.value, 0) == 0
+    )
+    if safety_aborted:
+        execution_outcome = "safety_aborted"
+    elif run_state.status == "stopped" or exec_counts.get(ExecutionStatus.INTERRUPTED.value, 0) > 0:
+        execution_outcome = "stopped_by_operator"
+    elif not execution_finalized:
+        execution_outcome = "in_progress"
+    elif tool_exec_failures:
+        execution_outcome = "finalized_with_errors"
+    elif all_selected_tests_completed:
+        execution_outcome = "completed_all_selected"
+    else:
+        execution_outcome = "completed_with_blockers_or_exclusions"
 
     hdiff = run_state.health_diff or {}
     if hdiff.get("critical_findings"):
@@ -243,6 +275,7 @@ def compute_run_summary(
 
     all_evaluated_passed = (
         is_project_qual_eligible
+        and not safety_aborted
         and acc_counts.get(AcceptanceStatus.FAIL.value, 0) == 0
         and not hdiff.get("critical_findings")
         and not safety_incidents
@@ -253,9 +286,23 @@ def compute_run_summary(
         and all_mandatory_completed
     )
 
+    if safety_aborted:
+        eng_acc_status = "REJECTED_SAFETY_ABORT"
+    elif acc_counts.get(AcceptanceStatus.FAIL.value, 0) > 0 or hdiff.get("critical_findings") or confirmed_hw_failures:
+        eng_acc_status = "FAILED_CRITERIA"
+    elif all_evaluated_passed:
+        eng_acc_status = "CRITERIA_SATISFIED_PENDING_SIGNOFF"
+    else:
+        eng_acc_status = "REVIEW_OR_PENDING"
+
     return {
+        "execution_finalized": execution_finalized,
         "execution_completed": execution_completed,
+        "all_selected_tests_completed": all_selected_tests_completed,
         "all_mandatory_completed": all_mandatory_completed,
+        "safety_aborted": safety_aborted,
+        "execution_outcome": execution_outcome,
+        "engineering_acceptance_status": eng_acc_status,
         "all_applicable_criteria_satisfied": all_evaluated_passed,
         "qualification_scope": qual_scope,
         "qualification_assessment": qual_detail,

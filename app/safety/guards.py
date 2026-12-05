@@ -737,6 +737,15 @@ class SafetyResponseLevel(str, Enum):
     TELEMETRY_UNAVAILABLE = "telemetry_unavailable"
 
 
+_SAFETY_SEVERITY_RANK: dict[str, int] = {
+    SafetyResponseLevel.NORMAL.value: 0,
+    SafetyResponseLevel.WARNING.value: 1,
+    SafetyResponseLevel.CONTROLLED_STOP.value: 2,
+    SafetyResponseLevel.TELEMETRY_UNAVAILABLE.value: 3,
+    SafetyResponseLevel.CRITICAL_ABORT.value: 4,
+}
+
+
 class _Tracker:
     """Per-metric failure tracking. Counts failures once per distinct sample (not per poll)."""
 
@@ -777,13 +786,15 @@ class SafetyMonitor:
 
     def __init__(self, profile: dict[str, Any], baseline_health: dict[str, Any] | None = None,
                  clock: Callable[[], float] = time.monotonic, bare_metal: bool = True,
-                 software_validation: bool = False):
+                 software_validation: bool = False,
+                 swap_attribution_fn: Callable[[], dict[str, Any]] | None = None):
         self.profile = profile
         self.policy = profile.get("safety_policies") or {}
         self.baseline = baseline_health or {}
         self._clock = clock
         self.bare_metal = bare_metal
         self.software_validation = software_validation
+        self.swap_attribution_fn = swap_attribution_fn
         self._trackers: dict[str, _Tracker] = {}
         self._expected_temps: dict[str, str] = {}      # sensor id -> category (mandatory sensors)
         self._memory_floor_mb: float = 0.0
@@ -793,6 +804,7 @@ class SafetyMonitor:
         self._prev_swapout: int | None = None
         self._prev_swapin: int | None = None
         self._prev_swap_ts: float | None = None
+        self._prev_workload_vmswap_kb: int | None = None
         self._swap_pressure_streak = 0
         self.swap_warnings: list[str] = []
         self.last_swap_diag: dict[str, Any] = {}
@@ -801,8 +813,13 @@ class SafetyMonitor:
         self.last_valid_telemetry: dict[str, Any] | None = None
         self.abort_info: dict[str, Any] | None = None
         self.warnings_log: list[dict[str, Any]] = []
+        self.incidents_log: list[dict[str, Any]] = []
         self.max_observed_temps_c: dict[str, float] = {}
         self.observed_power_watts: list[dict[str, Any]] = []
+        self.current_test_id: str | None = None
+        self.current_response_level: SafetyResponseLevel = SafetyResponseLevel.NORMAL
+        self.current_response_detail: str = ""
+        self.highest_response_level: SafetyResponseLevel = SafetyResponseLevel.NORMAL
         self.last_response_level: SafetyResponseLevel = SafetyResponseLevel.NORMAL
         self.last_response_detail: str = ""
         self.telemetry_availability_summary: dict[str, Any] = {}
@@ -815,17 +832,59 @@ class SafetyMonitor:
             self.baseline.get("ecc_ce_total") if isinstance(self.baseline.get("ecc_ce_total"), int) else None
         )
 
+    def _set_current_state(self, level: SafetyResponseLevel, detail: str = "") -> None:
+        self.current_response_level = level
+        self.current_response_detail = detail
+        self.last_response_level = level
+        self.last_response_detail = detail
+
+    def _escalate_highest(self, level: SafetyResponseLevel) -> None:
+        if _SAFETY_SEVERITY_RANK.get(level.value, 0) > _SAFETY_SEVERITY_RANK.get(self.highest_response_level.value, 0):
+            self.highest_response_level = level
+
+    def record_incident(
+        self,
+        severity: SafetyResponseLevel | str,
+        reason: str,
+        *,
+        test_id: str | None = None,
+        metric: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record an immutable safety incident (preserving severity/timestamps across later normal samples)."""
+        lvl = severity if isinstance(severity, SafetyResponseLevel) else SafetyResponseLevel(str(severity))
+        self._escalate_highest(lvl)
+        wid = test_id if test_id is not None else self.current_test_id
+        for existing in self.incidents_log:
+            if existing.get("severity") == lvl.value and existing.get("test_id") == wid and existing.get("reason") == reason:
+                return existing
+        entry = {
+            "timestamp": now_iso(),
+            "severity": lvl.value,
+            "test_id": wid,
+            "metric": metric,
+            "reason": reason,
+            "details": copy.deepcopy(details) if details else {},
+        }
+        self.incidents_log.append(entry)
+        return entry
+
     # ----------------------------------------------------------------- helpers
-    def begin_workload(self, telemetry: dict[str, Any] | None = None) -> None:
-        """Reset per-workload delta baselines right before launching a child workload."""
+    def begin_workload(self, telemetry: dict[str, Any] | None = None, *, test_id: str | None = None) -> None:
+        """Reset per-workload delta baselines right before launching a child workload.
+
+        Historical incident logs, warnings_log, and highest_response_level are preserved across workloads.
+        """
+        if test_id is not None:
+            self.current_test_id = test_id
         self._throttle_streak = 0
         self._swap_pressure_streak = 0
         self.swap_warnings = []
         self.last_swap_diag = {}
+        self._prev_workload_vmswap_kb = None
         self._prev_key = None
         self._warned_keys.clear()
-        self.last_response_level = SafetyResponseLevel.NORMAL
-        self.last_response_detail = ""
+        self._set_current_state(SafetyResponseLevel.NORMAL, "")
         tel = telemetry if isinstance(telemetry, dict) else {}
         so = tel.get("swap_out_pages")
         si = tel.get("swap_in_pages")
@@ -842,12 +901,14 @@ class SafetyMonitor:
             self._prev_ecc_ce = ce
 
     def _record_warning(self, component: str, metric: str, reason: str, value: Any = None, limit: Any = None) -> None:
-        wkey = f"{component}:{metric}:{reason[:48]}"
+        self._escalate_highest(SafetyResponseLevel.WARNING)
+        wkey = f"{self.current_test_id or ''}:{component}:{metric}:{reason[:48]}"
         if wkey in self._warned_keys:
             return
         self._warned_keys.add(wkey)
         self.warnings_log.append({
             "timestamp": now_iso(),
+            "test_id": self.current_test_id,
             "level": SafetyResponseLevel.WARNING.value,
             "component": component,
             "metric": metric,
@@ -957,8 +1018,17 @@ class SafetyMonitor:
 
     # ------------------------------------------------------------------- live
     def _abort(self, reason: str, metric: str = "", extra: dict[str, Any] | None = None) -> tuple[bool, str]:
+        sev = (
+            SafetyResponseLevel.TELEMETRY_UNAVAILABLE
+            if ("telemetry" in metric or reason.startswith("Mandatory monitoring"))
+            else SafetyResponseLevel.CRITICAL_ABORT
+        )
+        self._set_current_state(sev, reason)
+        inc = self.record_incident(sev, reason, test_id=self.current_test_id, metric=metric, details=extra)
         self.abort_info = {
-            "reason": reason, "metric": metric, "bare_metal": self.bare_metal,
+            "reason": reason, "metric": metric, "severity": sev.value,
+            "test_id": self.current_test_id, "recorded_at": inc["timestamp"],
+            "bare_metal": self.bare_metal,
             "evaluated_at_monotonic": self._clock(),
             "max_failed_samples": self.max_failed_samples, "max_gap_s": self.max_gap_s,
             "trackers": {n: {"consecutive_failures": t.consecutive_failures, "gap_s": round(t.gap_s(self._clock()), 1),
@@ -968,6 +1038,57 @@ class SafetyMonitor:
             **(extra or {}),
         }
         return False, reason
+
+    def build_telemetry_summary(self, final_disposition: str = "completed", run_state: Any = None) -> dict[str, Any]:
+        """Export current live state separately from immutable historical safety incidents."""
+        incidents = copy.deepcopy(self.incidents_log)
+        highest = self.highest_response_level.value
+        if run_state is not None and getattr(run_state, "global_safety_abort", False):
+            rs_tid = getattr(run_state, "global_safety_abort_test_id", None)
+            rs_why = str(getattr(run_state, "global_safety_reason", "") or "Safety abort triggered.")
+            if not any(i.get("severity") == SafetyResponseLevel.CRITICAL_ABORT.value for i in incidents):
+                incidents.append({
+                    "timestamp": getattr(run_state, "updated_at", None) or now_iso(),
+                    "severity": SafetyResponseLevel.CRITICAL_ABORT.value,
+                    "test_id": rs_tid,
+                    "metric": "global_safety_abort",
+                    "reason": rs_why,
+                    "details": {},
+                })
+            if _SAFETY_SEVERITY_RANK.get(SafetyResponseLevel.CRITICAL_ABORT.value, 0) > _SAFETY_SEVERITY_RANK.get(highest, 0):
+                highest = SafetyResponseLevel.CRITICAL_ABORT.value
+
+        if run_state is not None and getattr(run_state, "status", "") == "stopped":
+            if _SAFETY_SEVERITY_RANK.get(SafetyResponseLevel.CONTROLLED_STOP.value, 0) > _SAFETY_SEVERITY_RANK.get(highest, 0):
+                highest = SafetyResponseLevel.CONTROLLED_STOP.value
+
+        affected = list(dict.fromkeys([i["test_id"] for i in incidents if i.get("test_id")]))
+        abort_reasons = [
+            {"timestamp": i.get("timestamp"), "test_id": i.get("test_id"), "reason": i.get("reason")}
+            for i in incidents if i.get("severity") in (SafetyResponseLevel.CRITICAL_ABORT.value, SafetyResponseLevel.TELEMETRY_UNAVAILABLE.value)
+        ]
+        return {
+            "recorded_at": now_iso(),
+            "max_observed_temps_c": dict(self.max_observed_temps_c),
+            "observed_power_watts": list(self.observed_power_watts)[-20:],
+            "warnings_log": list(self.warnings_log),
+            "current_safety_state": {
+                "response_level": self.current_response_level.value,
+                "detail": self.current_response_detail,
+            },
+            "last_response_level": self.current_response_level.value,
+            "last_response_detail": self.current_response_detail,
+            "historical_incident_state": {
+                "had_safety_incident": bool(incidents or self.warnings_log or highest != SafetyResponseLevel.NORMAL.value),
+                "had_safety_abort": bool(abort_reasons or (run_state is not None and getattr(run_state, "global_safety_abort", False))),
+                "highest_severity_observed": highest,
+                "incident_count": len(incidents),
+                "affected_workloads": affected,
+                "abort_reasons": abort_reasons,
+                "incidents": incidents,
+            },
+            "final_inspection_disposition": final_disposition,
+        }
 
     def _check_trackers(self) -> tuple[bool, str] | None:
         now = self._clock()
@@ -985,15 +1106,13 @@ class SafetyMonitor:
         if not safe:
             metric = (self.abort_info or {}).get("metric", "")
             if "telemetry" in metric or reason.startswith("Mandatory monitoring"):
-                self.last_response_level = SafetyResponseLevel.TELEMETRY_UNAVAILABLE
+                self._set_current_state(SafetyResponseLevel.TELEMETRY_UNAVAILABLE, reason)
             else:
-                self.last_response_level = SafetyResponseLevel.CRITICAL_ABORT
-            self.last_response_detail = reason
-            return self.last_response_level, reason
-        if self.last_response_level == SafetyResponseLevel.WARNING and self.last_response_detail:
-            return SafetyResponseLevel.WARNING, self.last_response_detail
-        self.last_response_level = SafetyResponseLevel.NORMAL
-        self.last_response_detail = ""
+                self._set_current_state(SafetyResponseLevel.CRITICAL_ABORT, reason)
+            return self.current_response_level, reason
+        if self.current_response_level == SafetyResponseLevel.WARNING and self.current_response_detail:
+            return SafetyResponseLevel.WARNING, self.current_response_detail
+        self._set_current_state(SafetyResponseLevel.NORMAL, "")
         return SafetyResponseLevel.NORMAL, ""
 
     def check_live(self, telemetry: dict[str, Any] | None, requires_thermal: bool = False) -> tuple[bool, str]:
@@ -1066,10 +1185,9 @@ class SafetyMonitor:
         new_sample = key != self._prev_key
         self._prev_key = key
 
-        # Reset warning status for this fresh evaluation pass (warnings_log remains cumulative)
-        if new_sample and self.last_response_level == SafetyResponseLevel.WARNING:
-            self.last_response_level = SafetyResponseLevel.NORMAL
-            self.last_response_detail = ""
+        # Reset live current state for this fresh evaluation pass (warnings_log & incidents_log stay cumulative)
+        if new_sample and self.current_response_level == SafetyResponseLevel.WARNING:
+            self._set_current_state(SafetyResponseLevel.NORMAL, "")
 
         # Track peak observed temperatures & power samples for compliance reporting
         for pwr in tel.get("power") or []:
@@ -1098,8 +1216,7 @@ class SafetyMonitor:
                 if val >= warn_thr:
                     wmsg = f"Approaching thermal limit: {t.get('label') or sid} [{cat}] at {val}C (warn >= {warn_thr:.1f}C, abort={lim:.1f}C)"
                     self._record_warning(cat, f"temperature:{sid}", wmsg, value=val, limit=lim)
-                    self.last_response_level = SafetyResponseLevel.WARNING
-                    self.last_response_detail = wmsg
+                    self._set_current_state(SafetyResponseLevel.WARNING, wmsg)
 
         # --- thermal throttling (warning on initial increase, critical abort when sustained)
         thr = tel.get("thermal_throttle_events")
@@ -1108,8 +1225,7 @@ class SafetyMonitor:
                 self._throttle_streak += 1
                 wmsg = f"Thermal throttling counter increased ({self._prev_throttle} -> {thr}; streak={self._throttle_streak})"
                 self._record_warning("cpu", "thermal_throttle", wmsg, value=thr)
-                self.last_response_level = SafetyResponseLevel.WARNING
-                self.last_response_detail = wmsg
+                self._set_current_state(SafetyResponseLevel.WARNING, wmsg)
             elif self._prev_throttle is not None:
                 self._throttle_streak = 0
             self._prev_throttle = thr
@@ -1123,8 +1239,7 @@ class SafetyMonitor:
             if self._prev_ecc_ce is not None and c_ce > self._prev_ecc_ce:
                 wmsg = f"New correctable ECC error(s) observed during workload ({self._prev_ecc_ce} -> {c_ce})"
                 self._record_warning("memory", "ecc_ce_total", wmsg, value=c_ce)
-                self.last_response_level = SafetyResponseLevel.WARNING
-                self.last_response_detail = wmsg
+                self._set_current_state(SafetyResponseLevel.WARNING, wmsg)
             self._prev_ecc_ce = c_ce
 
         # --- new uncorrectable ECC / MCE
@@ -1191,28 +1306,78 @@ class SafetyMonitor:
                     extreme_sample = int(self.policy.get("max_swap_out_extreme_pages", 131072))
                     max_rate = float(self.policy.get("max_swap_out_pages_per_s", 5000.0))
                     sustained_need = int(self.policy.get("swap_sustained_samples", 2))
+
+                    wl_swap_kb: int | None = None
+                    wl_swap_delta_kb: int | None = None
+                    other_top_swap: list[dict[str, Any]] = []
+                    if delta_out > max_sample or rate_s >= max_rate:
+                        attr: dict[str, Any] = {}
+                        if self.swap_attribution_fn is not None:
+                            try:
+                                attr = self.swap_attribution_fn() or {}
+                            except Exception:
+                                attr = {}
+                        elif isinstance(tel.get("swap_attribution"), dict):
+                            attr = tel["swap_attribution"]
+                        if isinstance(attr.get("workload_vmswap_kb"), int):
+                            wl_swap_kb = int(attr["workload_vmswap_kb"])
+                            if self._prev_workload_vmswap_kb is not None:
+                                wl_swap_delta_kb = max(0, wl_swap_kb - self._prev_workload_vmswap_kb)
+                            else:
+                                wl_swap_delta_kb = wl_swap_kb
+                            self._prev_workload_vmswap_kb = wl_swap_kb
+                        other_top_swap = list(attr.get("other_top_vmswap") or [])[:5]
+
+                    workload_swapping = wl_swap_delta_kb is not None and wl_swap_delta_kb >= 65536
+                    corroborated = bool(corroborated or workload_swapping)
+                    ample_headroom_no_pressure = bool(
+                        avail_f is not None
+                        and avail_f >= 4.0 * thr_mb_eff
+                        and psi_f == 0.0
+                        and psi_s < 1.0
+                        and delta_in < 1000
+                        and not workload_swapping
+                    )
+                    swap_class = (
+                        "corroborated_memory_pressure"
+                        if corroborated
+                        else (
+                            "uncorroborated_reclaim_burst"
+                            if (delta_out >= extreme_sample and ample_headroom_no_pressure)
+                            else ("transient_uncorroborated_swap" if (delta_out > max_sample or rate_s >= max_rate) else "normal")
+                        )
+                    )
                     diag = {
                         "prev_pswpout": self._prev_swapout, "cur_pswpout": so,
                         "delta_swap_out_pages": delta_out, "delta_swap_in_pages": delta_in,
                         "interval_s": round(dt_s, 2), "swap_out_pages_per_s": rate_s,
                         "mem_available_mb": avail_f, "mem_abort_floor_mb": round(thr_mb_eff, 1),
+                        "swap_used_mb": tel.get("swap_used_mb"),
+                        "swap_total_mb": tel.get("swap_total_mb"),
                         "psi_full_avg10": psi_f, "psi_some_avg10": psi_s,
+                        "workload_vmswap_kb": wl_swap_kb,
+                        "workload_vmswap_delta_kb": wl_swap_delta_kb,
+                        "other_top_vmswap": other_top_swap,
                         "corroborated_pressure": corroborated,
+                        "ample_headroom_no_pressure": ample_headroom_no_pressure,
+                        "swap_classification": swap_class,
                     }
                     self.last_swap_diag = diag
                     self._prev_swapout = so
                     self._prev_swapin = si if (isinstance(si, int) and not isinstance(si, bool)) else self._prev_swapin
                     self._prev_swap_ts = sample_ts
 
-                    if delta_out >= extreme_sample:
+                    # Immediate abort when an extreme burst lacks ample headroom OR pressure/workload swapping is corroborated
+                    if delta_out >= extreme_sample and (corroborated or not ample_headroom_no_pressure):
                         return self._abort(
-                            f"Extreme swapping burst ({delta_out} pages swapped out in {dt_s:.1f}s, {rate_s} pages/s)",
+                            f"Extreme swapping burst ({delta_out} pages swapped out in {dt_s:.1f}s, {rate_s} pages/s; "
+                            f"MemAvail={avail_f} MiB, PSI full={psi_f}% some={psi_s}%, workload_vmswap_delta={wl_swap_delta_kb} kB)",
                             "swap", extra={"swap_evidence": diag},
                         )
                     if (delta_out > max_sample or rate_s >= max_rate) and corroborated:
                         return self._abort(
                             f"Swapping under corroborated memory pressure (+{delta_out} pages / {rate_s} pages/s; "
-                            f"MemAvail={avail_f} MiB, PSI full={psi_f}% some={psi_s}%)",
+                            f"MemAvail={avail_f} MiB, PSI full={psi_f}% some={psi_s}%, workload_vmswap_delta={wl_swap_delta_kb} kB)",
                             "swap", extra={"swap_evidence": diag},
                         )
                     if delta_out > max_sample or rate_s >= max_rate:
@@ -1220,13 +1385,17 @@ class SafetyMonitor:
                         if self._swap_pressure_streak >= sustained_need:
                             return self._abort(
                                 f"Sustained swapping across {self._swap_pressure_streak} consecutive samples "
-                                f"(last=+{delta_out} pages / {rate_s} pages/s; MemAvail={avail_f} MiB)",
+                                f"(last=+{delta_out} pages / {rate_s} pages/s; MemAvail={avail_f} MiB, class={swap_class})",
                                 "swap", extra={"swap_evidence": diag},
                             )
-                        self.swap_warnings.append(
-                            f"Transient page swap-out observed (+{delta_out} pages in {dt_s:.1f}s with "
-                            f"MemAvail={avail_f} MiB, PSI full={psi_f}%, OOM=0); monitoring for sustained pressure."
+                        wmsg = (
+                            f"Uncorroborated page swap-out burst (+{delta_out} pages in {dt_s:.1f}s, {rate_s} pages/s; "
+                            f"MemAvail={avail_f} MiB >= 4x floor={thr_mb_eff:.0f} MiB, PSI full={psi_f}%, some={psi_s}%, "
+                            f"OOM=0, workload_vmswap_delta={wl_swap_delta_kb} kB); monitoring for sustained pressure."
                         )
+                        self.swap_warnings.append(wmsg)
+                        self._record_warning("memory", "swap", wmsg, value=delta_out, limit=max_sample)
+                        self._set_current_state(SafetyResponseLevel.WARNING, wmsg)
                     else:
                         self._swap_pressure_streak = 0
             oom = tel.get("oom_kill_total")
@@ -1380,8 +1549,8 @@ def evaluate_pre_test_safety_gate(
         ok_st, why_st, _ = validate_storage_target(st_tgt, approved_st, inventory, policy=pol)
         if not ok_st:
             _add("storage", "storage_target", "component_blocker", why_st)
-        elif pol.get("require_storage_write_approval") and not run_config.get("approve_storage_writes") and run_config.get("storage_write_budget_gb") is None:
-            _add("storage", "storage_write_budget", "warning", "Write-intensive storage tests await explicit write-budget approval.")
+        elif pol.get("require_storage_write_approval") and not run_config.get("approve_storage_writes"):
+            _add("storage", "storage_write_budget", "warning", "Storage write/init tests await explicit operator approval (--approve-storage-writes).")
         else:
             _add("storage", "storage_target", "normal", f"Approved safe non-OS storage target: {st_tgt}")
     else:

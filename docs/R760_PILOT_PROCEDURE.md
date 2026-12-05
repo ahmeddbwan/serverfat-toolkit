@@ -23,7 +23,7 @@ Use this progressive 5-phase procedure on **one pilot Dell PowerEdge R760 server
    ```bash
    git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
    cd serverfat-toolkit
-   git checkout v0.9.4
+   git checkout v0.9.5
    sudo ./serverfat.sh check
    ```
 2. Verify dependencies (`install-deps`), scan vendor packages (`packages/vendor/`), and optionally supply in-memory iDRAC Redfish credentials.
@@ -33,7 +33,7 @@ Use this progressive 5-phase procedure on **one pilot Dell PowerEdge R760 server
    ```
 4. Attach Dell TSR/inventory evidence (`sudo ./serverfat.sh attach --run-dir ... --file tsr.zip --kind tsr`) and confirm:
    - Fan, PSU, PERC H965i virtual/physical disk health, and CPU/DIMM/NVMe temperature limits are healthy.
-   - Zero pre-existing uncorrectable ECC / MCE / PCIe AER fatal errors.
+   - Zero pre-existing uncorrectable ECC / MCE / PCIe AER fatal errors, and review **1b. CPU, NUMA & PCIe Topology** plus PCIe AER coverage (`full` vs `partial` readable device count).
    - Do **not** proceed to stress workloads if any `platform_critical` gate blocker appears.
 
 ---
@@ -64,8 +64,9 @@ Use this progressive 5-phase procedure on **one pilot Dell PowerEdge R760 server
 ---
 
 ## Phase 4: Post-Test Health Verification, Safety Compliance Review & Rollout
-1. Open **8. Results & Reports** (or inspect `results.json` -> `safety_compliance` and `report.html` -> **6. Safety Compliance Summary**):
-   - Compare pre-test and post-test ECC, MCE, PCIe AER, disk wear/media errors/power-on hours/host bytes written, fan/PSU statuses, and iDRAC SEL (confirm `Unavailable` metrics are never reported as `0`).
+1. Open **8. Results & Reports** (or inspect `results.json` -> `topology` & `safety_compliance`, and `report.html` -> **1b. Topology** & **6. Safety Compliance Summary**):
+   - Compare pre-test and post-test ECC, MCE, PCIe AER (`full`/`partial`/`unavailable`), disk wear/media errors/power-on hours/host bytes written (distinguishing verified units from `raw_only_unreliable_unit`), fan/PSU statuses, and iDRAC SEL (confirm `Unavailable` metrics are never reported as `0`).
+   - Confirm `execution_finalized`, `safety_aborted`, `historical_safety_incidents`, effective `mem_alloc_pct`, and active-load power provenance (`cpu_package_power` vs BMC `total_system_power`).
    - Verify consumed vs approved storage write budget and physical write attribution limitations.
 2. Verify `sha256sum -c SHA256SUMS`, export ZIP, and (if configured) deliver to AWS S3 (`Uploaded — Verified`) using scoped presigned authorization ([AWS S3 Setup Guide](AWS_S3_SETUP_GUIDE.md)).
 3. After engineering sign-off on the single pilot server, roll out the exact validated procedure/profile to the remaining **9** R760 servers and run:

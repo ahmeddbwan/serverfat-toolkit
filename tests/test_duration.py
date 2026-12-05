@@ -83,6 +83,7 @@ def test_duration_argv_propagation_across_modules(tmp_path):
     rcfg = {
         "approved_storage_targets": [str(scratch)],
         "storage_target": str(scratch),
+        "approve_storage_writes": True,
         "network_peer": "127.0.0.1",
         "allow_loopback_peer": True,
         "network_direction": "rx",
