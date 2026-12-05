@@ -112,7 +112,7 @@ def _alloc_kwargs(profile: dict[str, Any], run_config: dict[str, Any], node: int
     if custom:
         kw["requested_bytes"] = int(float(custom)) * _MIB
     else:
-        kw["requested_pct"] = float(run_config.get("mem_alloc_pct") or params.get("mem_alloc_pct") or 0.65)
+        kw["requested_pct"] = float(run_config.get("mem_alloc_pct") or params.get("mem_alloc_pct") or 0.50)
     if node not in (None, "", "auto"):
         free = numa_node_available_bytes(node)
         if free is None:

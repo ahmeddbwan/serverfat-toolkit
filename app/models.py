@@ -384,6 +384,9 @@ class HealthDiff:
     new_kernel_hw_errors: list[dict[str, Any]] = field(default_factory=list)
     new_bmc_sel_entries: int | None = None
     metric_status: dict[str, str] = field(default_factory=dict)
+    storage_endurance_deltas: dict[str, dict[str, Any]] = field(default_factory=dict)
+    fan_psu_changes: list[str] = field(default_factory=list)
+    unavailable_metrics: list[str] = field(default_factory=list)
     critical_findings: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -440,6 +443,9 @@ class RunState:
     external_evidence: list[dict[str, Any]] = field(default_factory=list)
     assisted_records: dict[str, dict[str, Any]] = field(default_factory=dict)
     human_approval: dict[str, str] = field(default_factory=default_human_approval)
+    safety_gate_report: dict[str, Any] = field(default_factory=dict)
+    safety_warnings: list[dict[str, Any]] = field(default_factory=list)
+    storage_write_budget: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -475,6 +481,9 @@ class RunState:
             "external_evidence": list(self.external_evidence),
             "assisted_records": dict(self.assisted_records),
             "human_approval": dict(self.human_approval),
+            "safety_gate_report": dict(self.safety_gate_report),
+            "safety_warnings": list(self.safety_warnings),
+            "storage_write_budget": dict(self.storage_write_budget),
         }
 
     @classmethod

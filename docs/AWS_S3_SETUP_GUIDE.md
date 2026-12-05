@@ -210,3 +210,4 @@ sudo ./serverfat.sh upload --run-dir results/<TAG>/<RUN_ID> --receipt
 | `Uploaded — Verified` | All objects matched remote SHA-256 checksums | Complete; local evidence remains preserved |
 
 > **Offline / Air-Gapped Facility Recovery:** Complete inspections in `Local Only` mode (`results/<TAG>/<RUN_ID>` + exported ZIP). Once transferred to an internet-connected host (or USB staging machine), request a refreshed post-run authorization matching `<RUN_ID>` and run `upload --run-dir ... --auth ...` without rerunning any hardware tests.
+

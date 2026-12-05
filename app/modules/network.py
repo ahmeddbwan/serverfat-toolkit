@@ -272,8 +272,11 @@ def _build_iperf_plan(mode: str, test_id: str):
             argv.append("--bidir")
         elif mode == "tcp" and direction == "rx":
             argv.append("-R")
-        elif mode == "udp":
-            argv.extend(["-u", "-b", str(run_config.get("udp_bitrate") or "0")])
+        udp_rate = str(run_config.get("udp_bitrate") or params.get("udp_bitrate") or "100M").strip()
+        if mode == "udp":
+            if udp_rate in ("0", "0M", "0G", "unlimited") and not run_config.get("allow_extended_stability"):
+                raise RuntimeError("Uncontrolled unlimited UDP offered load (-b 0) requires explicit extended stability approval.")
+            argv.extend(["-u", "-b", udp_rate])
 
         def _pre_exec() -> tuple[bool, str]:
             if is_loopback:
@@ -294,6 +297,7 @@ def _build_iperf_plan(mode: str, test_id: str):
                 "duration_s": dur,
                 "configured_duration": dspec.to_dict(),
                 "streams": streams,
+                "udp_bitrate": udp_rate if mode == "udp" else None,
                 "bind_ip": bind_ip,
                 "expected_source_ip": bind_ip,
                 "expected_interface": ifname,
@@ -397,6 +401,20 @@ def _run_multiport(profile: dict[str, Any], inventory: dict[str, Any], run_confi
     aborted_reason = ""
     interrupted = False
     timed_out = False
+    individual_validation: dict[str, Any] = {}
+
+    # Validate each port individually before concurrent multi-port workload launch
+    if len(validated) > 1 and not run_config.get("skip_individual_port_precheck"):
+        for p in validated:
+            probe_cmd = ["iperf3", "-c", p["peer"], "-p", str(p.get("port", 5201)), "-t", "2", "-P", "1", "-J"]
+            if not p["is_loopback"] and p.get("bind_ip"):
+                probe_cmd.extend(["-B", str(p["bind_ip"]), "--bind-dev", p["ifname"]])
+            pr = capture(probe_cmd, timeout=15)
+            pp = parse_iperf3_json(pr.stdout or "")
+            if pr.rc != 0 or pp.get("error") or pp.get("gbps") is None:
+                err = pp.get("error") or pr.stderr.strip() or f"exit code {pr.rc}"
+                raise RuntimeError(f"Individual port validation failed on {p['ifname']} -> {p['peer']}:{p.get('port', 5201)} before multi-port launch: {err}")
+            individual_validation[p["ifname"]] = {"ok": True, "gbps": pp.get("gbps")}
 
     try:
         for idx, p in enumerate(validated):
@@ -469,6 +487,7 @@ def _run_multiport(profile: dict[str, Any], inventory: dict[str, Any], run_confi
 
     return {
         "ports_tested": list(port_results.keys()),
+        "individual_port_validation": individual_validation,
         "aggregate_gbps": round(total_gbps, 3),
         "per_port": port_results,
         "failed_ports": failed_ports,

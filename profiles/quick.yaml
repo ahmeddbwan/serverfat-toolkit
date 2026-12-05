@@ -1,8 +1,11 @@
 schema_version: 1
 name: quick
+inspection_scope: hardware_health
+recommended_for_r760: false
+requires_extended_approval: false
 description: >-
-  Quick non-destructive inspection: hardware discovery, inventory verification,
-  baseline health, PCIe link audit, and power/cooling snapshot.
+  Hardware Health Inspection (read-only): hardware discovery, inventory verification,
+  baseline health, PCIe link/AER audit, storage SMART/RAID health, and power/cooling snapshot.
 expected_hardware:
   manufacturer: null
   model: null

@@ -454,3 +454,4 @@ def check_s3_endpoint_connectivity(bucket: str, region: str, timeout_s: float = 
                 return True, f"TLS handshake to {host}:443 succeeded ({proto}, {cipher[0] if cipher else 'tls'})."
     except OSError as exc:
         return False, f"S3 connectivity check to {host}:443 failed: {redact(str(exc))}"
+

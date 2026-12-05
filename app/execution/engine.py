@@ -29,7 +29,8 @@ from app.models import (
 from app.execution.guard import WorkloadGuard
 from app.monitoring.bmc import poll_bmc
 from app.monitoring.collector import TelemetryCollector
-from app.safety.guards import SafetyMonitor
+from app.safety.guards import SafetyMonitor, evaluate_pre_test_safety_gate
+from app.safety.storage_budget import StorageWriteBudgetTracker
 from app.util import boot_id, now_iso, redact, tool_search_path, which, write_json
 
 
@@ -61,6 +62,8 @@ class ExecutionEngine:
         self.bare_metal = str(self.exec_class).startswith("bare_metal")
         self.software_validation = bool(run_state.run_config.get("software_validation_mode"))
         self.safety = self._new_safety()
+        self.write_budget = StorageWriteBudgetTracker(self.run_dir, self.profile, self.inventory, self.state.run_config)
+        self.state.storage_write_budget = self.write_budget.snapshot()
         self._bmc_baseline: dict[str, Any] = {}
         want_bmc = self.bare_metal and (bool(bmc_cfg and bmc_cfg.get("host")) or bool(which("ipmitool")))
         self.telemetry = TelemetryCollector(self.run_dir, bmc_poll=self._bmc_poll if want_bmc else None)
@@ -181,6 +184,18 @@ class ExecutionEngine:
 
         self.telemetry.start()
         self._monitoring_selftest()
+        gate_rep = evaluate_pre_test_safety_gate(
+            self.profile,
+            self.inventory,
+            self.env_report,
+            self.state.baseline_health,
+            self.telemetry.latest,
+            self.state.run_config,
+            selected_tests=test_ids or self.state.selected_tests,
+            external_evidence=self.state.external_evidence,
+        )
+        self.state.safety_gate_report = gate_rep
+        self.save_state()
         ordered = test_ids if test_ids is not None else list(self.state.selected_tests)
         last_category: str | None = None
 
@@ -286,6 +301,19 @@ class ExecutionEngine:
             self.state.current_target = None
             self.state.current_test_started_at = None
             self.state.current_test_configured_duration_s = None
+            self.state.safety_warnings = list(getattr(self.safety, "warnings_log", []) or [])
+            self.state.storage_write_budget = self.write_budget.snapshot()
+            try:
+                write_json(self.evidence_dir / "safety_telemetry_summary.json", {
+                    "recorded_at": now_iso(),
+                    "max_observed_temps_c": dict(getattr(self.safety, "max_observed_temps_c", {}) or {}),
+                    "observed_power_watts": list(getattr(self.safety, "observed_power_watts", []) or [])[-20:],
+                    "warnings_log": list(getattr(self.safety, "warnings_log", []) or []),
+                    "last_response_level": getattr(self.safety.last_response_level, "value", "normal"),
+                    "last_response_detail": getattr(self.safety, "last_response_detail", ""),
+                })
+            except Exception:
+                pass
             self.save_state()
 
             from app.reporting.generator import generate_reports
@@ -360,6 +388,8 @@ class ExecutionEngine:
         rc = dict(self.state.run_config)
         rc["_run_id"] = self.state.run_id
         rc["_is_live_os"] = bool(self.env_report.is_live_os)
+        rc["_current_precheck_test_id"] = spec.test_id
+        rc["_write_budget_tracker"] = self.write_budget
         if self.exec_class == "virtual_software_validation" and spec.risk_level in ("medium", "high"):
             rc["mem_alloc_pct"] = min(float(rc.get("mem_alloc_pct") or 0.25), 0.25)
             rc.pop("mem_custom_mib", None)
@@ -406,6 +436,24 @@ class ExecutionEngine:
                 res.acceptance_status = AcceptanceStatus.NOT_EVALUATED
                 res.blocker_scope = BlockerScope.SAFETY_ABORT.value
                 res.blocker_reason = f"Blocked: unresolved critical safety condition: {self.state.global_safety_reason}"
+                return
+            gate_crit = (self.state.safety_gate_report or {}).get("platform_critical_blockers") or []
+            if gate_crit:
+                reasons = "; ".join(str(b.get("detail") or b.get("name")) for b in gate_crit)
+                res.execution_status = ExecutionStatus.BLOCKED
+                res.acceptance_status = AcceptanceStatus.NOT_EVALUATED
+                res.blocker_scope = BlockerScope.SAFETY_ABORT.value
+                res.blocker_reason = f"Blocked by mandatory pre-test safety gate: {reasons}"
+                res.acceptance_notes = [res.blocker_reason]
+                return
+            if self.profile.get("requires_extended_approval") and not self.state.run_config.get("allow_extended_stability"):
+                res.execution_status = ExecutionStatus.BLOCKED
+                res.acceptance_status = AcceptanceStatus.NOT_EVALUATED
+                res.blocker_scope = BlockerScope.TEST.value
+                res.blocker_reason = (
+                    f"Profile '{self.profile.get('name')}' requires explicit extended stability approval (--approve-extended-stability)."
+                )
+                res.acceptance_notes = [res.blocker_reason]
                 return
             base_crit = self._baseline_critical_block_reason()
             if base_crit:
@@ -471,7 +519,8 @@ class ExecutionEngine:
         tool_vers = self._tool_versions_for(spec)
 
         res.hardware_target = plan.target
-        res.parameters = plan.parameters
+        res.parameters = {k: v for k, v in (plan.parameters or {}).items() if k != "target_meta"}
+        target_meta_for_budget = (plan.parameters or {}).get("target_meta")
         res.configured_duration = plan.configured_duration
         res.limitations = list(dict.fromkeys([*res.limitations, *plan.limitations]))
         res.tool_versions = tool_vers
@@ -535,6 +584,8 @@ class ExecutionEngine:
                 )
                 rc = 0
                 res.metrics = metrics
+                if spec.test_id == "system_burnin":
+                    self.state.storage_write_budget = self.write_budget.snapshot()
                 stdout_text = str(metrics.pop("_stdout_log", "")) if isinstance(metrics, dict) else ""
                 stdout_path.write_text(redact(stdout_text), encoding="utf-8")
                 stderr_path.write_text("", encoding="utf-8")
@@ -575,6 +626,22 @@ class ExecutionEngine:
                         fail_msg = f"Process exited with code {rc}"
                     elif spec.parse_result:
                         res.metrics = spec.parse_result(stdout_text, stderr_text, plan, self.tests_evidence_dir)
+                        if spec.test_id.startswith("storage_fio_") and isinstance(res.metrics, dict):
+                            bplan = (res.metrics or {}).get("write_budget_plan") or (plan.parameters or {}).get("write_budget_plan") or {}
+                            if bplan:
+                                ev = self.write_budget.record_actual_writes(
+                                    spec.test_id,
+                                    target_meta_for_budget,
+                                    dataset_prep_bytes=int(bplan.get("dataset_prep_bytes") or 0),
+                                    fio_write_bytes=int(res.metrics.get("write_io_bytes") or 0),
+                                    actual_runtime_s=round(time.monotonic() - t0, 2),
+                                    runtime_limit_s=bplan.get("runtime_limit_s"),
+                                    capped_io_size_bytes=bplan.get("capped_io_size_bytes"),
+                                    target_path=bplan.get("target_path"),
+                                )
+                                res.metrics["write_budget_recorded"] = ev
+                        if spec.test_id == "system_burnin":
+                            self.state.storage_write_budget = self.write_budget.snapshot()
         except PreExecBlocked as exc:
             status = ExecutionStatus.BLOCKED
             fail_msg = str(exc)

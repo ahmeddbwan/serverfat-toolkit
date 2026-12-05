@@ -17,6 +17,7 @@ import re
 import shutil
 import stat
 import time
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,7 +32,7 @@ from app.safety.topology import (  # noqa: F401  (re-exported)
     parse_mounts,
     resolve_devno_to_disks,
 )
-from app.util import capture, meminfo, read_text
+from app.util import capture, meminfo, now_iso, read_text
 
 # ============================================================================ storage
 
@@ -728,6 +729,14 @@ def _sid(t: dict[str, Any]) -> str:
     return str(t.get("id") or f"{t.get('chip', '')}:{t.get('label', '')}")
 
 
+class SafetyResponseLevel(str, Enum):
+    NORMAL = "normal"
+    WARNING = "warning"
+    CONTROLLED_STOP = "controlled_stop"
+    CRITICAL_ABORT = "critical_abort"
+    TELEMETRY_UNAVAILABLE = "telemetry_unavailable"
+
+
 class _Tracker:
     """Per-metric failure tracking. Counts failures once per distinct sample (not per poll)."""
 
@@ -791,9 +800,20 @@ class SafetyMonitor:
         self._prev_key: Any = None
         self.last_valid_telemetry: dict[str, Any] | None = None
         self.abort_info: dict[str, Any] | None = None
+        self.warnings_log: list[dict[str, Any]] = []
+        self.max_observed_temps_c: dict[str, float] = {}
+        self.observed_power_watts: list[dict[str, Any]] = []
+        self.last_response_level: SafetyResponseLevel = SafetyResponseLevel.NORMAL
+        self.last_response_detail: str = ""
+        self.telemetry_availability_summary: dict[str, Any] = {}
         self.max_failed_samples = int(self.policy.get("telemetry_max_failed_samples", 3))
         self.max_gap_s = float(self.policy.get("telemetry_max_gap_s", 20.0))
         self.max_age_s = float(self.policy.get("telemetry_max_age_s", 20.0))
+        self.warning_temp_margin_c = float(self.policy.get("warning_temp_margin_below_abort_c", 5.0))
+        self._warned_keys: set[str] = set()
+        self._prev_ecc_ce: int | None = (
+            self.baseline.get("ecc_ce_total") if isinstance(self.baseline.get("ecc_ce_total"), int) else None
+        )
 
     # ----------------------------------------------------------------- helpers
     def begin_workload(self, telemetry: dict[str, Any] | None = None) -> None:
@@ -803,17 +823,38 @@ class SafetyMonitor:
         self.swap_warnings = []
         self.last_swap_diag = {}
         self._prev_key = None
+        self._warned_keys.clear()
+        self.last_response_level = SafetyResponseLevel.NORMAL
+        self.last_response_detail = ""
         tel = telemetry if isinstance(telemetry, dict) else {}
         so = tel.get("swap_out_pages")
         si = tel.get("swap_in_pages")
         oom = tel.get("oom_kill_total")
         thr = tel.get("thermal_throttle_events")
+        ce = tel.get("ecc_ce_total")
         self._prev_swapout = so if (isinstance(so, int) and not isinstance(so, bool)) else None
         self._prev_swapin = si if (isinstance(si, int) and not isinstance(si, bool)) else None
         mono = tel.get("monotonic_s")
         self._prev_swap_ts = float(mono) if isinstance(mono, (int, float)) and not isinstance(mono, bool) else self._clock()
         self._prev_oom = oom if (isinstance(oom, int) and not isinstance(oom, bool)) else None
         self._prev_throttle = thr if (isinstance(thr, int) and not isinstance(thr, bool)) else None
+        if isinstance(ce, int) and not isinstance(ce, bool):
+            self._prev_ecc_ce = ce
+
+    def _record_warning(self, component: str, metric: str, reason: str, value: Any = None, limit: Any = None) -> None:
+        wkey = f"{component}:{metric}:{reason[:48]}"
+        if wkey in self._warned_keys:
+            return
+        self._warned_keys.add(wkey)
+        self.warnings_log.append({
+            "timestamp": now_iso(),
+            "level": SafetyResponseLevel.WARNING.value,
+            "component": component,
+            "metric": metric,
+            "value": value,
+            "limit": limit,
+            "reason": reason,
+        })
     def _t(self, name: str) -> _Tracker:
         if name not in self._trackers:
             self._trackers[name] = _Tracker(name, self._clock())
@@ -938,6 +979,23 @@ class SafetyMonitor:
                     f"exceeded the {self.max_failed_samples}-sample / {self.max_gap_s:.0f}s bound.", n)
         return None
 
+    def evaluate_live_status(self, telemetry: dict[str, Any] | None, requires_thermal: bool = False) -> tuple[SafetyResponseLevel, str]:
+        """Classify live state into 5 explicit levels: normal, warning, controlled_stop, critical_abort, telemetry_unavailable."""
+        safe, reason = self.check_live(telemetry, requires_thermal=requires_thermal)
+        if not safe:
+            metric = (self.abort_info or {}).get("metric", "")
+            if "telemetry" in metric or reason.startswith("Mandatory monitoring"):
+                self.last_response_level = SafetyResponseLevel.TELEMETRY_UNAVAILABLE
+            else:
+                self.last_response_level = SafetyResponseLevel.CRITICAL_ABORT
+            self.last_response_detail = reason
+            return self.last_response_level, reason
+        if self.last_response_level == SafetyResponseLevel.WARNING and self.last_response_detail:
+            return SafetyResponseLevel.WARNING, self.last_response_detail
+        self.last_response_level = SafetyResponseLevel.NORMAL
+        self.last_response_detail = ""
+        return SafetyResponseLevel.NORMAL, ""
+
     def check_live(self, telemetry: dict[str, Any] | None, requires_thermal: bool = False) -> tuple[bool, str]:
         """Return (safe_to_continue, abort_reason). Missing data is never treated as healthy."""
         now = self._clock()
@@ -1008,28 +1066,66 @@ class SafetyMonitor:
         new_sample = key != self._prev_key
         self._prev_key = key
 
-        # --- component-specific thermal limits
+        # Reset warning status for this fresh evaluation pass (warnings_log remains cumulative)
+        if new_sample and self.last_response_level == SafetyResponseLevel.WARNING:
+            self.last_response_level = SafetyResponseLevel.NORMAL
+            self.last_response_detail = ""
+
+        # Track peak observed temperatures & power samples for compliance reporting
+        for pwr in tel.get("power") or []:
+            if isinstance(pwr, dict) and valid_nonneg(pwr.get("watts")):
+                self.observed_power_watts.append({
+                    "label": pwr.get("label") or pwr.get("chip") or "power",
+                    "watts": float(pwr["watts"]),
+                    "scope": pwr.get("scope") or "unknown",
+                })
+
+        # --- component-specific thermal limits (warning margin + critical abort)
         for t in self._temps(tel):
             val = valid_temp(t.get("temp_c"))
             if val is None:
                 continue
             cat = self._classify(t)
+            sid = _sid(t)
+            if cat not in self.max_observed_temps_c or val > self.max_observed_temps_c[cat]:
+                self.max_observed_temps_c[cat] = val
             lim, src = sensor_limit(t, cat, self.policy)
-            if lim is not None and val >= lim:
-                return self._abort(f"Critical thermal condition: {t.get('label') or _sid(t)} [{cat}] at {val}C >= {lim}C ({src})",
-                                   f"temperature:{_sid(t)}")
+            if lim is not None:
+                if val >= lim:
+                    return self._abort(f"Critical thermal condition: {t.get('label') or sid} [{cat}] at {val}C >= {lim}C ({src})",
+                                       f"temperature:{sid}")
+                warn_thr = lim - self.warning_temp_margin_c
+                if val >= warn_thr:
+                    wmsg = f"Approaching thermal limit: {t.get('label') or sid} [{cat}] at {val}C (warn >= {warn_thr:.1f}C, abort={lim:.1f}C)"
+                    self._record_warning(cat, f"temperature:{sid}", wmsg, value=val, limit=lim)
+                    self.last_response_level = SafetyResponseLevel.WARNING
+                    self.last_response_detail = wmsg
 
-        # --- sustained thermal throttling (counter increasing across consecutive samples)
+        # --- thermal throttling (warning on initial increase, critical abort when sustained)
         thr = tel.get("thermal_throttle_events")
         if isinstance(thr, int) and not isinstance(thr, bool) and new_sample:
             if self._prev_throttle is not None and thr > self._prev_throttle:
                 self._throttle_streak += 1
+                wmsg = f"Thermal throttling counter increased ({self._prev_throttle} -> {thr}; streak={self._throttle_streak})"
+                self._record_warning("cpu", "thermal_throttle", wmsg, value=thr)
+                self.last_response_level = SafetyResponseLevel.WARNING
+                self.last_response_detail = wmsg
             elif self._prev_throttle is not None:
                 self._throttle_streak = 0
             self._prev_throttle = thr
             need = int(self.policy.get("throttle_sustained_samples", 6))
             if self._throttle_streak >= need:
                 return self._abort(f"Sustained thermal throttling: throttle counter rose in {self._throttle_streak} consecutive samples", "thermal_throttle")
+
+        # --- correctable ECC delta warning (halts progressive escalation without immediate crash)
+        c_ce = tel.get("ecc_ce_total")
+        if isinstance(c_ce, int) and not isinstance(c_ce, bool):
+            if self._prev_ecc_ce is not None and c_ce > self._prev_ecc_ce:
+                wmsg = f"New correctable ECC error(s) observed during workload ({self._prev_ecc_ce} -> {c_ce})"
+                self._record_warning("memory", "ecc_ce_total", wmsg, value=c_ce)
+                self.last_response_level = SafetyResponseLevel.WARNING
+                self.last_response_detail = wmsg
+            self._prev_ecc_ce = c_ce
 
         # --- new uncorrectable ECC / MCE
         b_ue, c_ue = self.baseline.get("ecc_ue_total"), tel.get("ecc_ue_total")
@@ -1150,6 +1246,219 @@ class SafetyMonitor:
         for ev in tel.get("bmc_critical_events") or []:
             return self._abort(f"BMC critical thermal/power event: {ev}", "bmc")
         return True, ""
+
+
+def _read_loadavg_1m() -> float | None:
+    try:
+        return float(read_text("/proc/loadavg").split()[0])
+    except Exception:
+        return None
+
+
+def evaluate_pre_test_safety_gate(
+    profile: dict[str, Any],
+    inventory: dict[str, Any],
+    env_report: Any,
+    baseline_health: dict[str, Any] | None,
+    telemetry_snapshot: dict[str, Any] | None,
+    run_config: dict[str, Any],
+    *,
+    selected_tests: list[str] | None = None,
+    external_evidence: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Mandatory pre-test safety gate classifying blockers by component and severity.
+
+    Critical platform-wide conditions block stress workloads while leaving safe read-only checks allowed.
+    Unknown mandatory monitoring conditions are never treated as healthy.
+    """
+    pol = profile.get("safety_policies") or {}
+    checks: list[dict[str, Any]] = []
+    platform_critical: list[dict[str, Any]] = []
+    component_blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    unverified: list[str] = []
+
+    def _add(component: str, name: str, severity: str, detail: str, remediation: str = "") -> None:
+        item = {
+            "component": component,
+            "name": name,
+            "severity": severity,  # normal | warning | component_blocker | platform_critical
+            "detail": detail,
+            "remediation": remediation,
+        }
+        checks.append(item)
+        if severity == "platform_critical":
+            platform_critical.append(item)
+        elif severity == "component_blocker":
+            component_blockers.append(item)
+        elif severity == "warning":
+            warnings.append(item)
+
+    # 1. Platform & hardware identity
+    exec_cls = getattr(env_report, "execution_class", "unknown")
+    sw_val = bool(run_config.get("software_validation_mode"))
+    if exec_cls in ("container_unsupported", "bare_metal_unsupported"):
+        _add("platform", "environment_support", "platform_critical", f"Unsupported execution environment ({exec_cls}).")
+    elif exec_cls == "virtual_software_validation" and not sw_val:
+        _add("platform", "environment_support", "platform_critical", "Virtualized environment without explicit software-validation opt-in.")
+    else:
+        _add("platform", "environment_support", "normal", f"Verified environment class: {exec_cls}")
+
+    # 2. Mandatory CPU/memory monitoring & thermal limits
+    bare_metal = str(exec_cls).startswith("bare_metal")
+    mon = SafetyMonitor(profile, baseline_health, bare_metal=bare_metal, software_validation=sw_val)
+    tel = telemetry_snapshot or {}
+    mon_ok, mon_why = mon.check_pre_test_monitoring(
+        True,
+        tel,
+        components=("cpu",),
+        bmc_ok=bool(tel.get("bmc_monitoring")) if tel else False,
+    )
+    if not mon_ok:
+        _add("platform", "mandatory_monitoring", "platform_critical", mon_why, "Ensure lm-sensors/hwmon or IPMI thermal limits are readable.")
+    elif mon_why:
+        _add("platform", "mandatory_monitoring", "warning", mon_why)
+    else:
+        _add("platform", "mandatory_monitoring", "normal", "CPU thermal & MemAvailable telemetry active with manufacturer limits.")
+
+    # 3. Cooling fans & PSU health (live telemetry + inventory baseline)
+    failed_fans = list(tel.get("failed_fans") or [])
+    failed_psus = list(tel.get("failed_psus") or [])
+    pc = inventory.get("power_cooling") or {}
+    for fan in pc.get("fans") or []:
+        st = str(fan.get("status") or "").lower()
+        if st in ("critical", "failed", "nr", "nc"):
+            failed_fans.append(str(fan.get("label") or "fan"))
+    for psu in pc.get("psus") or []:
+        st = str(psu.get("status") or "").lower()
+        if st in ("critical", "failed", "absent", "lost"):
+            failed_psus.append(str(psu.get("label") or "psu"))
+    if failed_fans:
+        _add("cooling", "fan_health", "platform_critical", f"Failed/critical fan(s) detected: {', '.join(sorted(set(failed_fans)))}")
+    elif pc.get("fans") or tel.get("bmc_monitoring"):
+        _add("cooling", "fan_health", "normal", "Cooling fans report healthy status.")
+    else:
+        _add("cooling", "fan_health", "warning", "Fan telemetry unavailable (ipmitool/Redfish not reporting fans).")
+        unverified.append("Cooling fan speed/health unverified")
+
+    if failed_psus:
+        _add("power", "psu_health", "platform_critical", f"Failed/critical PSU(s) detected: {', '.join(sorted(set(failed_psus)))}")
+    elif pc.get("psus") or tel.get("bmc_monitoring"):
+        _add("power", "psu_health", "normal", "Power supplies report healthy status.")
+    else:
+        _add("power", "psu_health", "warning", "PSU redundancy/capacity telemetry unavailable.")
+        unverified.append("PSU health & input power margin unverified")
+
+    # 4. Dell diagnostic / BMC evidence gate when explicitly required
+    if pol.get("require_dell_diag_evidence"):
+        ext = external_evidence or []
+        has_diag = any(str(e.get("kind") or "").lower() in ("tsr", "epsa", "supportassist", "hw_inventory_csv") for e in ext)
+        if not has_diag:
+            _add("platform", "dell_diagnostic_evidence", "platform_critical", "Required Dell TSR/ePSA diagnostic evidence not attached.")
+    if pol.get("require_bmc_monitoring") and not tel.get("bmc_monitoring"):
+        _add("platform", "bmc_monitoring", "platform_critical", "BMC/iDRAC telemetry required by policy but unavailable.")
+
+    # 5. Baseline ECC/MCE/AER health errors
+    base_h = baseline_health or {}
+    if (base_h.get("ecc_ue_total") or 0) > 0:
+        _add("memory", "baseline_ecc_ue", "platform_critical", f"Pre-existing uncorrectable ECC errors: {base_h.get('ecc_ue_total')}")
+    if base_h.get("ecc_ce_total") is None and base_h.get("mce_count") is None:
+        unverified.append("EDAC/MCE counters unavailable prior to test")
+
+    # 6. Storage controller/RAID & physical disk health + approved target
+    inv_st = inventory.get("storage") or {}
+    st_bad = [v.get("dg_vd") for v in inv_st.get("virtual_disks") or [] if v.get("degraded")]
+    pd_bad = [p.get("eid_slt") for p in inv_st.get("physical_disks") or [] if p.get("degraded") or p.get("smart_alert") == "Yes"]
+    if st_bad or pd_bad:
+        _add("storage", "raid_disk_health", "component_blocker", f"Degraded RAID VD={st_bad} / PD={pd_bad}; storage write stress blocked.")
+    else:
+        _add("storage", "raid_disk_health", "normal", "No degraded RAID virtual or physical disks detected.")
+
+    approved_st = run_config.get("approved_storage_targets") or []
+    st_tgt = run_config.get("storage_target") or (approved_st[0] if approved_st else None)
+    if st_tgt:
+        ok_st, why_st, _ = validate_storage_target(st_tgt, approved_st, inventory, policy=pol)
+        if not ok_st:
+            _add("storage", "storage_target", "component_blocker", why_st)
+        elif pol.get("require_storage_write_approval") and not run_config.get("approve_storage_writes") and run_config.get("storage_write_budget_gb") is None:
+            _add("storage", "storage_write_budget", "warning", "Write-intensive storage tests await explicit write-budget approval.")
+        else:
+            _add("storage", "storage_target", "normal", f"Approved safe non-OS storage target: {st_tgt}")
+    else:
+        _add("storage", "storage_target", "warning", "No approved non-OS storage target configured (storage fio tests remain blocked).")
+
+    # 7. Safe memory allocation
+    try:
+        _, mem_info = calculate_safe_memory_bytes(
+            requested_pct=float(run_config.get("mem_alloc_pct") or 0.50),
+            mem_info_map=meminfo(),
+            min_reserve_gb=float(pol.get("min_free_memory_reserve_gb", 4.0)),
+            live_os=bool(getattr(env_report, "is_live_os", False)),
+        )
+        if mem_info.get("allocated_mb", 0) < 64:
+            _add("memory", "safe_memory_budget", "component_blocker", "Insufficient free memory above safety reserve (>= 64 MiB required).")
+        else:
+            _add("memory", "safe_memory_budget", "normal", f"Approved safe memory budget: {mem_info['allocated_mb']} MiB")
+    except InsufficientMemory as exc:
+        _add("memory", "safe_memory_budget", "component_blocker", str(exc))
+
+    # 8. Network dedicated NIC & management connectivity protection
+    mgmt = management_interfaces_for_run(inventory, run_config)
+    nif = run_config.get("network_interface")
+    npeer = run_config.get("network_peer")
+    if npeer:
+        if nif:
+            iobj = next((i for i in (inventory.get("network") or {}).get("interfaces") or [] if i.get("ifname") == nif), None)
+            src_ip = run_config.get("network_source_ip") or next((a.get("local") for a in (iobj or {}).get("addrs") or [] if a.get("local")), None)
+            ok_net, why_net = validate_network_route(nif, src_ip, str(npeer), mgmt)
+            if ok_net:
+                _add("network", "dedicated_network_path", "normal", f"Dedicated link {nif} -> {npeer} verified (mgmt protected: {sorted(mgmt)}).")
+            else:
+                _add("network", "dedicated_network_path", "component_blocker", why_net)
+        elif not (run_config.get("allow_loopback_peer") and str(npeer) in ("127.0.0.1", "::1")):
+            _add("network", "dedicated_network_path", "component_blocker", "Peer configured without explicit non-management interface.")
+    else:
+        _add("network", "dedicated_network_path", "warning", f"No network test peer configured (mgmt protected: {sorted(mgmt)}).")
+
+    # 9. Evidence storage & supervision/stop readiness
+    persist_ok = bool(getattr(env_report, "persistent_storage_ok", True))
+    if not persist_ok:
+        _add("evidence", "evidence_storage", "warning", "Evidence storage appears volatile/tmpfs; configure persistent storage before long runs.")
+    else:
+        _add("evidence", "evidence_storage", "normal", f"Evidence storage ready at {getattr(env_report, 'results_root', config.results_root())}")
+
+    try:
+        rdir = config.runtime_dir()
+        rdir.mkdir(parents=True, exist_ok=True)
+        _add("supervision", "process_supervision", "normal", f"Process group supervision & emergency stop ready ({rdir}).")
+    except OSError as exc:
+        _add("supervision", "process_supervision", "platform_critical", f"Runtime supervision directory unwritable: {exc}")
+
+    # 10. Pre-existing host contention (active loadavg check)
+    la = _read_loadavg_1m()
+    cpus = max(1, int((inventory.get("cpu") or {}).get("logical_cpus") or os.cpu_count() or 1))
+    max_load_ratio = float(pol.get("max_host_load_per_cpu_pretest", 0.75))
+    if la is not None and (la / cpus) > max_load_ratio:
+        _add("platform", "host_contention", "warning", f"Elevated pre-test host 1m load average ({la:.2f} across {cpus} CPUs).")
+
+    # 11. Extended stability approval check
+    if profile.get("requires_extended_approval") and not run_config.get("allow_extended_stability"):
+        _add(
+            "approval",
+            "extended_stability_approval",
+            "component_blocker",
+            f"Profile '{profile.get('name')}' requires explicit extended stability approval (--approve-extended-stability).",
+        )
+
+    return {
+        "evaluated_at": now_iso(),
+        "passed_for_stress": len(platform_critical) == 0,
+        "platform_critical_blockers": platform_critical,
+        "component_blockers": component_blockers,
+        "warnings": warnings,
+        "unverified_conditions": unverified,
+        "checks": checks,
+    }
 
 
 def valid_nonneg(v: Any) -> bool:

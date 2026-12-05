@@ -10,6 +10,7 @@ from app.adapters.perccli import collect_perccli
 from app.duration import compute_process_timeout, resolve_test_duration
 from app.models import AcceptanceStatus, BlockerScope, CommandPlan, ExecutionStatus, PreconditionResult, TestReadinessState, TestResult, TestSpec
 from app.safety.guards import validate_storage_target
+from app.safety.storage_budget import STORAGE_WORKLOAD_PROFILES, StorageWriteBudgetTracker
 from app.safety.storage_workdir import StorageWorkdir, WorkdirError
 from app.util import capture, safe_name, which, write_text
 
@@ -151,6 +152,20 @@ def _fio_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config
             reason=reason,
             remediation="Approve a valid dedicated non-OS mounted directory in Storage Configuration.",
         )
+    pol = profile.get("safety_policies") or {}
+    tid = str(run_config.get("_current_precheck_test_id") or "")
+    wprof = STORAGE_WORKLOAD_PROFILES.get(tid)
+    if wprof and wprof["is_write_intensive"] and pol.get("require_storage_write_approval"):
+        if not run_config.get("approve_storage_writes") and run_config.get("storage_write_budget_gb") is None:
+            return PreconditionResult(
+                ready=False,
+                execution_status=ExecutionStatus.BLOCKED,
+                blocker_scope=BlockerScope.TEST,
+                readiness_state=TestReadinessState.REQUIRES_CONFIGURATION,
+                action_target="config:storage",
+                reason="Write-intensive storage workload requires explicit write-budget approval (--approve-storage-writes --storage-write-budget-gb).",
+                remediation="Approve a storage logical write budget derived from SSD DWPD/TBW endurance and project policy.",
+            )
     return PreconditionResult(ready=True, readiness_state=TestReadinessState.READY, target_meta=meta)
 
 
@@ -173,6 +188,19 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
         fio_ioengine = str(run_config.get("fio_ioengine", "libaio"))
         job_file = ev_dir / f"{preset_id}.fio"
 
+        tracker = run_config.get("_write_budget_tracker")
+        if tracker is None:
+            tracker = StorageWriteBudgetTracker(ev_dir.parent, profile, inventory, run_config)
+        ok_b, why_b, bplan = tracker.check_and_plan_workload(
+            test_id,
+            meta,
+            dataset_bytes=size_mb * 1024 * 1024,
+            runtime_s=runtime_s,
+            target_path=meta["resolved_path"],
+        )
+        if not ok_b:
+            raise RuntimeError(why_b)
+
         # Toolkit-owned directory + exclusively-created test file: never overwrites or adopts existing data.
         wd = StorageWorkdir(meta["resolved_path"], str(run_config.get("_run_id") or "run"),
                             expected_dev=os.stat(meta["resolved_path"]).st_dev, label=preset_id)
@@ -185,18 +213,21 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
         manifest = ev_dir / f"{preset_id}.workdir.json"
         wd.write_manifest(manifest)
 
+        time_based = int(bplan.get("time_based", 0 if verify else 1))
+        io_cap_mb = bplan.get("capped_io_size_mb")
         lines = [
             "[global]",
             f"ioengine={fio_ioengine}",
             f"direct={fio_direct}",
             f"filename={test_file}",
             f"size={size_mb}M",
+            f"io_size={io_cap_mb}M" if (io_cap_mb and not verify) else "",
             f"bs={bs}",
             f"iodepth={iodepth}",
             f"numjobs={numjobs}",
             "unlink=0",
-            "time_based=1" if not verify else "time_based=0",
-            f"runtime={runtime_s}" if not verify else "",
+            f"time_based={time_based}",
+            f"runtime={runtime_s}" if (runtime_s and not verify) else "",
             "group_reporting=1",
             "percentile_list=50:95:99:99.9",
             "",
@@ -244,6 +275,7 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
                 "size_mb": size_mb, "rwmixread": rwmix, "verify": verify,
                 "cache_policies": cache_policies, "job_file": str(job_file),
                 "workdir": str(wd.path), "backing_disks": list(backing),
+                "write_budget_plan": bplan, "target_meta": meta,
             },
             pre_exec_check=_pre_exec,
             cleanup_fn=_cleanup,
@@ -260,6 +292,16 @@ def _parse_fio(stdout: str, stderr: str, plan: CommandPlan, ev_dir: Path) -> dic
     m = parse_fio_json(stdout)
     m["cache_policies"] = plan.parameters.get("cache_policies", [])
     m["dataset_mb"] = plan.parameters.get("size_mb")
+    bplan = plan.parameters.get("write_budget_plan") or {}
+    m["write_budget_plan"] = bplan
+    m["dataset_prep_write_bytes"] = int(bplan.get("dataset_prep_bytes") or 0)
+    m["logical_write_bytes"] = int(bplan.get("dataset_prep_bytes") or 0) + int(m.get("write_io_bytes") or 0)
+    capped_bytes = bplan.get("capped_io_size_bytes")
+    m["write_budget_cap_bytes"] = capped_bytes
+    runtime_s = plan.parameters.get("runtime_s")
+    actual_ms = int(m.get("job_runtime_ms") or 0)
+    if capped_bytes and runtime_s and actual_ms < 0.9 * float(runtime_s) * 1000 and int(m.get("total_io_bytes") or 0) >= int(capped_bytes * 0.9):
+        m["stopped_by_write_budget"] = True
     return m
 
 
@@ -286,13 +328,17 @@ def _eval_fio(metric_key: str | None, threshold_key: str | None, kind: str = "be
         if not m.get("total_io_bytes"):
             return AcceptanceStatus.FAIL, ["fio completed but transferred 0 bytes; no workload evidence."]
         cfg = ((res.configured_duration or {}).get("seconds")) or 0
-        if cfg and (m.get("job_runtime_ms") or 0) < 0.9 * cfg * 1000:
+        if cfg and (m.get("job_runtime_ms") or 0) < 0.9 * cfg * 1000 and not m.get("stopped_by_write_budget"):
             return AcceptanceStatus.FAIL, [f"fio ran {(m.get('job_runtime_ms') or 0) / 1000:.0f}s of {cfg}s requested (premature end)."]
         if not metric_key or not threshold_key:
             if kind == "integrity":
                 return AcceptanceStatus.PASS, ["CRC32C data integrity verification passed with zero I/O or verification errors."]
-            return AcceptanceStatus.PASS, ["Functional/stability result only: workload ran its full runtime with zero I/O errors "
-                                            "(no performance acceptance is implied)."]
+            note = (
+                "Stopped cleanly upon reaching approved cumulative write budget limit before runtime expiry."
+                if m.get("stopped_by_write_budget")
+                else "Functional/stability result only: workload ran its full runtime with zero I/O errors (no performance acceptance is implied)."
+            )
+            return AcceptanceStatus.PASS, [note]
         val = m.get(metric_key)
         th = (profile.get("acceptance_thresholds") or {}).get(threshold_key)
         if th is None:

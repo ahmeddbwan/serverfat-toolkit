@@ -1,45 +1,74 @@
-# Dell PowerEdge R760 Pilot Qualification Procedure
+# Dell PowerEdge R760 Progressive Pilot Qualification Procedure
 
-Use this procedure to qualify the first pilot Dell PowerEdge R760 before rolling out to all 10 servers.
+Use this progressive 5-phase procedure on **one pilot Dell PowerEdge R760 server** before deploying ServerFAT across the remaining nine servers.
 
-## 1. Pre-Flight Checklist (BOM Verification)
-1. Copy `profiles/dell-r760.yaml` to a site profile (e.g. `profiles/dell-r760-site.yaml`) and fill in approved BOM values currently marked `null`:
-   - `expected_hardware.expected_memory_gb` (e.g. `512`)
+> **Qualification & Safety Notice:** Physical Dell PowerEdge R760 qualification is **PENDING** until a physical pilot run completes and is signed off. Hardware stress testing is never completely risk-free; absence of reported errors does not guarantee undamaged hardware. Do **not** declare R760 qualification complete from VM or CI runs.
+
+---
+
+## Phase 0: Pre-Flight Dell Official Diagnostics & BOM Preparation
+1. Run Dell built-in **ePSA / SupportAssist Pre-Boot Diagnostics** and export the Dell **TSR (Tech Support Report)** / **HW Inventory CSV** via iDRAC9. Do not clear iDRAC System Event Logs or Lifecycle Controller logs.
+2. Copy `profiles/dell-r760.yaml` (recommended **Controlled Performance Inspection** profile) to a site profile if setting customer BOM expectations:
+   - `expected_hardware.expected_memory_gb`
    - `expected_hardware.expected_raid_config`
    - `expected_hardware.expected_nic_ports`
-   - `acceptance_thresholds.*` (CPU sysbench events/s, STREAM Triad MB/s, fio MB/s & IOPS, NIC Gbps) once agreed with engineering.
-2. Place `perccli2` (for PERC H965i) and `mlc` (optional) in `packages/vendor/` if required by the SOW.
-3. If the supplier facility has no internet access, prepare the offline bundle per [Offline & Vendor Guide](OFFLINE_AND_VENDOR.md).
+   - Approved `acceptance_thresholds.*` (keep `null` if project thresholds are not yet formalized).
+3. Derive a conservative `storage_write_budget_gb` from your installed NVMe/SSD DWPD/TBW endurance specification, RAID geometry, and project policy.
+4. Prepare vendor binaries (`perccli2` for PERC H965i, optional `mlc`) under `packages/vendor/` with `SHA256SUMS` and prepare any offline bundles per [Offline & Vendor Guide](OFFLINE_AND_VENDOR.md).
 
-## 2. Pilot Execution Steps
-1. Boot the pilot R760 into Ubuntu Server 24.04 LTS (or Ubuntu 24.04 Live with persistent USB storage mounted).
-2. Clone from GitHub (or extract the verified release tarball) on a verified tag and launch:
+---
+
+## Phase 1: Environment Readiness & Read-Only Health Inspection (`quick`)
+1. Boot the pilot R760 into Ubuntu Server 24.04 LTS (or Ubuntu 24.04 Live with persistent USB storage mounted):
    ```bash
    git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
    cd serverfat-toolkit
-   git checkout v0.9.3
-   sudo ./serverfat.sh
+   git checkout v0.9.4
+   sudo ./serverfat.sh check
    ```
-3. Open **2. Environment Setup**:
-   - Confirm `Bare Metal` detection and persistent evidence path.
-   - Click **Install Supported Tools** and **Scan Vendor Packages**.
-   - Optionally click **Configure BMC/Redfish** to connect to iDRAC9 (credentials stay in memory only and are scrubbed from all logs/reports).
-4. Open **3. Hardware Inventory & Health**:
-   - Verify dual `Intel(R) Xeon(R) Platinum 8458P`, DDR5 DIMM slot population/speed, PERC H965i controller/VD/PDs, ConnectX-6 Dx NICs, and clean baseline health (0 uncorrectable ECC / MCE / AER fatal errors).
-5. Prepare optional targets:
-   - Mount a non-OS test volume and approve it in **4. Component Testing -> Storage**.
-   - Start a peer on the test switch (`sudo ./serverfat.sh peer`) and configure it in **4. Component Testing -> Network**.
-6. Open **7. Full Inspection**, select `dell-r760` (or your site BOM profile), and launch execution after reviewing the Execution Preview.
-7. Monitor via **Live Execution Monitor** (`m`). Disconnect/reconnect SSH to verify detached continuity.
-8. Perform any SOW-required **6. Redundancy Testing** checks (PSU feed failover, NIC pull, authorized RAID rebuild, warm/cold reboot).
-9. Open **8. Results & Reports**, attach pre/post Dell TSR if collected, verify `SHA256SUMS`, click **Export ZIP**, and (if centralized S3 delivery is used) load the server's `0600` upload authorization file, click **Validate Config**, and click **Upload Evidence** -> **View Upload Receipt** to confirm `Uploaded — Verified` (see [AWS S3 Setup Guide](AWS_S3_SETUP_GUIDE.md)).
+2. Verify dependencies (`install-deps`), scan vendor packages (`packages/vendor/`), and optionally supply in-memory iDRAC Redfish credentials.
+3. Run the **Hardware Health Inspection** (`quick` profile — read-only discovery, inventory, SMART/NVMe/`perccli2` health, NIC/PCIe AER audit, power/cooling baseline):
+   ```bash
+   sudo ./serverfat.sh run --profile quick --foreground
+   ```
+4. Attach Dell TSR/inventory evidence (`sudo ./serverfat.sh attach --run-dir ... --file tsr.zip --kind tsr`) and confirm:
+   - Fan, PSU, PERC H965i virtual/physical disk health, and CPU/DIMM/NVMe temperature limits are healthy.
+   - Zero pre-existing uncorrectable ECC / MCE / PCIe AER fatal errors.
+   - Do **not** proceed to stress workloads if any `platform_critical` gate blocker appears.
 
-## 3. Fleet Rollout & Comparison (Servers 1–10)
-After running ServerFAT across all 10 R760 servers, collect all 10 `ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip` archives and run:
+---
 
-```bash
-./serverfat.sh compare ServerFAT_*.zip --out-dir ./fleet-comparison --threshold 10
-```
+## Phase 2: Controlled Component Benchmarks & Write-Budgeted Storage
+1. Configure a dedicated non-OS test volume (e.g. `/mnt/fat_data`) and a dedicated non-management network peer (`sudo ./serverfat.sh peer --ports 5201 --bind 198.51.100.2`).
+2. Preview the recommended `dell-r760` plan first (`--plan-only`) to inspect scope, CPU stress stages, memory allocation (`50%` safe default, 1 pass), cumulative storage write budget, and monitoring readiness:
+   ```bash
+   sudo ./serverfat.sh run --profile dell-r760 \
+     --storage-dir /mnt/fat_data --approve-storage-writes --storage-write-budget-gb 16 \
+     --net-iface ens3f0 --net-source-ip 198.51.100.10 --net-peer 198.51.100.2 \
+     --plan-only
+   ```
+3. Run controlled component benchmarks (unthrottled `sysbench` single/multi/per-socket, `STREAM`, controlled single-port `iperf3`, single-pass `mem_integrity`, and write-budgeted `storage_fio_*`) and inspect component temperatures and health counters.
 
-Review `fleet-comparison/comparison.html` to verify identical hardware/firmware cohorts, zero new hardware errors, and inspect any >10% performance outliers before human engineering sign-off.
+---
 
+## Phase 3: Progressive CPU Stress & Controlled Combined Stability (`dell-r760`)
+1. Run progressive CPU stress (`25% -> 50% -> 75%`, automatically halting escalation on any thermal/throttle/ECC warning) and the **60-minute** controlled combined stability test (`system_burnin` at `65%` CPU load, `50%` safe RAM, and write-budgeted storage):
+   ```bash
+   sudo ./serverfat.sh run --profile dell-r760 \
+     --storage-dir /mnt/fat_data --approve-storage-writes --storage-write-budget-gb 16 \
+     --net-iface ens3f0 --net-source-ip 198.51.100.10 --net-peer 198.51.100.2
+   ```
+2. Monitor via `m` (Live Execution Monitor) and verify **Stop Safely** / SSH-disconnect resume if interrupted.
+3. Only run `full-fat` (Extended Stability Inspection) or >75% CPU / >60m burn-in when explicitly required and approved (`--approve-extended-stability`).
+
+---
+
+## Phase 4: Post-Test Health Verification, Safety Compliance Review & Rollout
+1. Open **8. Results & Reports** (or inspect `results.json` -> `safety_compliance` and `report.html` -> **6. Safety Compliance Summary**):
+   - Compare pre-test and post-test ECC, MCE, PCIe AER, disk wear/media errors/power-on hours/host bytes written, fan/PSU statuses, and iDRAC SEL (confirm `Unavailable` metrics are never reported as `0`).
+   - Verify consumed vs approved storage write budget and physical write attribution limitations.
+2. Verify `sha256sum -c SHA256SUMS`, export ZIP, and (if configured) deliver to AWS S3 (`Uploaded — Verified`) using scoped presigned authorization ([AWS S3 Setup Guide](AWS_S3_SETUP_GUIDE.md)).
+3. After engineering sign-off on the single pilot server, roll out the exact validated procedure/profile to the remaining **9** R760 servers and run:
+   ```bash
+   ./serverfat.sh compare ServerFAT_*.zip --out-dir ./fleet-comparison --threshold 10
+   ```

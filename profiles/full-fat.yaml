@@ -1,9 +1,11 @@
 schema_version: 1
 name: full-fat
+inspection_scope: extended_stability
+recommended_for_r760: false
+requires_extended_approval: true
 description: >-
-  Full Factory Acceptance Testing (FAT) profile: comprehensive hardware verification,
-  all available performance benchmarks, 8-hour burn-in (configurable 1h-24h), and
-  optional assisted redundancy coverage tracking.
+  Extended Stability Inspection (EXPLICIT APPROVAL REQUIRED): higher-intensity / extended-duration
+  validation (8h burn-in default, multi-pass memory integrity, optional assisted redundancy). Never auto-selected.
 expected_hardware:
   manufacturer: null
   model: null
@@ -72,19 +74,27 @@ tests:
   parameters:
     cpu_bench_duration_s: 60
     cpu_stress_duration_s: 3600
+    cpu_stress_load_stages: [25, 50, 75, 100]
     mem_alloc_pct: 0.75
     memtester_passes: 2
     fio_runtime_s: 120
     fio_size_gb: 8
     iperf_duration_s: 60
     iperf_streams: 8
+    udp_bitrate: "100M"
     burnin_duration_s: 28800
+    burnin_cpu_load_pct: 80
+    burnin_mem_alloc_pct: 0.65
 safety_policies:
   require_thermal_monitoring: true
   allow_reduced_monitoring_override: false
   cpu_temp_margin_below_crit_c: 5.0
   storage_temp_margin_below_crit_c: 5.0
   dimm_temp_margin_below_crit_c: 5.0
+  warning_temp_margin_below_abort_c: 5.0
+  require_storage_write_approval: true
+  storage_write_budget_gb: null
+  max_host_load_per_cpu_pretest: 0.75
   # Universal fallback temperatures are disallowed (SF-019); component limits come from hw crit/max or validated policy
   telemetry_max_failed_samples: 3
   telemetry_max_gap_s: 20

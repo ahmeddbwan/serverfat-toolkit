@@ -201,6 +201,39 @@
     {% if state.human_approval.notes %} | Notes: {{ state.human_approval.notes }}{% endif %}</div>
   <div style="font-size:11px;color:#475569;margin-top:6px">Evidence Integrity: <code>SHA256SUMS</code> provides SHA-256 file integrity checksums (not cryptographic digital signatures).</div>
 </div>
+
+{% if safety_compliance %}
+<div class="card">
+  <h2>6. Safety Compliance Summary</h2>
+  <table>
+    <tr>
+      <th>Inspection Safety Profile &amp; Scope</th>
+      <td><strong>{{ safety_compliance.selected_profile }}</strong> ({{ safety_compliance.inspection_scope_label }}) | Extended Approval Granted: {{ safety_compliance.extended_approval_granted }}</td>
+      <th>Mandatory Telemetry</th>
+      <td>{{ "Verified in worker (temps=" ~ (safety_compliance.mandatory_telemetry_availability.temperature_sensors if safety_compliance.mandatory_telemetry_availability else 0) ~ ")" if safety_compliance.mandatory_telemetry_availability.recorded is not false else "Unavailable / Incomplete" }}</td>
+    </tr>
+    <tr>
+      <th>Approved Workload Limits</th>
+      <td>CPU Stages: <code>{{ safety_compliance.approved_workload_limits.cpu_stress_load_stages_pct }}</code> | Burn-in CPU: {{ safety_compliance.approved_workload_limits.burnin_cpu_load_pct }}% | Mem Default: {{ (safety_compliance.approved_workload_limits.default_mem_alloc_pct * 100)|int }}% | UDP: <code>{{ safety_compliance.approved_workload_limits.udp_bitrate }}</code></td>
+      <th>Peak Observed Temps</th>
+      <td>{% if safety_compliance.max_observed_temperatures_c %}{% for ck, cv in safety_compliance.max_observed_temperatures_c.items() %}<code>{{ ck }}={{ cv }}C</code> {% endfor %}{% else %}Unavailable{% endif %}</td>
+    </tr>
+    <tr>
+      <th>Storage Write Budget</th>
+      <td>Approved: {{ (safety_compliance.storage_write_budget.approved_budget_bytes / (1024**3))|round(2) ~ " GiB" if safety_compliance.storage_write_budget.approved_budget_bytes is not none else "Unapproved / Policy Pending" }} | Consumed Logical: {{ (safety_compliance.storage_write_budget.consumed_logical_write_bytes / (1024**2))|round(1) }} MiB | Remaining: {{ (safety_compliance.storage_write_budget.remaining_budget_bytes / (1024**2))|round(1) }} MiB</td>
+      <th>Safety Warnings / Aborts</th>
+      <td>Warnings={{ safety_compliance.safety_warnings | length }} | Aborts={{ safety_compliance.safety_abort_events | length }}</td>
+    </tr>
+  </table>
+  {% if safety_compliance.unverified_safety_conditions %}
+    <p style="font-size:12px;color:#b45309"><strong>Unverified Safety Conditions:</strong> {{ safety_compliance.unverified_safety_conditions | join("; ") }}</p>
+  {% endif %}
+  {% if safety_compliance.remaining_risks_and_limitations %}
+    <ul style="font-size:12px;color:#475569">{% for r in safety_compliance.remaining_risks_and_limitations %}<li>{{ r }}</li>{% endfor %}</ul>
+  {% endif %}
+  <div class="banner banner-warn" style="margin-bottom:0"><strong>Safety Disclosure:</strong> {{ safety_compliance.non_guarantee_statement }}</div>
+</div>
+{% endif %}
 </div>
 </body>
 </html>

@@ -1,9 +1,13 @@
 schema_version: 1
 name: dell-r760
+inspection_scope: controlled_performance
+recommended_for_r760: true
+requires_extended_approval: false
 description: >-
-  Project profile for Dell PowerEdge R760 servers (dual Intel Xeon Platinum 8458P,
-  DDR5 RDIMM, Dell PERC H965i, ConnectX-6 Dx where applicable). Complete BOM fields
-  and customer performance thresholds marked null from the approved project BOM.
+  Recommended Controlled Performance Inspection profile for Dell PowerEdge R760 servers
+  (dual Intel Xeon Platinum 8458P, DDR5 RDIMM, Dell PERC H965i, ConnectX-6 Dx where applicable).
+  Uses bounded stress defaults, progressive CPU stress, cumulative storage write budgets, and
+  60-minute controlled burn-in; customer BOM fields and performance thresholds remain null until approved.
 expected_hardware:
   manufacturer: Dell Inc.
   model: PowerEdge R760
@@ -28,11 +32,11 @@ categories:
   - redundancy
 duration_presets:
   cpu_bench_s: 60
-  cpu_stress_s: 3600
-  mem_stress_s: 3600
-  fio_runtime_s: 120
-  iperf_duration_s: 60
-  burnin_s: 14400
+  cpu_stress_s: 900
+  mem_stress_s: 900
+  fio_runtime_s: 60
+  iperf_duration_s: 30
+  burnin_s: 3600
 tests:
   mandatory:
     - cpu_spec_verify
@@ -83,20 +87,35 @@ tests:
     - net_multiport_simultaneous
   parameters:
     cpu_bench_duration_s: 60
-    cpu_stress_duration_s: 3600
-    mem_alloc_pct: 0.75
+    cpu_stress_duration_s: 900
+    cpu_stress_load_stages: [25, 50, 75]
+    mem_alloc_pct: 0.50
     memtester_passes: 1
-    fio_runtime_s: 120
-    fio_size_gb: 8
-    iperf_duration_s: 60
+    fio_runtime_s: 60
+    fio_size_gb: 4
+    iperf_duration_s: 30
     iperf_streams: 8
-    burnin_duration_s: 14400
+    udp_bitrate: "100M"
+    burnin_duration_s: 3600
+    burnin_cpu_load_pct: 65
+    burnin_mem_alloc_pct: 0.50
 safety_policies:
   require_thermal_monitoring: true
   allow_reduced_monitoring_override: false
   cpu_temp_margin_below_crit_c: 5.0
   storage_temp_margin_below_crit_c: 5.0
   dimm_temp_margin_below_crit_c: 5.0
+  warning_temp_margin_below_abort_c: 5.0
+  cpu_stress_load_stages: [25, 50, 75]
+  max_cpu_stress_load_without_extended_approval: 75
+  max_burnin_duration_without_extended_approval_s: 3600
+  max_memtester_passes_without_extended_approval: 1
+  require_storage_write_approval: true
+  storage_write_budget_gb: null
+  storage_write_budget_policy_note: >-
+    Derive approved logical write budget from installed drive DWPD/TBW endurance specification,
+    RAID configuration, and project policy before approving write-intensive storage workloads.
+  max_host_load_per_cpu_pretest: 0.75
   # Universal fallback temperatures are disallowed (SF-019); component limits come from hw crit/max or validated policy
   telemetry_max_failed_samples: 3
   telemetry_max_gap_s: 20

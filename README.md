@@ -4,7 +4,7 @@
 
 > **Design Principle:** *Simple to operate, powerful and reliable internally.*
 >
-> **Release & Qualification Status:** `v0.9.3` (**Pre-Release**). Hardened across safety/accuracy audits (`SF-001`–`SF-004`, `SF-015`–`SF-032`) and extended with scoped presigned AWS S3 evidence delivery, verified in automated software tests, anonymized evidence replay, controlled HTTP S3 integration tests, Textual Pilot TUI tests, and Ubuntu 24.04 workflow checks. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes).
+> **Release & Qualification Status:** `v0.9.4` (**Pre-Release**). Strengthened with three explicit inspection safety scopes, mandatory pre-test safety gating, progressive CPU stress (`25% -> 50% -> 75%`), 50% conservative memory defaults, cumulative storage write-budget enforcement, 5-state safety response policy, and Safety Compliance Summary reporting — while preserving `v0.9.2` safety fixes and `v0.9.3` presigned AWS S3 delivery. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes; stress testing is never risk-free).
 
 ---
 
@@ -57,7 +57,7 @@ On a clean Ubuntu 24.04 Server with internet access (or an offline bundle placed
 git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
 cd serverfat-toolkit
 # Recommended: check out a specific verified tag across all servers under test
-git checkout v0.9.3
+git checkout v0.9.4
 sudo ./serverfat.sh
 ```
 
@@ -109,12 +109,12 @@ Additional keybindings: `m` (Live Execution Monitor), `r` (Refresh discovery/rea
 
 ## Inspection Profiles
 
-Profiles are defined in `profiles/*.yaml` and validated against `schemas/profile.schema.json`:
-- `quick` — Fast functional sanity checks across core subsystems.
-- `standard` — Balanced FAT verification, benchmarks, and moderate stress.
-- `full-fat` — Comprehensive component, sustained storage, burn-in, and assisted redundancy checklist.
-- `dell-r760` — Dell PowerEdge R760 target hardware checks with `null` BOM/acceptance thresholds reserved until customer SOW/BOM values are populated.
-- `custom` — Operator-curated selection and custom durations built interactively in the TUI without editing YAML.
+Profiles are defined in `profiles/*.yaml` and validated against `schemas/profile.schema.json` across three explicit safety scopes:
+- `quick` (*Hardware Health Inspection*) — Read-only hardware discovery, inventory verification, SMART/PERC health, PCIe link/AER audit, and power/cooling baseline.
+- `dell-r760` (*Controlled Performance Inspection — Recommended for PowerEdge R760*) — Bounded stress defaults (`25% -> 50% -> 75%` progressive CPU stress, `50%` conservative memory allocation, 1 pass `memtester`, 60-minute controlled burn-in, explicit write-budget approval for `fio` writes) with `null` BOM/acceptance thresholds until SOW values are populated.
+- `standard` (*Controlled Performance Inspection*) — Balanced general server/workstation benchmarks, progressive CPU stress, cumulative 32 GiB storage write budget, and 60-minute controlled burn-in.
+- `full-fat` (*Extended Stability Inspection — Explicit Approval Required*) — Comprehensive extended burn-in (8h default) and multi-pass stress; never selected automatically and requires explicit approval (`--approve-extended-stability` / TUI confirm).
+- `custom` — Operator-curated selection and custom durations built interactively in the TUI within validated safety policies.
 
 Profile tests with `null` acceptance thresholds evaluate as `not_evaluated`, never a false `pass`.
 
@@ -183,7 +183,7 @@ See also [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/AWS_S3_SETUP_GUIDE.md](
 
 ## Versioning, Releases & Automated Verification
 
-- Version is tracked in [app/__init__.py](app/__init__.py), [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md), Git tags (`v0.9.3`), and GitHub Releases (`--prerelease` until bare-metal qualification completes).
+- Version is tracked in [app/__init__.py](app/__init__.py), [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md), Git tags (`v0.9.4`), and GitHub Releases (`--prerelease` until bare-metal qualification completes).
 - GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) automatically verifies dependency installation, profile schema validation, `pytest` unit/integration/Textual TUI tests, CLI startup, clean-room `stream_bench.c` compilation, and portable tarball build/checksum integrity on unprivileged `ubuntu-24.04` runners.
 - **CI does not test physical servers:** no hardware stress workloads, destructive storage actions, or privileged hardware reads run in GitHub Actions.
 

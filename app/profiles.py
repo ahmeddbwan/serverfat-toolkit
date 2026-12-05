@@ -11,6 +11,23 @@ import yaml
 from app import config
 from app.util import read_json, sha256_file
 
+PROFILE_SCOPE_LABELS: dict[str, str] = {
+    "hardware_health": "Hardware Health Inspection (Read-Only)",
+    "controlled_performance": "Controlled Performance Inspection",
+    "extended_stability": "Extended Stability Inspection (Approval Required)",
+}
+
+PROFILE_ALIASES: dict[str, str] = {
+    "hardware-health": "quick",
+    "hardware_health": "quick",
+    "controlled": "dell-r760",
+    "controlled-performance": "dell-r760",
+    "controlled_performance": "dell-r760",
+    "extended": "full-fat",
+    "extended-stability": "full-fat",
+    "extended_stability": "full-fat",
+}
+
 
 class ProfileValidationError(ValueError):
     """Raised when a profile fails YAML parsing or JSON-Schema validation."""
@@ -40,8 +57,9 @@ def resolve_profile_path(name_or_path: str | Path) -> Path:
     p = Path(name_or_path)
     if p.is_file():
         return p
+    key = PROFILE_ALIASES.get(str(name_or_path).strip().lower(), str(name_or_path))
     pdir = config.profiles_dir()
-    for candidate in (pdir / f"{name_or_path}.yaml", pdir / f"{name_or_path}.yml", pdir / str(name_or_path)):
+    for candidate in (pdir / f"{key}.yaml", pdir / f"{key}.yml", pdir / str(key)):
         if candidate.is_file():
             return candidate
     raise FileNotFoundError(f"Profile not found: {name_or_path}")
@@ -69,6 +87,13 @@ def list_profiles() -> list[dict[str, Any]]:
             out.append({
                 "name": data["name"],
                 "description": data["description"],
+                "inspection_scope": data.get("inspection_scope", "controlled_performance"),
+                "scope_label": PROFILE_SCOPE_LABELS.get(
+                    str(data.get("inspection_scope") or "controlled_performance"),
+                    str(data.get("inspection_scope") or "controlled_performance"),
+                ),
+                "recommended_for_r760": bool(data.get("recommended_for_r760", False)),
+                "requires_extended_approval": bool(data.get("requires_extended_approval", False)),
                 "path": str(path),
                 "sha256": digest,
                 "mandatory_count": len(data["tests"]["mandatory"]),

@@ -64,14 +64,16 @@ from app.modules import (
 )
 from app.preparation.readiness import assess_environment, install_supported_packages
 from app.preparation.tools import extract_vendor_packages
-from app.profiles import list_profiles, load_profile
+from app.profiles import PROFILE_SCOPE_LABELS, list_profiles, load_profile
 from app.reporting.compare import compare_runs
 from app.reporting.generator import export_run_archive, generate_reports
-from app.safety.guards import validate_storage_target
+from app.safety.guards import calculate_safe_memory_bytes, validate_storage_target
+from app.safety.storage_budget import resolve_target_write_budget
 from app.util import (
     boot_id,
     fmt_duration,
     human_bytes,
+    meminfo,
     parse_iso,
     read_json,
     read_text,
@@ -321,10 +323,14 @@ class ExecutionPreviewModal(ModalScreen[bool]):
             yield Static(f"[b]Execution Preview — {p['title']}[/b]")
             summary = (
                 f"Profile        : {p['profile_label']}\n"
+                f"InspectionScope: {p.get('inspection_scope_label', '-')}\n"
                 f"Platform Scope : {p['scope_label']}\n"
                 f"Selected Tests : {len(p['selected_ids'])}  "
                 f"(Ready: {len(p['ready_rows'])} | Blocked/Not Ready: {len(p['blocked_rows'])})\n"
                 f"Duration Plan  : {p['duration_summary']}\n"
+                f"Workload Limits: {p.get('intensity_summary', '-')}\n"
+                f"Memory Budget  : {p.get('memory_summary', '-')}\n"
+                f"Storage Budget : {p.get('storage_budget_summary', '-')}\n"
                 f"Monitoring     : {p['monitoring_summary']}\n"
                 f"Targets        : {p['targets_summary']}\n"
                 f"Evidence Path  : {_shorten_path(p['evidence_root'])}"
@@ -1071,10 +1077,14 @@ class ServerFATApp(App):
                 classes="field-row",
             ))
 
+            scope_key = str(prof.get("inspection_scope") or "controlled_performance")
+            scope_lbl = PROFILE_SCOPE_LABELS.get(scope_key, scope_key)
+            rec_tag = " [cyan](Recommended R760)[/cyan]" if prof.get("recommended_for_r760") else ""
+            ext_tag = " [yellow](Extended Approval Required)[/yellow]" if prof.get("requires_extended_approval") else ""
             badge = f"[yellow]Modified from {self.selected_profile} ({', '.join(diff_notes)})[/yellow]" if (
                 diff_notes and self.selected_profile != "custom"
             ) else f"[green]Profile: {prof['name']}[/green]"
-            await pane.mount(Static(f"{badge} — {prof['description']}", classes="status-bar"))
+            await pane.mount(Static(f"{badge} | Scope: {scope_lbl}{rec_tag}{ext_tag} — {prof['description']}", classes="status-bar"))
 
             dt = DataTable(id="insp-table", cursor_type="row")
             await pane.mount(dt)
@@ -1580,15 +1590,48 @@ class ServerFATApp(App):
                 f"(All selected: {format_duration_human(est['total_selected_s'])})"
             )
 
+        pol = prof.get("safety_policies") or {}
+        params = (prof.get("tests") or {}).get("parameters") or {}
+        stages = self.run_config.get("cpu_stress_load_stages") or params.get("cpu_stress_load_stages") or [25, 50, 75]
+        burn_cpu = self.run_config.get("burnin_cpu_load_pct") or params.get("burnin_cpu_load_pct") or 65
+        udp_rate = self.run_config.get("udp_bitrate") or params.get("udp_bitrate") or "100M"
+        intensity_summary = f"CPU stress stages={stages}% | Burn-in CPU={burn_cpu}% | UDP={udp_rate}"
+
+        try:
+            _, mem_info = calculate_safe_memory_bytes(
+                requested_pct=float(self.run_config.get("mem_alloc_pct") or params.get("mem_alloc_pct") or 0.50),
+                mem_info_map=meminfo(),
+                min_reserve_gb=float(pol.get("min_free_memory_reserve_gb", 4.0)),
+                live_os=bool(getattr(self.env_report, "is_live_os", False)),
+            )
+            memory_summary = f"{mem_info['allocated_mb']} MiB safe ({mem_info['coverage_pct']}% of OS-visible, 1 pass default)"
+        except Exception as exc:
+            memory_summary = f"Blocked ({exc})"
+
+        wb_spec = resolve_target_write_budget(prof, self.run_config, self.inventory)
+        if not approved_st:
+            storage_budget_summary = "No approved storage dir (fio writes blocked)"
+        elif wb_spec["approved"] and wb_spec.get("approved_budget_gb") is not None:
+            storage_budget_summary = f"{wb_spec['approved_budget_gb']} GiB cumulative limit ({wb_spec['budget_source']})"
+        else:
+            storage_budget_summary = "Approval required before write-intensive fio tests"
+
+        isk = str(prof.get("inspection_scope") or "controlled_performance")
+        isk_lbl = PROFILE_SCOPE_LABELS.get(isk, isk)
+
         preview = {
             "title": title,
             "profile_label": prof_lbl,
+            "inspection_scope_label": isk_lbl,
             "scope_label": f"{eclass} ({qscope})",
             "selected_ids": selected_ids,
             "ready_ids": ready_ids,
             "ready_rows": ready_rows,
             "blocked_rows": blocked_rows,
             "duration_summary": dur_summary,
+            "intensity_summary": intensity_summary,
+            "memory_summary": memory_summary,
+            "storage_budget_summary": storage_budget_summary,
             "monitoring_summary": mon_summary,
             "est_ready_s": est["total_ready_s"],
             "est_total_s": est["total_selected_s"],
@@ -1597,15 +1640,32 @@ class ServerFATApp(App):
             "safety_warnings": list(dict.fromkeys(safety_warnings)),
         }
 
+        async def _do_launch_after_confirm() -> None:
+            await self._launch_run(
+                profile_name,
+                selected_ids,
+                profile_modified=bool(diff_notes),
+                profile_modifications=diff_notes,
+            )
+
         async def _on_launch(confirmed: bool | None) -> None:
-            if confirmed:
-                # Keep mandatory tests in plan so final coverage tracks them accurately, launch all selected
-                await self._launch_run(
-                    profile_name,
-                    selected_ids,
-                    profile_modified=bool(diff_notes),
-                    profile_modifications=diff_notes,
+            if not confirmed:
+                return
+            if prof.get("requires_extended_approval") and not self.run_config.get("allow_extended_stability"):
+                async def _on_ext(ext_ok: bool | None) -> None:
+                    if ext_ok:
+                        self.run_config["allow_extended_stability"] = True
+                        await _do_launch_after_confirm()
+                self.push_screen(
+                    ConfirmModal(
+                        "Explicit Extended Stability Approval Required",
+                        f"Profile '{prof['name']}' is in Extended Stability scope ({isk_lbl}) with longer/higher-intensity workloads.\n\n"
+                        "Hardware stress testing is never risk-free. Confirm explicit authorization to proceed?",
+                    ),
+                    _on_ext,
                 )
+                return
+            await _do_launch_after_confirm()
 
         self.push_screen(ExecutionPreviewModal(preview), _on_launch)
 

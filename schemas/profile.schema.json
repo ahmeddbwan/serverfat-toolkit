@@ -27,6 +27,12 @@
       "type": "string",
       "minLength": 1
     },
+    "inspection_scope": {
+      "type": "string",
+      "enum": ["hardware_health", "controlled_performance", "extended_stability"]
+    },
+    "recommended_for_r760": { "type": "boolean" },
+    "requires_extended_approval": { "type": "boolean" },
     "expected_hardware": {
       "type": "object",
       "additionalProperties": true,
@@ -99,6 +105,22 @@
         "storage_temp_margin_below_crit_c": { "type": "number", "minimum": 1, "maximum": 25 },
         "dimm_temp_margin_below_crit_c": { "type": "number", "minimum": 1, "maximum": 25 },
         "other_temp_margin_below_crit_c": { "type": "number", "minimum": 1, "maximum": 25 },
+        "warning_temp_margin_below_abort_c": { "type": "number", "minimum": 1, "maximum": 20 },
+        "cpu_stress_load_stages": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 10, "maximum": 100 },
+          "minItems": 1
+        },
+        "max_cpu_stress_load_without_extended_approval": { "type": "integer", "minimum": 25, "maximum": 100 },
+        "max_burnin_duration_without_extended_approval_s": { "type": "integer", "minimum": 60, "maximum": 86400 },
+        "max_memtester_passes_without_extended_approval": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "require_storage_write_approval": { "type": "boolean" },
+        "storage_write_budget_gb": { "type": ["number", "null"], "minimum": 0.25 },
+        "storage_write_budget_policy_note": { "type": ["string", "null"] },
+        "max_host_load_per_cpu_pretest": { "type": "number", "minimum": 0.1, "maximum": 4.0 },
+        "require_dell_diag_evidence": { "type": "boolean" },
+        "require_bmc_monitoring": { "type": "boolean" },
+        "controlled_udp_max_bitrate_mbps": { "type": "number", "minimum": 1, "maximum": 100000 },
         "validated_thermal_limits_c": {
           "type": "object",
           "additionalProperties": { "type": "number", "minimum": 40, "maximum": 115 }

@@ -386,6 +386,16 @@ def parse_smartctl_json(json_text: str) -> dict[str, Any]:
     reallocated = attrs.get(5)
     pending = attrs.get(197)
     offline_unc = attrs.get(198)
+    host_written = (
+        int(nvme_log["data_units_written"]) * 512000
+        if isinstance(nvme_log.get("data_units_written"), int)
+        else (int(attrs[241]) * 512 if isinstance(attrs.get(241), int) else None)
+    )
+    host_read = (
+        int(nvme_log["data_units_read"]) * 512000
+        if isinstance(nvme_log.get("data_units_read"), int)
+        else (int(attrs[242]) * 512 if isinstance(attrs.get(242), int) else None)
+    )
 
     scsi_err = d.get("scsi_grown_defect_list")
     return {
@@ -395,7 +405,11 @@ def parse_smartctl_json(json_text: str) -> dict[str, Any]:
         "smart_passed": passed,
         "temperature_c": temp if temp is not None else nvme_log.get("temperature"),
         "power_on_hours": poh if poh is not None else nvme_log.get("power_on_hours"),
+        "power_cycles": d.get("power_cycle_count") if d.get("power_cycle_count") is not None else nvme_log.get("power_cycles"),
         "wear_pct": wear_pct,
+        "available_spare": nvme_log.get("available_spare"),
+        "host_bytes_written": host_written,
+        "host_bytes_read": host_read,
         "media_errors": media_errors,
         "critical_warning": critical_warning,
         "reallocated_sectors": reallocated,
@@ -416,6 +430,8 @@ def parse_nvme_smart(text: str) -> dict[str, Any]:
             temp_c = round(float(temp_val) - 273.15, 1)
         else:
             temp_c = temp_val
+        duw = d.get("data_units_written")
+        dur = d.get("data_units_read")
         return {
             "critical_warning": d.get("critical_warning", 0),
             "temperature_c": temp_c,
@@ -424,6 +440,11 @@ def parse_nvme_smart(text: str) -> dict[str, Any]:
             "media_errors": d.get("media_errors", 0),
             "num_err_log_entries": d.get("num_err_log_entries", 0),
             "power_on_hours": d.get("power_on_hours"),
+            "power_cycles": d.get("power_cycles"),
+            "data_units_written": duw,
+            "data_units_read": dur,
+            "host_bytes_written": int(duw) * 512000 if isinstance(duw, int) else None,
+            "host_bytes_read": int(dur) * 512000 if isinstance(dur, int) else None,
         }
     except ValueError:
         out: dict[str, Any] = {}
@@ -891,6 +912,8 @@ def parse_fio_json(json_text: str) -> dict[str, Any]:
         return round(sum(vals) / len(vals), 3) if vals else None
 
     errors = sum(int(j.get("error", 0)) for j in jobs)
+    read_io_bytes = sum(int(j.get("read", {}).get("io_bytes", 0)) for j in jobs)
+    write_io_bytes = sum(int(j.get("write", {}).get("io_bytes", 0)) for j in jobs)
     return {
         "read_iops": round(read_iops, 1),
         "write_iops": round(write_iops, 1),
@@ -906,7 +929,9 @@ def parse_fio_json(json_text: str) -> dict[str, Any]:
         "write_lat_p99_ms": _lat_ms("write", "", "99.000000"),
         "io_errors": errors,
         "job_count": len(jobs),
-        "total_io_bytes": sum(int(j.get("read", {}).get("io_bytes", 0)) + int(j.get("write", {}).get("io_bytes", 0)) for j in jobs),
+        "read_io_bytes": read_io_bytes,
+        "write_io_bytes": write_io_bytes,
+        "total_io_bytes": read_io_bytes + write_io_bytes,
         "job_runtime_ms": max((int(j.get("job_runtime", 0)) for j in jobs), default=0),
         "verify_failures": sum(1 for j in jobs if "verify" in str(j.get("error_text", "")).lower()),
     }

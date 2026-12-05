@@ -2,12 +2,26 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from app.adapters.parsers import parse_stress_ng, parse_sysbench_cpu, parse_turbostat
 from app.duration import compute_process_timeout, resolve_test_duration
-from app.models import AcceptanceStatus, BlockerScope, CommandPlan, ExecutionStatus, PreconditionResult, TestReadinessState, TestResult, TestSpec
+from app.models import (
+    AcceptanceStatus,
+    BlockerScope,
+    CommandPlan,
+    ExecutionStatus,
+    PreconditionResult,
+    RunInterruptedError,
+    SafetyAbortError,
+    TestReadinessState,
+    TestResult,
+    TestSpec,
+)
+from app.safety.guards import SafetyResponseLevel
 from app.util import capture, which
 
 _CPU_BENCH_PRESETS = (("30s", 30, "seconds"), ("1m", 1, "minutes"), ("5m", 5, "minutes"), ("15m", 15, "minutes"))
@@ -123,8 +137,9 @@ def _build_sysbench_plan(mode: str, test_id: str):
                 "duration_s": dur,
                 "configured_duration": dspec.to_dict(),
                 "scope": tgt,
+                "utilization_class": "benchmark_full_utilization",
             },
-            limitations=["Sysbench primes workload measures integer throughput; it does not validate every CPU execution unit."],
+            limitations=["Sysbench primes workload runs unthrottled to measure accurate performance; sustained stress uses separate progressive limits."],
         )
     return _builder
 
@@ -152,6 +167,168 @@ def _eval_cpu_bench(key: str):
     return _eval
 
 
+def _resolve_cpu_stress_stages(profile: dict[str, Any], run_config: dict[str, Any]) -> list[int]:
+    pol = profile.get("safety_policies") or {}
+    params = (profile.get("tests") or {}).get("parameters") or {}
+    raw = run_config.get("cpu_stress_load_stages") or params.get("cpu_stress_load_stages") or pol.get("cpu_stress_load_stages") or [25, 50, 75]
+    stages: list[int] = []
+    for x in raw:
+        v = max(10, min(100, int(x)))
+        if v not in stages:
+            stages.append(v)
+    return sorted(stages) or [25, 50, 75]
+
+
+def _cpu_stress_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], *_: Any) -> PreconditionResult:
+    pol = profile.get("safety_policies") or {}
+    stages = _resolve_cpu_stress_stages(profile, run_config)
+    max_unapproved = int(pol.get("max_cpu_stress_load_without_extended_approval", 75))
+    ext_approved = bool(run_config.get("allow_extended_stability")) or bool(profile.get("requires_extended_approval") and run_config.get("allow_extended_stability"))
+    if any(s > max_unapproved for s in stages) and not ext_approved:
+        return PreconditionResult(
+            ready=False,
+            execution_status=ExecutionStatus.BLOCKED,
+            blocker_scope=BlockerScope.TEST,
+            readiness_state=TestReadinessState.BLOCKED,
+            reason=(
+                f"CPU stress stage(s) {stages} exceed conservative {max_unapproved}% limit without explicit extended stability approval."
+            ),
+            remediation="Use conservative [25, 50, 75]% stages or pass --approve-extended-stability.",
+        )
+    return PreconditionResult(ready=True, readiness_state=TestReadinessState.READY)
+
+
+def _run_cpu_stress_progressive(
+    profile: dict[str, Any],
+    inventory: dict[str, Any],
+    run_config: dict[str, Any],
+    evidence_dir: Path,
+    guard: Any = None,
+    **_: Any,
+) -> dict[str, Any]:
+    from app.modules import REGISTRY
+    spec = REGISTRY["cpu_stress"]
+    dspec = resolve_test_duration(spec, profile, run_config)
+    assert dspec is not None
+    dur = int(dspec.seconds)
+    prefix, threads, scope_lbl = _cpu_scope_args(inventory, run_config)
+    stages = _resolve_cpu_stress_stages(profile, run_config)
+    stress_bin = which("stress-ng") or "stress-ng"
+
+    if dur < len(stages):
+        alloc_stages = [(stages[0], dur)]
+    else:
+        base_s = dur // len(stages)
+        rem_s = dur - base_s * len(stages)
+        alloc_stages = [(pct, base_s + (rem_s if idx == len(stages) - 1 else 0)) for idx, pct in enumerate(stages)]
+
+    stage_results: list[dict[str, Any]] = []
+    merged_logs: list[str] = []
+    tot_passed = 0
+    tot_skipped = 0
+    tot_failed = 0
+    tot_untrust = 0
+    tot_err_mentions = 0
+    err_lines: list[str] = []
+    tot_rt = 0.0
+    all_markers = True
+    escalation_halted = False
+    escalation_reason = ""
+    stage_exit_nonzero: list[int] = []
+    max_load_reached = 0
+
+    for idx, (load_pct, stage_s) in enumerate(alloc_stages):
+        if guard is not None:
+            tel = guard.telemetry_fn() if callable(getattr(guard, "telemetry_fn", None)) else None
+            lvl, msg = guard.safety.evaluate_live_status(tel, requires_thermal=guard.requires_thermal)
+            if lvl in (SafetyResponseLevel.CRITICAL_ABORT, SafetyResponseLevel.TELEMETRY_UNAVAILABLE):
+                raise SafetyAbortError(msg)
+            if idx > 0 and lvl == SafetyResponseLevel.WARNING:
+                escalation_halted = True
+                escalation_reason = f"Halted CPU escalation before {load_pct}% stage due to safety warning: {msg}"
+                break
+
+        warn_before = len(guard.safety.warnings_log) if guard is not None else 0
+        cmd = [
+            *prefix, stress_bin, "--cpu", str(threads), "--cpu-load", str(load_pct),
+            "--cpu-method", "all", "--verify", "--metrics-brief", "--timeout", f"{stage_s}s",
+        ]
+        log_f = evidence_dir / f"cpu_stress_stage_{load_pct}pct.log"
+        rc = 0
+        txt = ""
+        if guard is not None:
+            with open(log_f, "w", encoding="utf-8", errors="replace") as fh:
+                gr = guard.run(cmd, compute_process_timeout(stage_s), fh, subprocess.STDOUT, name=f"cpu_stress_{load_pct}pct")
+            txt = log_f.read_text(errors="replace") if log_f.is_file() else ""
+            if gr.status == "aborted":
+                exc = SafetyAbortError(gr.reason)
+                exc.metrics = {"stages_completed": stage_results, "max_load_pct_reached": max_load_reached}  # type: ignore[attr-defined]
+                raise exc
+            if gr.status == "interrupted":
+                exci = RunInterruptedError(gr.reason)
+                exci.metrics = {"stages_completed": stage_results, "max_load_pct_reached": max_load_reached}  # type: ignore[attr-defined]
+                raise exci
+            if gr.status == "timeout":
+                raise RuntimeError(gr.reason)
+            rc = int(gr.rc if gr.rc is not None else -1)
+        else:
+            cr = capture(cmd, timeout=compute_process_timeout(stage_s))
+            rc = cr.rc
+            txt = (cr.stdout or "") + "\n" + (cr.stderr or "")
+            log_f.write_text(txt, encoding="utf-8")
+
+        merged_logs.append(f"=== Progressive CPU Stage {load_pct}% ({stage_s}s, rc={rc}) ===\n{txt}")
+        pm = parse_stress_ng(txt)
+        stage_results.append({"load_pct": load_pct, "requested_s": stage_s, "rc": rc, **pm})
+        max_load_reached = load_pct
+        if rc != 0:
+            stage_exit_nonzero.append(rc)
+        tot_passed += int(pm.get("stressors_passed") or 0)
+        tot_skipped += int(pm.get("stressors_skipped") or 0)
+        tot_failed += int(pm.get("stressors_failed") or 0)
+        tot_untrust += int(pm.get("metrics_untrustworthy") or 0)
+        tot_err_mentions += int(pm.get("error_mentions") or 0)
+        err_lines.extend(pm.get("error_lines") or [])
+        if pm.get("run_time_s") is not None:
+            tot_rt += float(pm["run_time_s"])
+        if not pm.get("successful_run_marker"):
+            all_markers = False
+
+        if rc != 0:
+            break
+        if guard is not None and idx < len(alloc_stages) - 1:
+            tel_after = guard.telemetry_fn() if callable(getattr(guard, "telemetry_fn", None)) else None
+            lvl2, msg2 = guard.safety.evaluate_live_status(tel_after, requires_thermal=guard.requires_thermal)
+            new_warns = guard.safety.warnings_log[warn_before:]
+            if lvl2 in (SafetyResponseLevel.CRITICAL_ABORT, SafetyResponseLevel.TELEMETRY_UNAVAILABLE):
+                raise SafetyAbortError(msg2)
+            if lvl2 == SafetyResponseLevel.WARNING or new_warns:
+                wdetail = msg2 or (new_warns[-1].get("reason") if new_warns else "safety warning")
+                escalation_halted = True
+                escalation_reason = f"Halted CPU escalation after {load_pct}% stage due to warning: {wdetail}"
+                break
+
+    return {
+        "progressive_stages_planned": [p for p, _ in alloc_stages],
+        "stages_completed": stage_results,
+        "max_load_pct_reached": max_load_reached,
+        "escalation_halted": escalation_halted,
+        "escalation_halted_reason": escalation_reason,
+        "stage_exit_codes": stage_exit_nonzero,
+        "successful_run_marker": bool(stage_results) and all_markers,
+        "error_mentions": tot_err_mentions,
+        "error_lines": err_lines[:10],
+        "stressors_skipped": tot_skipped,
+        "stressors_passed": tot_passed,
+        "stressors_failed": tot_failed,
+        "metrics_untrustworthy": tot_untrust,
+        "run_time_s": round(tot_rt, 2) if stage_results and tot_rt > 0 else None,
+        "run_time_raw": f"{round(tot_rt, 2)}s" if tot_rt > 0 else None,
+        "utilization_class": "progressive_sustained_stress",
+        "_stdout_log": "\n".join(merged_logs),
+    }
+
+
 def _build_cpu_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], ev_dir: Path) -> CommandPlan:
     from app.modules import REGISTRY
     spec = REGISTRY["cpu_stress"]
@@ -159,12 +336,14 @@ def _build_cpu_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], r
     assert dspec is not None
     dur = dspec.seconds
     prefix, threads, scope_lbl = _cpu_scope_args(inventory, run_config)
-    argv = [*prefix, "stress-ng", "--cpu", str(threads), "--cpu-method", "all",
+    stages = _resolve_cpu_stress_stages(profile, run_config)
+    argv = [*prefix, "stress-ng", "--cpu", str(threads), "--cpu-load", str(stages[-1]), "--cpu-method", "all",
             "--verify", "--metrics-brief", "--timeout", f"{dur}s"]
     return CommandPlan(
         argv=argv,
+        internal_fn=_run_cpu_stress_progressive,
         timeout_s=compute_process_timeout(dur),
-        target=scope_lbl,
+        target=f"{scope_lbl} (stages={'%->'.join(map(str, stages))}%)",
         configured_duration=dspec.to_dict(),
         parameters={
             "workers": threads,
@@ -173,8 +352,13 @@ def _build_cpu_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], r
             "duration_s": dur,
             "configured_duration": dspec.to_dict(),
             "scope": scope_lbl,
+            "cpu_stress_load_stages": stages,
+            "utilization_class": "progressive_sustained_stress",
         },
-        limitations=["Userspace CPU stress exercises core pipelines and thermals; monitor MCE/EDAC for hardware faults."],
+        limitations=[
+            f"Progressive CPU stress stages ({stages}%) start conservatively and halt escalation on thermal/ECC warnings; "
+            "stage load targets are conservative starting points, not manufacturer-certified limits."
+        ],
     )
 
 
@@ -184,12 +368,14 @@ def _parse_cpu_stress(stdout: str, stderr: str, plan: CommandPlan, ev_dir: Path)
 
 def _eval_cpu_stress(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
     m = res.metrics or {}
-    if res.exit_code not in (None, 0):
-        return AcceptanceStatus.FAIL, [f"stress-ng exited with code {res.exit_code}."]
+    if res.exit_code not in (None, 0) or (m.get("stage_exit_codes") or []):
+        return AcceptanceStatus.FAIL, [f"stress-ng exited with non-zero code ({m.get('stage_exit_codes') or res.exit_code})."]
     if m.get("error_mentions"):
         return AcceptanceStatus.FAIL, [f"CPU stress reported errors: {m.get('error_lines')}"]
     if (m.get("stressors_failed") or 0) > 0:
         return AcceptanceStatus.FAIL, [f"CPU stress reported {m.get('stressors_failed')} failed stressor(s)."]
+    if m.get("escalation_halted"):
+        return AcceptanceStatus.REVIEW_REQUIRED, [str(m.get("escalation_halted_reason") or "CPU stress escalation halted due to warning.")]
     if not m.get("successful_run_marker"):
         return AcceptanceStatus.FAIL, ["stress-ng did not report 'successful run completed'; result unsupported."]
 
@@ -314,9 +500,9 @@ def get_tests() -> list[TestSpec]:
         ),
         TestSpec(
             test_id="cpu_stress",
-            name="CPU Stability Stress Test (stress-ng)",
+            name="CPU Progressive Stability Stress (stress-ng)",
             category="cpu",
-            description="Sustained CPU stress across all methods with result verification and thermal monitoring.",
+            description="Progressive staged CPU stress (25% -> 50% -> 75% default) with verification and thermal/warning halt.",
             required_tools=("stress-ng",),
             optional_tools=("turbostat", "numactl"),
             risk_level="high",
@@ -328,6 +514,7 @@ def get_tests() -> list[TestSpec]:
             duration_param_key="cpu_stress_duration_s",
             duration_presets=_CPU_STRESS_PRESETS,
             estimated_duration_s=900,
+            precheck=_cpu_stress_precheck,
             build_plan=_build_cpu_stress_plan,
             parse_result=_parse_cpu_stress,
             evaluate_acceptance=_eval_cpu_stress,

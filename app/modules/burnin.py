@@ -29,6 +29,7 @@ from app.safety.guards import (
     validate_storage_target,
     verify_traffic_binding,
 )
+from app.safety.storage_budget import StorageWriteBudgetTracker
 from app.safety.storage_workdir import StorageWorkdir, WorkdirError
 from app.util import meminfo, now_iso, terminate_process_group, which, write_text
 
@@ -89,6 +90,16 @@ def _run_system_burnin(
     dspec = resolve_test_duration(REGISTRY["system_burnin"], profile, run_config)
     dur = dspec.seconds if dspec else 3600
     pol = profile.get("safety_policies") or {}
+    params = (profile.get("tests") or {}).get("parameters") or {}
+    max_unapproved_dur = int(pol.get("max_burnin_duration_without_extended_approval_s", 3600))
+    if (
+        dur > max_unapproved_dur
+        and not run_config.get("allow_extended_stability")
+        and not profile.get("requires_extended_approval")
+    ):
+        raise RuntimeError(
+            f"Combined burn-in duration {dur}s exceeds controlled default cap {max_unapproved_dur}s without --approve-extended-stability."
+        )
     total_cpus = os.cpu_count() or 2
 
     stop_flag = evidence_dir.parent.parent / "stop.request"
@@ -126,11 +137,28 @@ def _run_system_burnin(
     burnin_fio_bytes = 256 * _MIB
     fio_job_f: Path | None = None
     fio_log: Path | None = None
+    wb_tracker = run_config.get("_write_budget_tracker")
+    wb_meta_st: dict[str, Any] | None = None
+    wb_plan_st: dict[str, Any] = {}
     if st_tgt and which("fio"):
         ok_st, reason_st, meta_st = validate_storage_target(
             st_tgt, approved, inventory, required_bytes=burnin_fio_bytes, policy=pol
         )
         if ok_st:
+            if wb_tracker is None:
+                wb_tracker = StorageWriteBudgetTracker(evidence_dir.parent.parent, profile, inventory, run_config)
+            ok_wb, why_wb, wb_plan_st = wb_tracker.check_and_plan_workload(
+                "system_burnin_storage",
+                meta_st,
+                dataset_bytes=burnin_fio_bytes,
+                runtime_s=dur,
+                target_path=meta_st["resolved_path"],
+            )
+            if not ok_wb:
+                ok_st = False
+                reason_st = why_wb
+        if ok_st:
+            wb_meta_st = meta_st
             wd = StorageWorkdir(
                 meta_st["resolved_path"],
                 str(run_config.get("_run_id") or "burnin"),
@@ -143,10 +171,12 @@ def _run_system_burnin(
                 wd.write_manifest(storage_manifest)
                 fio_job_f = evidence_dir / "burnin_fio.job"
                 fio_log = evidence_dir / "burnin_fio.log"
+                io_cap_mb = wb_plan_st.get("capped_io_size_mb")
                 write_text(
                     fio_job_f,
                     f"[global]\nioengine=libaio\ndirect=1\nfilename={f_bin}\nsize=256M\n"
-                    f"bs=64k\niodepth=8\nnumjobs=1\nunlink=0\ntime_based=1\nruntime={dur}\n[burnin]\nrw=randrw\nrwmixread=70\n",
+                    + (f"io_size={io_cap_mb}M\n" if io_cap_mb else "")
+                    + f"bs=64k\niodepth=8\nnumjobs=1\nunlink=0\ntime_based=0\nruntime={dur}\n[burnin]\nrw=randrw\nrwmixread=70\n",
                 )
                 workloads["storage"]["planned"] = True
                 workloads["storage"]["planned_scope"] = f"{meta_st['resolved_path']} (backing: {','.join(meta_st.get('backing_disks') or [])})"
@@ -221,9 +251,12 @@ def _run_system_burnin(
 
     # 3. Coordinate CPU + Memory budgets BEFORE launch (never max-out blindly)
     include_io_net = workloads["storage"]["planned"] or workloads["network"]["planned"]
+    default_cpu_load = int(run_config.get("burnin_cpu_load_pct") or params.get("burnin_cpu_load_pct") or (65 if include_io_net else 70))
+    if not run_config.get("allow_extended_stability"):
+        default_cpu_load = min(default_cpu_load, int(pol.get("max_cpu_stress_load_without_extended_approval", 75)))
     cpu_factor = 0.65 if include_io_net else 0.75
     cpu_workers = max(1, int(total_cpus * cpu_factor))
-    req_mem_pct = min(0.50, float(run_config.get("mem_alloc_pct") or 0.50))
+    req_mem_pct = min(0.50, float(run_config.get("mem_alloc_pct") or params.get("burnin_mem_alloc_pct") or 0.50))
     budget_bytes, mem_info = calculate_safe_memory_bytes(
         requested_pct=req_mem_pct,
         mem_info_map=meminfo(),
@@ -272,6 +305,7 @@ def _run_system_burnin(
         stress_cmd = [
             which("stress-ng") or "stress-ng",
             "--cpu", str(cpu_workers),
+            "--cpu-load", str(default_cpu_load),
             "--vm", str(vm_workers),
             "--vm-bytes", f"{vm_per_worker_mb}M",
             "--verify",
@@ -310,7 +344,10 @@ def _run_system_burnin(
                         if rc != 0:
                             w["tool_errors"].append(f"process exited with code {rc}")
                         if dur >= 5 and w["actual_runtime_s"] < 0.9 * dur:
-                            w["premature_exit"] = True
+                            if name == "storage" and rc == 0 and wb_plan_st.get("capped_io_size_bytes"):
+                                w["stopped_by_write_budget"] = True
+                            else:
+                                w["premature_exit"] = True
                         if name in ("cpu_memory", "storage") and (rc != 0 or w["premature_exit"]):
                             critical_abort_msg = f"Critical workload '{name}' exited prematurely (rc={rc}, runtime={w['actual_runtime_s']}s/{dur}s)"
                 else:
@@ -408,6 +445,17 @@ def _run_system_burnin(
                     w["tool_errors"].append(f"fio I/O errors={pm.get('io_errors', 0)}")
                 if not pm.get("total_io_bytes"):
                     w["tool_errors"].append("fio transferred 0 bytes")
+                if wb_tracker is not None and wb_meta_st is not None:
+                    wb_tracker.record_actual_writes(
+                        "system_burnin_storage",
+                        wb_meta_st,
+                        dataset_prep_bytes=int(wb_plan_st.get("dataset_prep_bytes") or 0),
+                        fio_write_bytes=int(pm.get("write_io_bytes") or 0),
+                        actual_runtime_s=float(w.get("actual_runtime_s") or 0.0),
+                        runtime_limit_s=dur,
+                        capped_io_size_bytes=wb_plan_st.get("capped_io_size_bytes"),
+                        target_path=wb_meta_st.get("resolved_path"),
+                    )
         elif name == "network":
             pm = parse_iperf3_json(txt)
             w["metrics"] = pm
@@ -447,9 +495,11 @@ def _run_system_burnin(
     payload = {
         "duration_requested_s": dur,
         "cpu_workers": cpu_workers,
+        "cpu_load_pct": default_cpu_load,
         "vm_workers": vm_workers,
         "vm_total_mb": vm_workers * vm_per_worker_mb,
         "warmup_executed": warmup_done,
+        "storage_write_budget_plan": wb_plan_st,
         "planned_subsystems": planned_subsystems,
         "workload_coverage": coverage,
         "workloads": workloads,

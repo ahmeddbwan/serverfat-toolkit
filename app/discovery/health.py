@@ -297,6 +297,7 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
             metric_status["pcie_aer"] = "post_missing"
 
     new_storage_err: list[str] = []
+    storage_endurance_deltas: dict[str, dict[str, Any]] = {}
     for name, pinfo in post.storage_health.items():
         binfo = baseline.storage_health.get(name, {})
         if pinfo.get("smart_passed") is False and binfo.get("smart_passed") is not False:
@@ -309,6 +310,33 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
         b_nvme = (binfo.get("nvme_log") or {}).get("media_errors") or 0
         if p_nvme > b_nvme:
             new_storage_err.append(f"{name}: NVMe media_errors increased {b_nvme} -> {p_nvme}")
+
+        b_nv = binfo.get("nvme_log") or {}
+        p_nv = pinfo.get("nvme_log") or {}
+        b_hw = binfo.get("host_bytes_written") if binfo.get("host_bytes_written") is not None else b_nv.get("host_bytes_written")
+        p_hw = pinfo.get("host_bytes_written") if pinfo.get("host_bytes_written") is not None else p_nv.get("host_bytes_written")
+        hw_delta, hw_status = _counter_delta(b_hw, p_hw)
+        b_poh = binfo.get("power_on_hours") if binfo.get("power_on_hours") is not None else b_nv.get("power_on_hours")
+        p_poh = pinfo.get("power_on_hours") if pinfo.get("power_on_hours") is not None else p_nv.get("power_on_hours")
+        b_pc = binfo.get("power_cycles") if binfo.get("power_cycles") is not None else b_nv.get("power_cycles")
+        p_pc = pinfo.get("power_cycles") if pinfo.get("power_cycles") is not None else p_nv.get("power_cycles")
+        b_wear = binfo.get("wear_pct") if binfo.get("wear_pct") is not None else b_nv.get("percentage_used")
+        p_wear = pinfo.get("wear_pct") if pinfo.get("wear_pct") is not None else p_nv.get("percentage_used")
+        storage_endurance_deltas[name] = {
+            "baseline_power_on_hours": b_poh,
+            "post_power_on_hours": p_poh,
+            "baseline_power_cycles": b_pc,
+            "post_power_cycles": p_pc,
+            "baseline_wear_pct": b_wear,
+            "post_wear_pct": p_wear,
+            "available_spare_post": pinfo.get("available_spare") if pinfo.get("available_spare") is not None else p_nv.get("available_spare"),
+            "host_bytes_written_baseline": b_hw,
+            "host_bytes_written_post": p_hw,
+            "host_bytes_written_delta": hw_delta,
+            "host_bytes_written_status": hw_status,
+            "temperature_baseline_c": binfo.get("temperature_c") if binfo.get("temperature_c") is not None else b_nv.get("temperature_c"),
+            "temperature_post_c": pinfo.get("temperature_c") if pinfo.get("temperature_c") is not None else p_nv.get("temperature_c"),
+        }
 
     raid_changes: list[str] = []
     b_vds = {v.get("dg_vd"): v.get("state") for v in (baseline.raid_state or {}).get("virtual_disks", [])}
@@ -363,8 +391,27 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
     )
     new_sel, metric_status["bmc_sel"] = _counter_delta(baseline.bmc_sel_count, post.bmc_sel_count)
 
+    # Compare IPMI fan & PSU statuses between baseline and post snapshots
+    fan_psu_changes: list[str] = []
+    b_ipmi = (baseline.sensors or {}).get("ipmi") or {}
+    p_ipmi = (post.sensors or {}).get("ipmi") or {}
+    for sec in ("fans", "psus"):
+        b_map = {str(x.get("label") or ""): str(x.get("status") or "").lower() for x in b_ipmi.get(sec) or [] if isinstance(x, dict)}
+        for x in p_ipmi.get(sec) or []:
+            if not isinstance(x, dict):
+                continue
+            lbl = str(x.get("label") or "")
+            pst = str(x.get("status") or "").lower()
+            bst = b_map.get(lbl)
+            if pst in ("critical", "failed", "nr", "nc", "absent", "lost") and pst != bst:
+                fan_psu_changes.append(f"{sec[:-1].upper()} '{lbl}' status changed {bst or 'unknown'} -> {pst}")
+
+    unavailable_metrics = sorted([mk for mk, st in metric_status.items() if st in ("unavailable", "baseline_missing", "post_missing")])
+
     crit: list[str] = []
     warns: list[str] = []
+    if fan_psu_changes:
+        crit.extend(fan_psu_changes)
     if (new_ue or 0) > 0:
         crit.append(f"New uncorrectable ECC errors detected: {new_ue}")
     if (new_mce or 0) > 0:
@@ -416,6 +463,9 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
         new_kernel_hw_errors=new_kern,
         new_bmc_sel_entries=new_sel,
         metric_status=metric_status,
+        storage_endurance_deltas=storage_endurance_deltas,
+        fan_psu_changes=fan_psu_changes,
+        unavailable_metrics=unavailable_metrics,
         critical_findings=crit,
         warnings=warns,
     )

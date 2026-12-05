@@ -107,6 +107,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--plan-only", action="store_true", help="Display pre-execution plan and readiness without running tests")
     p_run.add_argument("--duration", help="Apply custom duration (e.g. 30s, 5m, 2h) to all duration-based tests")
     p_run.add_argument("--test-duration", action="append", default=[], help="Per-test duration override TID=VALUE_UNIT (e.g. cpu_stress=10m)")
+    p_run.add_argument("--approve-extended-stability", action="store_true", help="Explicitly approve extended-stability profile or elevated load/duration beyond conservative defaults")
+    p_run.add_argument("--approve-storage-writes", action="store_true", help="Explicitly approve write-intensive storage workloads under an approved write budget")
+    p_run.add_argument("--storage-write-budget-gb", type=float, help="Cumulative approved logical write budget in GiB for this run")
+    p_run.add_argument("--cpu-stress-stages", help="Comma-separated progressive CPU load stages %% (e.g. 25,50,75)")
+    p_run.add_argument("--udp-bitrate", help="Controlled iperf3 UDP offered load bitrate (default 100M)")
     p_run.add_argument("--evidence-destination", choices=["local_only", "local_and_s3"], help="Evidence delivery mode")
     p_run.add_argument("--project-id", help="Project identifier for centralized S3 evidence path")
     p_run.add_argument("--upload-auth", help="Path to scoped S3 upload authorization JSON file")
@@ -258,6 +263,27 @@ def main(argv: list[str] | None = None) -> int:
             rcfg["mem_numa_node"] = str(args.mem_numa_node)
         if args.mem_numa_parallel:
             rcfg["mem_numa_parallel"] = True
+        if args.approve_extended_stability:
+            rcfg["allow_extended_stability"] = True
+        if args.approve_storage_writes:
+            rcfg["approve_storage_writes"] = True
+        if args.storage_write_budget_gb is not None:
+            if args.storage_write_budget_gb <= 0:
+                print("ERROR: --storage-write-budget-gb must be > 0.", file=sys.stderr)
+                return 2
+            rcfg["storage_write_budget_gb"] = float(args.storage_write_budget_gb)
+            rcfg["approve_storage_writes"] = True
+        if args.cpu_stress_stages:
+            try:
+                stages = [int(x.strip()) for x in args.cpu_stress_stages.split(",") if x.strip()]
+                if not stages or any(not (10 <= s <= 100) for s in stages):
+                    raise ValueError("stages must be integers in 10..100")
+                rcfg["cpu_stress_load_stages"] = sorted(stages)
+            except ValueError as exc:
+                print(f"ERROR: Invalid --cpu-stress-stages: {exc}", file=sys.stderr)
+                return 2
+        if args.udp_bitrate:
+            rcfg["udp_bitrate"] = str(args.udp_bitrate).strip()
 
         dcfg = config.get_delivery_settings()
         dest_mode = args.evidence_destination or dcfg["destination"]
@@ -333,10 +359,19 @@ def main(argv: list[str] | None = None) -> int:
         rmap = {tid: resolve_test_readiness(REGISTRY[tid], env_rep, inv, prof, rcfg) for tid in plan_ids if tid in REGISTRY}
         est = estimate_inspection_duration(plan_ids, prof, rcfg, REGISTRY, readiness_map=rmap, inventory=inv)
         mon_chk = next((c for c in env_rep.checks if c.key == "monitoring"), None)
-        print(f"Plan Summary | Profile={args.profile} | Env={env_rep.execution_class} ({env_rep.qualification_scope})")
+        print(f"Plan Summary | Profile={args.profile} (Scope={prof.get('inspection_scope', 'controlled_performance')}) | "
+              f"Env={env_rep.execution_class} ({env_rep.qualification_scope})")
         print(f"  Targets: CPU={rcfg.get('cpu_scope', 'all')} | Storage={rcfg.get('storage_target') or 'None'} | "
               f"Net={rcfg.get('network_interface') or 'None'} -> {rcfg.get('network_peer') or 'None'}")
         print(f"  Monitoring: {mon_chk.status.value if mon_chk else 'unknown'} ({mon_chk.detail if mon_chk else '-'})")
+        pol = prof.get("safety_policies") or {}
+        params = (prof.get("tests") or {}).get("parameters") or {}
+        print(
+            f"  Safety Limits: CPU_Stages={rcfg.get('cpu_stress_load_stages') or params.get('cpu_stress_load_stages', [25, 50, 75])}% | "
+            f"MemPct={float(rcfg.get('mem_alloc_pct') or params.get('mem_alloc_pct') or 0.50) * 100:.0f}% | "
+            f"WriteBudget={rcfg.get('storage_write_budget_gb') or pol.get('storage_write_budget_gb') or ('ApprovalReq' if pol.get('require_storage_write_approval') else 'Derived<=32GiB')} GiB | "
+            f"ExtendedApproved={bool(rcfg.get('allow_extended_stability'))}"
+        )
         print(
             f"  Evidence Delivery: {rcfg.get('evidence_destination', 'local_only')} | "
             f"Project={rcfg.get('project_id') or '-'} | AutoUpload={rcfg.get('auto_upload', False)}"

@@ -253,3 +253,4 @@ class UploadReceipt:
 
     def to_dict(self) -> dict[str, Any]:
         return redact_obj(asdict(self))
+

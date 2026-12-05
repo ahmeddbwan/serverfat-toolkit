@@ -316,3 +316,4 @@ def write_upload_auth_file(path: str | Path, doc: dict[str, Any]) -> Path:
         if os.path.exists(tmp):
             os.unlink(tmp)
     return dest
+

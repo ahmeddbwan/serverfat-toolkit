@@ -101,10 +101,30 @@ def resolve_test_readiness(
                 remediation="Enable VM Software Validation Mode in Environment Setup.",
             )
 
+    # 0b. Extended stability approval gate (never blocks read-only diagnostics)
+    if (
+        spec.risk_level in ("medium", "high")
+        and (profile or {}).get("requires_extended_approval")
+        and not (run_config or {}).get("allow_extended_stability")
+    ):
+        return PreconditionResult(
+            ready=False,
+            execution_status=ExecutionStatus.BLOCKED,
+            blocker_scope=BlockerScope.TEST,
+            readiness_state=TestReadinessState.REQUIRES_CONFIGURATION,
+            action_target="config:extended_approval",
+            reason=(
+                f"Profile '{profile.get('name')}' requires explicit extended-stability approval "
+                "for stress/extended workloads (--approve-extended-stability)."
+            ),
+            remediation="Use 'dell-r760' (Controlled Performance) or explicitly approve Extended Stability.",
+        )
+
     # 1. Hardware/scope applicability & target preconditions first if N/A
     pre_res: PreconditionResult | None = None
     if spec.precheck:
-        pre_res = spec.precheck(profile, inventory, run_config, env_report)
+        rc_for_pre = {**(run_config or {}), "_current_precheck_test_id": spec.test_id}
+        pre_res = spec.precheck(profile, inventory, rc_for_pre, env_report)
         if not pre_res.ready and pre_res.execution_status == ExecutionStatus.NOT_APPLICABLE:
             if pre_res.readiness_state is None:
                 pre_res.readiness_state = TestReadinessState.NOT_APPLICABLE

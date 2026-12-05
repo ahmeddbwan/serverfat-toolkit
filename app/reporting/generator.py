@@ -15,7 +15,8 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from app import config
 from app.execution.acceptance import compute_run_summary
 from app.models import RunState
-from app.profiles import dump_profile_yaml, load_profile
+from app.profiles import PROFILE_SCOPE_LABELS, dump_profile_yaml, load_profile
+from app.safety.storage_budget import resolve_target_write_budget
 from app.util import now_iso, read_json, redact, redact_obj, safe_name, sha256_file, write_json, write_text
 
 
@@ -89,6 +90,174 @@ def verify_sha256sums(run_dir: Path) -> tuple[bool, list[str]]:
     return len(errors) == 0, errors
 
 
+def build_safety_compliance_summary(
+    run_dir: Path,
+    state: RunState,
+    profile: dict[str, Any],
+    inventory: dict[str, Any],
+    env_safe: dict[str, Any],
+    summary: dict[str, Any],
+    mon_selftest: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Assemble structured Safety Compliance Summary for results.json, summary.csv, and report.html."""
+    pol = profile.get("safety_policies") or {}
+    params = (profile.get("tests") or {}).get("parameters") or {}
+    rcfg = state.run_config or {}
+    scope = str(profile.get("inspection_scope") or "controlled_performance")
+    scope_lbl = PROFILE_SCOPE_LABELS.get(scope, scope)
+
+    tel_sum = read_json(run_dir / "evidence" / "safety_telemetry_summary.json", {}) or {}
+    wb_data = state.storage_write_budget or read_json(run_dir / "evidence" / "storage_write_budget.json", {}) or {}
+    if not (wb_data.get("targets")):
+        wb_preview = resolve_target_write_budget(profile, rcfg, inventory)
+    else:
+        wb_preview = None
+
+    # Peak temperatures across live telemetry summary and test metrics
+    max_temps: dict[str, float] = dict(tel_sum.get("max_observed_temps_c") or {})
+    power_samples: list[dict[str, Any]] = list(tel_sum.get("observed_power_watts") or [])
+    durations_cmp: list[dict[str, Any]] = []
+    intensities: dict[str, Any] = {}
+    mem_cov: dict[str, Any] = {}
+    power_provenance: list[dict[str, Any]] = []
+    total_logical_writes = 0
+
+    for tid, r in state.results.items():
+        rm = redact_obj(r.metrics or {})
+        durations_cmp.append({
+            "test_id": tid,
+            "configured_s": (r.configured_duration or {}).get("seconds"),
+            "actual_s": r.duration_s,
+            "deviation_s": r.duration_deviation_s,
+            "execution_status": r.execution_status.value,
+        })
+        if tid == "cpu_stress":
+            intensities[tid] = {
+                "stages_planned": rm.get("progressive_stages_planned") or (r.parameters or {}).get("cpu_stress_load_stages"),
+                "max_load_pct_reached": rm.get("max_load_pct_reached"),
+                "escalation_halted": bool(rm.get("escalation_halted")),
+                "escalation_halted_reason": rm.get("escalation_halted_reason"),
+            }
+        elif tid == "system_burnin":
+            intensities[tid] = {
+                "cpu_workers": rm.get("cpu_workers"),
+                "cpu_load_pct": rm.get("cpu_load_pct"),
+                "vm_total_mb": rm.get("vm_total_mb"),
+                "planned_subsystems": rm.get("planned_subsystems"),
+                "workload_coverage": rm.get("workload_coverage"),
+                "reduced_scope": rm.get("reduced_scope"),
+            }
+        elif tid in ("mem_integrity", "mem_stress") and isinstance(rm.get("memory_coverage"), dict):
+            mem_cov[tid] = rm["memory_coverage"]
+        elif tid in ("power_cooling_baseline", "power_cooling_load_check"):
+            power_provenance.append({
+                "test_id": tid,
+                "power_scope": rm.get("power_scope"),
+                "cpu_package_power_watts": rm.get("cpu_package_power_watts"),
+                "dram_power_watts": rm.get("dram_power_watts"),
+                "platform_power_watts": rm.get("platform_power_watts"),
+                "total_system_power_watts": rm.get("total_system_power_watts"),
+            })
+        if tid.startswith("storage_fio_"):
+            total_logical_writes += int(rm.get("logical_write_bytes") or 0)
+        for tentry in rm.get("temperatures") or []:
+            if isinstance(tentry, dict) and isinstance(tentry.get("temp_c"), (int, float)):
+                cat = str(tentry.get("category") or "other")
+                val = float(tentry["temp_c"])
+                if cat not in max_temps or val > max_temps[cat]:
+                    max_temps[cat] = val
+
+    # Write budget rollup
+    wb_targets = wb_data.get("targets") or {}
+    if wb_targets:
+        approved_wb_bytes = sum(int(t.get("approved_budget_bytes") or 0) for t in wb_targets.values())
+        consumed_wb_bytes = sum(int(t.get("actual_logical_write_bytes") or 0) for t in wb_targets.values())
+        remaining_wb_bytes = sum(int(t.get("remaining_budget_bytes") or 0) for t in wb_targets.values())
+    else:
+        approved_wb_bytes = wb_preview.get("approved_budget_bytes") if wb_preview else None
+        consumed_wb_bytes = total_logical_writes
+        remaining_wb_bytes = (max(0, int(approved_wb_bytes) - consumed_wb_bytes) if approved_wb_bytes is not None else 0)
+
+    aborts: list[dict[str, Any]] = []
+    if state.global_safety_abort:
+        aborts.append({
+            "test_id": state.global_safety_abort_test_id,
+            "reason": redact(state.global_safety_reason),
+        })
+    for tid, r in state.results.items():
+        if r.execution_status.value == "aborted" and tid != state.global_safety_abort_test_id:
+            aborts.append({"test_id": tid, "reason": redact(r.blocker_reason)})
+
+    hdiff = state.health_diff or {}
+    gate_rep = state.safety_gate_report or {}
+    unverified = list(dict.fromkeys([
+        *(gate_rep.get("unverified_conditions") or []),
+        *[f"health_metric:{m}" for m in (hdiff.get("unavailable_metrics") or [])],
+    ]))
+    risks = [
+        "Hardware stress testing carries residual thermal, electrical, and SSD wear risks even under bounded limits.",
+        "Userspace memory tests exclude kernel/firmware-reserved RAM and never cover 100% of physical DRAM.",
+        "Logical OS host write counters differ from physical SSD NAND writes due to write amplification and RAID geometry.",
+    ]
+    if env_safe.get("environment_type") != "bare_metal":
+        risks.append(f"Executed in non-bare-metal environment ({env_safe.get('environment_type')}); NOT hardware qualification.")
+
+    return redact_obj({
+        "selected_profile": state.profile_name,
+        "inspection_scope": scope,
+        "inspection_scope_label": scope_lbl,
+        "requires_extended_approval": bool(profile.get("requires_extended_approval", False)),
+        "extended_approval_granted": bool(rcfg.get("allow_extended_stability", False)),
+        "pre_test_safety_gate": gate_rep,
+        "approved_workload_limits": {
+            "cpu_stress_load_stages_pct": rcfg.get("cpu_stress_load_stages") or params.get("cpu_stress_load_stages") or [25, 50, 75],
+            "max_cpu_load_without_extended_approval": pol.get("max_cpu_stress_load_without_extended_approval", 75),
+            "burnin_cpu_load_pct": rcfg.get("burnin_cpu_load_pct") or params.get("burnin_cpu_load_pct") or 65,
+            "max_burnin_duration_without_extended_approval_s": pol.get("max_burnin_duration_without_extended_approval_s", 3600),
+            "default_mem_alloc_pct": rcfg.get("mem_alloc_pct") or params.get("mem_alloc_pct") or 0.50,
+            "memtester_passes_default": params.get("memtester_passes", 1),
+            "udp_bitrate": rcfg.get("udp_bitrate") or params.get("udp_bitrate") or "100M",
+            "storage_write_approval_required": bool(pol.get("require_storage_write_approval", False)),
+            "storage_write_approved": bool(rcfg.get("approve_storage_writes") or rcfg.get("storage_write_budget_gb") is not None),
+        },
+        "actual_workload_intensity": intensities,
+        "requested_vs_actual_durations": durations_cmp,
+        "max_observed_temperatures_c": max_temps,
+        "power_measurements_and_provenance": {
+            "test_snapshots": power_provenance,
+            "live_telemetry_samples_count": len(power_samples),
+        },
+        "memory_allocation_and_coverage": mem_cov,
+        "storage_write_budget": {
+            "approved_budget_bytes": approved_wb_bytes,
+            "consumed_logical_write_bytes": consumed_wb_bytes,
+            "remaining_budget_bytes": remaining_wb_bytes,
+            "targets": wb_targets,
+            "preview_policy": wb_preview,
+        },
+        "safety_warnings": list(state.safety_warnings or tel_sum.get("warnings_log") or []),
+        "safety_abort_events": aborts,
+        "mandatory_telemetry_availability": mon_selftest or {
+            "recorded": False,
+            "note": "No live worker telemetry selftest recorded.",
+        },
+        "pre_post_health_comparison": {
+            "completed": state.health_diff is not None,
+            "metric_status": hdiff.get("metric_status", {}),
+            "storage_endurance_deltas": hdiff.get("storage_endurance_deltas", {}),
+            "fan_psu_changes": hdiff.get("fan_psu_changes", []),
+            "critical_findings": hdiff.get("critical_findings", []),
+            "warnings": hdiff.get("warnings", []),
+        },
+        "unverified_safety_conditions": unverified,
+        "remaining_risks_and_limitations": risks,
+        "non_guarantee_statement": (
+            "Absence of reported hardware errors does not guarantee that hardware is undamaged; "
+            "hardware stress testing is never completely risk-free."
+        ),
+    })
+
+
 def generate_reports(
     run_dir: Path,
     state: RunState | None = None,
@@ -132,6 +301,9 @@ def generate_reports(
     summary = compute_run_summary(state, profile, env_dict=env_safe, inventory=inv_safe)
     generated_at = now_iso()
     mon_selftest = read_json(run_dir / "evidence" / "monitoring_selftest.json", None)
+    safety_compliance = build_safety_compliance_summary(
+        run_dir, state, profile, inv_safe, env_safe, summary, mon_selftest
+    )
 
     def _metric_summary(m: dict[str, Any]) -> str:
         skip_k = {"temperatures", "ports", "os_disks_health", "controllers", "virtual_disks", "physical_disks", "power_measurements"}
@@ -183,6 +355,7 @@ def generate_reports(
         "global_safety_abort_test_id": state.global_safety_abort_test_id,
         "global_safety_reason": state.global_safety_reason,
         "health_diff": state.health_diff,
+        "safety_compliance": safety_compliance,
         "tests": {k: v.to_dict() for k, v in state.results.items()},
         "engineering_assessment_rows": assessment_rows,
         "external_evidence": state.external_evidence,
@@ -204,10 +377,22 @@ def generate_reports(
             "blocker_reason", "metrics_json", "acceptance_notes",
             "hardware_model", "qualification_scope", "verification_type",
             "tool_verdict", "engineer_verdict", "safety_incident", "evidence_files",
+            "safety_scope", "workload_intensity", "logical_write_mb", "safety_warnings_count",
         ])
+        sw_count = len(safety_compliance.get("safety_warnings") or [])
+        s_scope = str(safety_compliance.get("inspection_scope") or "")
         for row, (tid, r) in zip(assessment_rows, state.results.items()):
             cd = r.configured_duration or {}
             cd_str = f"{cd.get('value')} {cd.get('unit')}" if cd else ""
+            rm = r.metrics or {}
+            lw_mb = round(float(rm.get("logical_write_bytes") or 0) / (1024 * 1024), 2) if rm.get("logical_write_bytes") else ""
+            w_int = ""
+            if rm.get("max_load_pct_reached"):
+                w_int = f"max_cpu_load={rm.get('max_load_pct_reached')}%"
+            elif rm.get("cpu_load_pct"):
+                w_int = f"burnin_cpu_load={rm.get('cpu_load_pct')}%"
+            elif (r.parameters or {}).get("udp_bitrate"):
+                w_int = f"udp={r.parameters.get('udp_bitrate')}"
             writer.writerow([
                 state.service_tag,
                 state.run_id,
@@ -234,6 +419,10 @@ def generate_reports(
                 row["engineer_verdict"],
                 row["safety_incident"],
                 ";".join(r.evidence_files),
+                s_scope,
+                w_int,
+                lw_mb,
+                sw_count,
             ])
 
     # 3. report.html (standalone, autoescaped, redacted)
@@ -245,6 +434,7 @@ def generate_reports(
     html = tpl.render(
         state=state,
         summary=summary,
+        safety_compliance=safety_compliance,
         inventory=redact_obj(inv_safe),
         env=redact_obj(env_safe),
         profile=redact_obj(profile),
