@@ -418,18 +418,7 @@ class ExecutionEngine:
             res.acceptance_notes = [gate.reason]
             return
 
-        # 1. Tool dependency check
-        dep = self._check_dependencies(spec)
-        if not dep.ready:
-            res.execution_status = dep.execution_status
-            res.acceptance_status = AcceptanceStatus.NOT_EVALUATED
-            res.blocker_scope = dep.blocker_scope.value if dep.blocker_scope else BlockerScope.TEST.value
-            res.blocker_reason = dep.reason
-            res.remediation = dep.remediation
-            res.acceptance_notes = [dep.reason]
-            return
-
-        # 1b. Critical hardware conditions must not be worsened by further stress
+        # 1. Critical hardware conditions & mandatory safety gates must not be bypassed by missing tools
         if spec.risk_level in ("medium", "high"):
             if self.state.global_safety_abort:
                 res.execution_status = ExecutionStatus.BLOCKED
@@ -463,7 +452,18 @@ class ExecutionEngine:
                 res.blocker_reason = f"Blocked by critical baseline condition: {base_crit}"
                 return
 
-        # 2. Thermal / safety monitoring precheck (component-aware, fresh readings only)
+        # 2. Tool dependency check
+        dep = self._check_dependencies(spec)
+        if not dep.ready:
+            res.execution_status = dep.execution_status
+            res.acceptance_status = AcceptanceStatus.NOT_EVALUATED
+            res.blocker_scope = dep.blocker_scope.value if dep.blocker_scope else BlockerScope.TEST.value
+            res.blocker_reason = dep.reason
+            res.remediation = dep.remediation
+            res.acceptance_notes = [dep.reason]
+            return
+
+        # 3. Thermal / safety monitoring precheck (component-aware, fresh readings only)
         comps = self.safety.components_for(spec.category)
         tel = self.telemetry.latest
         mon_ok, mon_msg = self.safety.check_pre_test_monitoring(

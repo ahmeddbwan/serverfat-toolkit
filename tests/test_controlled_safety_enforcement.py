@@ -164,7 +164,7 @@ def test_three_inspection_safety_scopes_and_conservative_defaults():
     assert pre_ok.ready or "Extended" not in pre_ok.reason
 
 
-def test_mandatory_pre_test_safety_gate_blocks_unsafe_without_blocking_readonly():
+def test_mandatory_pre_test_safety_gate_blocks_unsafe_without_blocking_readonly(tmp_path):
     prof, _, _ = load_profile("dell-r760")
     inv = _bare_inv()
     inv["power_cooling"]["fans"] = [{"label": "Fan1", "status": "critical", "rpm": 0}]
@@ -180,29 +180,24 @@ def test_mandatory_pre_test_safety_gate_blocks_unsafe_without_blocking_readonly(
     assert any(b["name"] == "mandatory_monitoring" for b in gate_unmon["platform_critical_blockers"])
 
     # In ExecutionEngine, safe read-only check completes while medium/high stress blocks on critical gate
-    run_dir = Path("/tmp") / "sf-gate-unit-check"
-    import shutil
-    shutil.rmtree(run_dir, ignore_errors=True)
-    try:
-        (run_dir / "evidence" / "tests").mkdir(parents=True)
-        (run_dir / "telemetry").mkdir(parents=True)
-        st = RunState(
-            run_id="G01", service_tag="R760SAFE", system_uuid="u", hardware_fingerprint="fp",
-            profile_name="dell-r760", profile_sha256="x", created_at="2026-12-05T12:00:00+00:00",
-            updated_at="2026-12-05T12:00:00+00:00", boot_id="b",
-            selected_tests=["cpu_spec_verify", "cpu_stress"],
-            results={
-                "cpu_spec_verify": TestResult(test_id="cpu_spec_verify", name="CPU Spec", category="cpu"),
-                "cpu_stress": TestResult(test_id="cpu_stress", name="CPU Stress", category="cpu"),
-            },
-        )
-        eng = ExecutionEngine(run_dir, st, prof, inv, env_rep, REGISTRY)
-        final = eng.run()
-        assert final.results["cpu_spec_verify"].execution_status == ExecutionStatus.COMPLETED
-        assert final.results["cpu_stress"].execution_status == ExecutionStatus.BLOCKED
-        assert "pre-test safety gate" in final.results["cpu_stress"].blocker_reason.lower()
-    finally:
-        shutil.rmtree(run_dir, ignore_errors=True)
+    run_dir = tmp_path / "sf-gate-unit-check"
+    (run_dir / "evidence" / "tests").mkdir(parents=True)
+    (run_dir / "telemetry").mkdir(parents=True)
+    st = RunState(
+        run_id="G01", service_tag="R760SAFE", system_uuid="u", hardware_fingerprint="fp",
+        profile_name="dell-r760", profile_sha256="x", created_at="2026-12-05T12:00:00+00:00",
+        updated_at="2026-12-05T12:00:00+00:00", boot_id="b",
+        selected_tests=["cpu_spec_verify", "cpu_stress"],
+        results={
+            "cpu_spec_verify": TestResult(test_id="cpu_spec_verify", name="CPU Spec", category="cpu"),
+            "cpu_stress": TestResult(test_id="cpu_stress", name="CPU Stress", category="cpu"),
+        },
+    )
+    eng = ExecutionEngine(run_dir, st, prof, inv, env_rep, REGISTRY)
+    final = eng.run()
+    assert final.results["cpu_spec_verify"].execution_status == ExecutionStatus.COMPLETED
+    assert final.results["cpu_stress"].execution_status == ExecutionStatus.BLOCKED
+    assert "pre-test safety gate" in final.results["cpu_stress"].blocker_reason.lower()
 
 
 def test_progressive_cpu_stress_stages_and_halt_on_warning(tmp_path, monkeypatch):
