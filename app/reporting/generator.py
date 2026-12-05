@@ -71,15 +71,48 @@ def generate_reports(
     }
     env_safe = {"environment_type": "unknown", "virtualization": "unknown", "limitations": [], "tools": {}, **(env_dict or {})}
 
-    summary = compute_run_summary(state, profile, env_dict=env_safe)
+    summary = compute_run_summary(state, profile, env_dict=env_safe, inventory=inv_safe)
     generated_at = now_iso()
     mon_selftest = read_json(run_dir / "evidence" / "monitoring_selftest.json", None)
+
+    def _metric_summary(m: dict[str, Any]) -> str:
+        skip_k = {"temperatures", "ports", "os_disks_health", "controllers", "virtual_disks", "physical_disks", "power_measurements"}
+        return "; ".join(f"{k}={v}" for k, v in m.items() if k not in skip_k and not isinstance(v, (list, dict)))[:240]
+
+    sys_id = inv_safe.get("system_identity") or {}
+    hw_model = f"{sys_id.get('manufacturer') or 'Unknown'} {sys_id.get('model') or ''}".strip()
+    thresholds_map = profile.get("acceptance_thresholds") or {}
+    assessment_rows: list[dict[str, Any]] = []
+    for tid, r in state.results.items():
+        crit_note = thresholds_map.get(tid) or ("; ".join(r.acceptance_notes) if r.acceptance_notes else "Functional/profile rule")
+        assessment_rows.append({
+            "service_tag": state.service_tag,
+            "run_id": state.run_id,
+            "hardware_model": hw_model,
+            "qualification_scope": summary.get("qualification_scope"),
+            "test_id": tid,
+            "name": r.name,
+            "category": r.category,
+            "target": r.hardware_target,
+            "verification_type": (summary.get("verification_types") or {}).get(tid),
+            "acceptance_criterion": crit_note,
+            "actual_measurements": _metric_summary(redact_obj(r.metrics)),
+            "configured_duration_s": (r.configured_duration or {}).get("seconds"),
+            "actual_duration_s": r.duration_s,
+            "execution_status": r.execution_status.value,
+            "tool_verdict": r.acceptance_status.value,
+            "engineer_verdict": (state.human_approval or {}).get("status", "PENDING_HUMAN_REVIEW"),
+            "safety_incident": r.execution_status.value == "aborted" or r.blocker_scope == "safety_abort",
+            "evidence_files": list(r.evidence_files),
+            "findings": redact(r.blocker_reason or "; ".join(r.acceptance_notes)),
+        })
 
     # 1. results.json
     results_payload = {
         "generated_at": generated_at,
         "run_id": state.run_id,
         "service_tag": state.service_tag,
+        "hardware_model": hw_model,
         "profile_name": state.profile_name,
         "profile_modified": state.profile_modified,
         "profile_modifications": state.profile_modifications,
@@ -89,9 +122,11 @@ def generate_reports(
         "summary": summary,
         "monitoring_selftest": mon_selftest,
         "global_safety_abort": state.global_safety_abort,
+        "global_safety_abort_test_id": state.global_safety_abort_test_id,
         "global_safety_reason": state.global_safety_reason,
         "health_diff": state.health_diff,
         "tests": {k: v.to_dict() for k, v in state.results.items()},
+        "engineering_assessment_rows": assessment_rows,
         "external_evidence": state.external_evidence,
         "human_approval": state.human_approval,
         "integrity_note": "SHA256SUMS provides SHA-256 file integrity checksums (not cryptographic digital signatures).",
@@ -99,7 +134,7 @@ def generate_reports(
     results_json_path = run_dir / "results.json"
     write_json(results_json_path, results_payload)
 
-    # 2. summary.csv
+    # 2. summary.csv (preserving existing columns cleanly while adding structured assessment fields)
     csv_path = run_dir / "summary.csv"
     with open(csv_path, "w", newline="", encoding="utf-8") as cf:
         writer = csv.writer(cf)
@@ -109,8 +144,10 @@ def generate_reports(
             "configured_duration", "configured_duration_s", "duration_s", "duration_deviation_s",
             "started_at", "ended_at", "exit_code",
             "blocker_reason", "metrics_json", "acceptance_notes",
+            "hardware_model", "qualification_scope", "verification_type",
+            "tool_verdict", "engineer_verdict", "safety_incident", "evidence_files",
         ])
-        for tid, r in state.results.items():
+        for row, (tid, r) in zip(assessment_rows, state.results.items()):
             cd = r.configured_duration or {}
             cd_str = f"{cd.get('value')} {cd.get('unit')}" if cd else ""
             writer.writerow([
@@ -132,6 +169,13 @@ def generate_reports(
                 redact(r.blocker_reason),
                 json.dumps(redact_obj(r.metrics), sort_keys=True),
                 redact("; ".join(r.acceptance_notes)),
+                row["hardware_model"],
+                row["qualification_scope"],
+                row["verification_type"] or "",
+                row["tool_verdict"],
+                row["engineer_verdict"],
+                row["safety_incident"],
+                ";".join(r.evidence_files),
             ])
 
     # 3. report.html (standalone, autoescaped, redacted)

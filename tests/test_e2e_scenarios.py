@@ -159,6 +159,8 @@ def test_scenario_h_critical_hardware_error_aborts_stress_safely(tmp_path, monke
     final = eng.run()
     assert final.global_safety_abort is True
     assert final.results["stress_1"].execution_status == ExecutionStatus.ABORTED
-    assert final.results["stress_2"].execution_status == ExecutionStatus.ABORTED
+    assert final.results["stress_1"].acceptance_status == AcceptanceStatus.FAIL
+    assert final.results["stress_2"].execution_status == ExecutionStatus.NOT_EXECUTED
+    assert final.results["stress_2"].acceptance_status == AcceptanceStatus.NOT_EVALUATED
     assert "Uncorrectable ECC" in (run_dir / "report.html").read_text()
 

@@ -68,6 +68,10 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
+        "infrastructure_dependent_acceptance": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "parameters": {
           "type": "object",
           "additionalProperties": true
@@ -108,6 +112,9 @@
         "throttle_sustained_samples": { "type": "integer", "minimum": 2, "maximum": 60 },
         "min_available_memory_abort_mb": { "type": ["number", "null"], "minimum": 256 },
         "max_swap_out_pages_per_sample": { "type": "integer", "minimum": 100 },
+        "max_swap_out_extreme_pages": { "type": "integer", "minimum": 1000 },
+        "max_swap_out_pages_per_s": { "type": "number", "minimum": 10 },
+        "swap_sustained_samples": { "type": "integer", "minimum": 1, "maximum": 10 },
         "max_memory_psi_full_avg10": { "type": "number", "minimum": 1, "maximum": 100 },
         "software_validation_max_duration_s": { "type": "integer", "minimum": 5, "maximum": 300 },
         "max_new_uncorrectable_ecc": { "type": "integer", "minimum": 0 },

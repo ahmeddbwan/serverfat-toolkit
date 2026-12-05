@@ -459,13 +459,18 @@ def parse_ip_addr_json(json_text: str) -> list[dict[str, Any]]:
                 "local": ai.get("local"),
                 "prefixlen": ai.get("prefixlen"),
             })
+        op_raw = iface.get("operstate")
+        flags = iface.get("flags", [])
         out.append({
             "ifname": iface.get("ifname"),
-            "operstate": iface.get("operstate"),
+            "operstate": str(op_raw or "unknown").lower(),
+            "operstate_raw": op_raw,
+            "admin_state": "up" if "UP" in flags else "down",
+            "lower_up": "LOWER_UP" in flags,
             "mtu": iface.get("mtu"),
             "mac": iface.get("address"),
             "link_type": iface.get("link_type"),
-            "flags": iface.get("flags", []),
+            "flags": flags,
             "addrs": addrs,
         })
     return out
@@ -691,6 +696,38 @@ def collapse_backspaces(text: str) -> str:
     return "\n".join(out_lines)
 
 
+def _parse_stress_ng_duration(text: str) -> tuple[float | None, str | None]:
+    """Parse stress-ng completion duration across single ('10.00s') and compound ('15 mins, 0.01 secs') formats."""
+    m = re.search(r"run completed in\s+([^\n]+)", text, re.I)
+    if not m:
+        return None, None
+    raw = m.group(1).strip()
+    unit_map = {
+        "d": 86400.0, "day": 86400.0, "days": 86400.0,
+        "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "hour": 3600.0, "hours": 3600.0,
+        "m": 60.0, "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
+        "s": 1.0, "sec": 1.0, "secs": 1.0, "second": 1.0, "seconds": 1.0,
+    }
+    total = 0.0
+    matched = False
+    for num_s, unit in re.findall(
+        r"(\d+(?:\.\d+)?)\s*(days?|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s|d)\b",
+        raw, re.I,
+    ):
+        mult = unit_map.get(unit.lower())
+        if mult is not None:
+            total += float(num_s) * mult
+            matched = True
+    return (round(total, 2), raw) if matched else (None, raw)
+
+
+def _extract_stress_ng_count(text: str, label: str) -> int | None:
+    """Extract numeric count for stress-ng summary counters like 'skipped: 0' or 'passed: 8: cpu (8)'."""
+    pat = rf"(?mi)(?:^|\b){re.escape(label)}\s*:\s*(\d+)"
+    vals = [int(v) for v in re.findall(pat, text)]
+    return sum(vals) if vals else None
+
+
 def parse_stress_ng(text: str) -> dict[str, Any]:
     bogo_ops = None
     bogo_ops_s = None
@@ -706,17 +743,31 @@ def parse_stress_ng(text: str) -> dict[str, Any]:
     low = text.lower()
     successful = "successful run completed" in low and "unsuccessful run" not in low
     fail_lines = re.findall(r"stress-ng:\s*(?:fail|error)\b[^\n]*", text, re.I)
-    m_rt = re.search(r"run completed in ([0-9.]+)s", text)
-    skipped = len(re.findall(r"(?i)\bskipped\b", text))
+    run_time_s, run_time_raw = _parse_stress_ng_duration(text)
+    skipped = _extract_stress_ng_count(text, "skipped")
+    passed = _extract_stress_ng_count(text, "passed")
+    failed = _extract_stress_ng_count(text, "failed")
+    untrustworthy = _extract_stress_ng_count(text, "metrics untrustworthy")
+    completed_clean = (
+        successful
+        and not fail_lines
+        and (failed or 0) == 0
+        and (skipped or 0) == 0
+        and (untrustworthy or 0) == 0
+    )
     return {
         "bogo_ops": bogo_ops,
         "bogo_ops_per_s": bogo_ops_s,
         "successful_run_marker": successful,
-        "completed_clean": successful and not fail_lines,
+        "completed_clean": completed_clean,
         "error_mentions": len(fail_lines),
         "error_lines": fail_lines[:10],
-        "stressors_skipped": skipped,
-        "run_time_s": float(m_rt.group(1)) if m_rt else None,
+        "stressors_skipped": skipped if skipped is not None else 0,
+        "stressors_passed": passed,
+        "stressors_failed": failed if failed is not None else 0,
+        "metrics_untrustworthy": untrustworthy if untrustworthy is not None else 0,
+        "run_time_s": run_time_s,
+        "run_time_raw": run_time_raw,
     }
 
 

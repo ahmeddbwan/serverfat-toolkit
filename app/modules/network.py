@@ -69,12 +69,37 @@ def _select_test_interface(inventory: dict[str, Any], run_config: dict[str, Any]
     return None, None
 
 
+def _is_port_link_up(p: dict[str, Any]) -> bool:
+    if p.get("link_up") is True:
+        return True
+    op = str(p.get("operstate") or "").strip().lower()
+    if op == "up":
+        return True
+    if p.get("carrier") is True and op != "down":
+        return True
+    if p.get("link_detected") is True and op != "down":
+        return True
+    return False
+
+
+def _port_type(p: dict[str, Any]) -> str:
+    if p.get("interface_type"):
+        return str(p["interface_type"])
+    name = str(p.get("ifname") or "")
+    if str(p.get("link_type") or "").lower() == "infiniband":
+        return "infiniband"
+    if name.startswith(("wl", "wlan")):
+        return "wireless"
+    return "ethernet" if p.get("is_physical", True) else "virtual"
+
+
 def _run_net_inventory(profile: dict[str, Any], inventory: dict[str, Any], **_: Any) -> dict[str, Any]:
     net = inventory.get("network") or {}
     ports = net.get("physical_ports") or []
     exp = profile.get("expected_hardware") or {}
     mismatches: list[str] = []
     warnings: list[str] = []
+    info_notes: list[str] = []
 
     if exp.get("expected_nic_ports") is not None and len(ports) < int(exp["expected_nic_ports"]):
         mismatches.append(f"Expected {exp['expected_nic_ports']} physical ports, detected {len(ports)}")
@@ -86,31 +111,58 @@ def _run_net_inventory(profile: dict[str, Any], inventory: dict[str, Any], **_: 
             if req_m and req_m.lower() not in models_txt:
                 warnings.append(f"Expected NIC model '{req_m}' not directly confirmed in OS port attributes")
 
-    down_ports = [p["ifname"] for p in ports if p.get("operstate") != "up"]
+    port_rows = []
+    active_ports: list[str] = []
+    down_ports: list[str] = []
+    for p in ports:
+        op_norm = str(p.get("operstate") or "unknown").lower()
+        is_up = _is_port_link_up(p)
+        itype = _port_type(p)
+        if is_up:
+            active_ports.append(str(p.get("ifname")))
+        else:
+            down_ports.append(f"{p.get('ifname')} ({itype}, state={op_norm})")
+        port_rows.append({
+            "ifname": p.get("ifname"),
+            "interface_type": itype,
+            "pci_address": p.get("pci_address"),
+            "permanent_mac": p.get("permanent_mac"),
+            "driver": p.get("driver"),
+            "firmware_version": p.get("firmware_version"),
+            "speed": p.get("speed"),
+            "duplex": p.get("duplex"),
+            "admin_state": p.get("admin_state") or ("up" if "UP" in (p.get("flags") or []) else "unknown"),
+            "operstate": op_norm,
+            "carrier": p.get("carrier"),
+            "link_up": is_up,
+            "link_detected": p.get("link_detected"),
+            "mtu": p.get("mtu"),
+            "rdma_capable": p.get("rdma_capable"),
+            "is_management": p.get("is_management"),
+            "role": "management" if p.get("is_management") else ("dedicated_test_candidate" if is_up else "unused_or_disconnected"),
+        })
+
     if down_ports:
-        warnings.append(f"Ports without link UP (cabling/switch dependent): {', '.join(down_ports)}")
+        msg = f"Unused/disconnected physical port(s) without link UP (cabling/switch dependent): {', '.join(down_ports)}"
+        if exp.get("expected_nic_ports") is not None and len(active_ports) < int(exp["expected_nic_ports"]):
+            warnings.append(msg)
+        else:
+            info_notes.append(msg)
 
     return {
         "physical_port_count": len(ports),
+        "active_port_count": len(active_ports),
+        "active_ports": active_ports,
+        "disconnected_ports": down_ports,
         "management_interfaces": net.get("management_interfaces", []),
-        "ports": [
-            {
-                "ifname": p.get("ifname"),
-                "pci_address": p.get("pci_address"),
-                "permanent_mac": p.get("permanent_mac"),
-                "driver": p.get("driver"),
-                "firmware_version": p.get("firmware_version"),
-                "speed": p.get("speed"),
-                "operstate": p.get("operstate"),
-                "mtu": p.get("mtu"),
-                "rdma_capable": p.get("rdma_capable"),
-                "is_management": p.get("is_management"),
-            }
-            for p in ports
-        ],
+        "ports": port_rows,
         "bom_mismatches": mismatches,
         "warnings": warnings,
-        "_stdout_log": f"Physical NIC ports={len(ports)} | Management={net.get('management_interfaces')}\n",
+        "info_notes": info_notes,
+        "_stdout_log": (
+            f"Physical NIC ports={len(ports)} | Active={active_ports} | "
+            f"Disconnected={down_ports} | Management={net.get('management_interfaces')}\n"
+        ),
     }
 
 
@@ -123,12 +175,14 @@ def _eval_net_inventory(res: TestResult, profile: dict[str, Any] | None = None, 
     warns = res.metrics.get("warnings") or []
     if warns:
         return AcceptanceStatus.REVIEW_REQUIRED, warns
+    info = res.metrics.get("info_notes") or []
     exp = (profile or {}).get("expected_hardware") or {}
     if exp.get("expected_nic_ports") is None and not exp.get("expected_nic_models"):
         return AcceptanceStatus.NOT_EVALUATED, [
-            "Network inventory recorded (functional discovery only); no BOM NIC expectation configured."
+            "Network inventory recorded (functional discovery only); no BOM NIC expectation configured.",
+            *info,
         ]
-    return AcceptanceStatus.PASS, ["All discovered physical network ports match configured BOM expectations."]
+    return AcceptanceStatus.PASS, ["All discovered physical network ports match configured BOM expectations.", *info]
 
 
 def _iperf_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], *_: Any) -> PreconditionResult:

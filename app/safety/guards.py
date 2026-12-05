@@ -612,23 +612,50 @@ def allocate_workers(budget_bytes: int, desired_workers: int, min_per_worker_byt
     )
 
 
-def memory_coverage_report(total_bytes: int, requested_bytes: int | None, actual_bytes: int | None,
-                           locked_bytes: int | None, tested_bytes: int | None) -> dict[str, Any]:
-    """Distinguish requested / actually allocated / locked / successfully tested / installed memory."""
+def memory_coverage_report(
+    total_bytes: int,
+    requested_bytes: int | None,
+    actual_bytes: int | None,
+    locked_bytes: int | None,
+    tested_bytes: int | None,
+    *,
+    os_visible_bytes: int | None = None,
+    available_bytes: int | None = None,
+    reserved_bytes: int | None = None,
+    approved_safe_bytes: int | None = None,
+    installed_source: str = "unknown",
+    passes_requested: int | None = None,
+    passes_completed: int | None = None,
+) -> dict[str, Any]:
+    """Distinguish installed, OS-visible, available, reserved, requested, safe-approved, locked, and tested RAM."""
     mib = 1024 * 1024
 
     def m(v: int | None) -> float | None:
         return None if v is None else round(v / mib, 1)
 
+    os_vis = int(os_visible_bytes) if os_visible_bytes is not None else int(total_bytes)
+    pct_inst = round(100.0 * tested_bytes / total_bytes, 2) if tested_bytes is not None and total_bytes else None
+    pct_os = round(100.0 * tested_bytes / os_vis, 2) if tested_bytes is not None and os_vis else None
     return {
         "installed_mib": m(total_bytes),
+        "physically_installed_mib": m(total_bytes),
+        "installed_source": installed_source,
+        "os_visible_mib": m(os_vis),
+        "available_at_start_mib": m(available_bytes),
+        "reserved_mib": m(reserved_bytes),
         "requested_mib": m(requested_bytes),
+        "approved_safe_mib": m(approved_safe_bytes),
         "actual_allocated_mib": m(actual_bytes),
         "locked_mib": m(locked_bytes),
         "tested_mib": m(tested_bytes),
-        "tested_pct_of_installed": round(100.0 * tested_bytes / total_bytes, 2) if tested_bytes is not None and total_bytes else None,
-        "note": "Userspace testing excludes kernel/firmware-reserved RAM; coverage is a lower bound of installed memory, "
-                "not complete physical RAM coverage.",
+        "passes_requested": passes_requested,
+        "passes_completed": passes_completed,
+        "tested_pct_of_installed": pct_inst,
+        "tested_pct_of_os_visible": pct_os,
+        "note": (
+            "Userspace memory tests exclude firmware/kernel-reserved RAM; "
+            "coverage is reported against both physically installed and OS-visible capacity and is never 100% physical RAM."
+        ),
     }
 
 
@@ -755,6 +782,11 @@ class SafetyMonitor:
         self._throttle_streak = 0
         self._throttle_key: Any = None
         self._prev_swapout: int | None = None
+        self._prev_swapin: int | None = None
+        self._prev_swap_ts: float | None = None
+        self._swap_pressure_streak = 0
+        self.swap_warnings: list[str] = []
+        self.last_swap_diag: dict[str, Any] = {}
         self._prev_oom: int | None = None
         self._prev_key: Any = None
         self.last_valid_telemetry: dict[str, Any] | None = None
@@ -764,6 +796,24 @@ class SafetyMonitor:
         self.max_age_s = float(self.policy.get("telemetry_max_age_s", 20.0))
 
     # ----------------------------------------------------------------- helpers
+    def begin_workload(self, telemetry: dict[str, Any] | None = None) -> None:
+        """Reset per-workload delta baselines right before launching a child workload."""
+        self._throttle_streak = 0
+        self._swap_pressure_streak = 0
+        self.swap_warnings = []
+        self.last_swap_diag = {}
+        self._prev_key = None
+        tel = telemetry if isinstance(telemetry, dict) else {}
+        so = tel.get("swap_out_pages")
+        si = tel.get("swap_in_pages")
+        oom = tel.get("oom_kill_total")
+        thr = tel.get("thermal_throttle_events")
+        self._prev_swapout = so if (isinstance(so, int) and not isinstance(so, bool)) else None
+        self._prev_swapin = si if (isinstance(si, int) and not isinstance(si, bool)) else None
+        mono = tel.get("monotonic_s")
+        self._prev_swap_ts = float(mono) if isinstance(mono, (int, float)) and not isinstance(mono, bool) else self._clock()
+        self._prev_oom = oom if (isinstance(oom, int) and not isinstance(oom, bool)) else None
+        self._prev_throttle = thr if (isinstance(thr, int) and not isinstance(thr, bool)) else None
     def _t(self, name: str) -> _Tracker:
         if name not in self._trackers:
             self._trackers[name] = _Tracker(name, self._clock())
@@ -1007,10 +1057,82 @@ class SafetyMonitor:
                 return self._abort(f"Unsafe memory pressure: only {avail_mb} MiB available (< {thr_mb:.0f} MiB safety floor)", "mem_available")
         if new_sample:
             so = tel.get("swap_out_pages")
+            si = tel.get("swap_in_pages")
+            mono_val = tel.get("monotonic_s")
+            sample_ts = float(mono_val) if isinstance(mono_val, (int, float)) and not isinstance(mono_val, bool) else now
+            psi_some = tel.get("psi_memory_some_avg10")
+            psi_full_val = tel.get("psi_memory_full_avg10")
             if isinstance(so, int) and not isinstance(so, bool):
-                if self._prev_swapout is not None and so - self._prev_swapout > int(self.policy.get("max_swap_out_pages_per_sample", 25000)):
-                    return self._abort(f"Swapping under test load ({so - self._prev_swapout} pages swapped out in one sample)", "swap")
-                self._prev_swapout = so
+                if self._prev_swapout is None:
+                    self._prev_swapout = so
+                    self._prev_swapin = si if (isinstance(si, int) and not isinstance(si, bool)) else self._prev_swapin
+                    self._prev_swap_ts = sample_ts
+                elif so < self._prev_swapout:
+                    # Counter reset: re-baseline without false abort
+                    self._prev_swapout = so
+                    self._prev_swapin = si if (isinstance(si, int) and not isinstance(si, bool)) else self._prev_swapin
+                    self._prev_swap_ts = sample_ts
+                    self._swap_pressure_streak = 0
+                    self.swap_warnings.append("Kernel pswpout counter reset observed; re-baselined safely.")
+                else:
+                    delta_out = so - self._prev_swapout
+                    dt_s = max(1.0, sample_ts - (self._prev_swap_ts or sample_ts))
+                    rate_s = round(delta_out / dt_s, 1)
+                    delta_in = (si - self._prev_swapin) if (
+                        isinstance(si, int) and not isinstance(si, bool) and self._prev_swapin is not None and si >= self._prev_swapin
+                    ) else 0
+                    thr_mb_eff = self.memory_abort_threshold_mb(tel.get("mem_total_mb"))
+                    avail_f = float(avail_mb) if valid_nonneg(avail_mb) else None
+                    psi_f = float(psi_full_val) if isinstance(psi_full_val, (int, float)) and math.isfinite(psi_full_val) else 0.0
+                    psi_s = float(psi_some) if isinstance(psi_some, (int, float)) and math.isfinite(psi_some) else 0.0
+                    corroborated = (
+                        (avail_f is not None and avail_f < 2.0 * thr_mb_eff)
+                        or psi_f >= 1.0
+                        or psi_s >= 10.0
+                        or delta_in >= 5000
+                    )
+                    max_sample = int(self.policy.get("max_swap_out_pages_per_sample", 25000))
+                    extreme_sample = int(self.policy.get("max_swap_out_extreme_pages", 131072))
+                    max_rate = float(self.policy.get("max_swap_out_pages_per_s", 5000.0))
+                    sustained_need = int(self.policy.get("swap_sustained_samples", 2))
+                    diag = {
+                        "prev_pswpout": self._prev_swapout, "cur_pswpout": so,
+                        "delta_swap_out_pages": delta_out, "delta_swap_in_pages": delta_in,
+                        "interval_s": round(dt_s, 2), "swap_out_pages_per_s": rate_s,
+                        "mem_available_mb": avail_f, "mem_abort_floor_mb": round(thr_mb_eff, 1),
+                        "psi_full_avg10": psi_f, "psi_some_avg10": psi_s,
+                        "corroborated_pressure": corroborated,
+                    }
+                    self.last_swap_diag = diag
+                    self._prev_swapout = so
+                    self._prev_swapin = si if (isinstance(si, int) and not isinstance(si, bool)) else self._prev_swapin
+                    self._prev_swap_ts = sample_ts
+
+                    if delta_out >= extreme_sample:
+                        return self._abort(
+                            f"Extreme swapping burst ({delta_out} pages swapped out in {dt_s:.1f}s, {rate_s} pages/s)",
+                            "swap", extra={"swap_evidence": diag},
+                        )
+                    if (delta_out > max_sample or rate_s >= max_rate) and corroborated:
+                        return self._abort(
+                            f"Swapping under corroborated memory pressure (+{delta_out} pages / {rate_s} pages/s; "
+                            f"MemAvail={avail_f} MiB, PSI full={psi_f}% some={psi_s}%)",
+                            "swap", extra={"swap_evidence": diag},
+                        )
+                    if delta_out > max_sample or rate_s >= max_rate:
+                        self._swap_pressure_streak += 1
+                        if self._swap_pressure_streak >= sustained_need:
+                            return self._abort(
+                                f"Sustained swapping across {self._swap_pressure_streak} consecutive samples "
+                                f"(last=+{delta_out} pages / {rate_s} pages/s; MemAvail={avail_f} MiB)",
+                                "swap", extra={"swap_evidence": diag},
+                            )
+                        self.swap_warnings.append(
+                            f"Transient page swap-out observed (+{delta_out} pages in {dt_s:.1f}s with "
+                            f"MemAvail={avail_f} MiB, PSI full={psi_f}%, OOM=0); monitoring for sustained pressure."
+                        )
+                    else:
+                        self._swap_pressure_streak = 0
             oom = tel.get("oom_kill_total")
             if isinstance(oom, int) and not isinstance(oom, bool):
                 if self._prev_oom is not None and oom > self._prev_oom:

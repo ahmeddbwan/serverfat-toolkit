@@ -393,6 +393,8 @@ def _run_system_burnin(
             w["metrics"] = pm
             if not pm.get("successful_run_marker"):
                 w["tool_errors"].append("stress-ng did not emit 'successful run completed'")
+            if (pm.get("stressors_failed") or 0) > 0:
+                w["tool_errors"].append(f"stress-ng failed stressors={pm.get('stressors_failed')}")
             if pm.get("error_mentions"):
                 w["tool_errors"].extend(pm.get("error_lines") or ["stress-ng reported errors"])
         elif name == "storage":

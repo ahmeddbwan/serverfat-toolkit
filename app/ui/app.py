@@ -466,7 +466,7 @@ class ServerFATApp(App):
         env_lbl = self.env_report.environment_type if self.env_report else "unknown"
         eclass = getattr(self.env_report, "execution_class", "unknown") if self.env_report else "unknown"
         scope_tag = {
-            "bare_metal_supported": "BARE-METAL QUAL",
+            "bare_metal_supported": "BARE-METAL",
             "virtual_software_validation": "VM SW VALIDATION ONLY",
             "container_unsupported": "UNSUPPORTED (CONTAINER)",
             "bare_metal_unsupported": "UNSUPPORTED OS/ARCH",

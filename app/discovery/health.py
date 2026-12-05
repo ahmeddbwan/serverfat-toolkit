@@ -251,23 +251,50 @@ def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None
     )
 
 
-def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
-    """Compare post-test health against baseline to isolate NEW errors introduced during testing."""
-    new_ce = max(0, (post.ecc_ce_total or 0) - (baseline.ecc_ce_total or 0)) if (
-        baseline.ecc_ce_total is not None and post.ecc_ce_total is not None) else 0
-    new_ue = max(0, (post.ecc_ue_total or 0) - (baseline.ecc_ue_total or 0)) if (
-        baseline.ecc_ue_total is not None and post.ecc_ue_total is not None) else 0
-    new_mce = max(0, (post.mce_count or 0) - (baseline.mce_count or 0)) if (
-        baseline.mce_count is not None and post.mce_count is not None) else 0
-    new_throt = max(0, (post.thermal_throttle_events or 0) - (baseline.thermal_throttle_events or 0)) if (
-        baseline.thermal_throttle_events is not None and post.thermal_throttle_events is not None) else 0
+def _counter_delta(b_val: int | None, p_val: int | None) -> tuple[int | None, str]:
+    """Compute non-negative counter delta without ever converting unknown/unavailable values to zero."""
+    if b_val is None and p_val is None:
+        return None, "unavailable"
+    if b_val is None:
+        return None, "baseline_missing"
+    if p_val is None:
+        return None, "post_missing"
+    if p_val < b_val:
+        return None, "counter_reset"
+    if p_val == b_val:
+        return 0, "measured_zero"
+    return int(p_val - b_val), "measured_delta"
 
-    aer_fatal = aer_nonfatal = aer_corr = 0
-    for bdf, pcounts in post.pcie_aer_counts.items():
-        bcounts = baseline.pcie_aer_counts.get(bdf, {})
-        aer_fatal += max(0, pcounts.get("aer_dev_fatal", 0) - bcounts.get("aer_dev_fatal", 0))
-        aer_nonfatal += max(0, pcounts.get("aer_dev_nonfatal", 0) - bcounts.get("aer_dev_nonfatal", 0))
-        aer_corr += max(0, pcounts.get("aer_dev_correctable", 0) - bcounts.get("aer_dev_correctable", 0))
+
+def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
+    """Compare post-test health against baseline while preserving unknown/unavailable states accurately."""
+    metric_status: dict[str, str] = {}
+    new_ce, metric_status["ecc_ce"] = _counter_delta(baseline.ecc_ce_total, post.ecc_ce_total)
+    new_ue, metric_status["ecc_ue"] = _counter_delta(baseline.ecc_ue_total, post.ecc_ue_total)
+    new_mce, metric_status["mce"] = _counter_delta(baseline.mce_count, post.mce_count)
+    new_throt, metric_status["thermal_throttle"] = _counter_delta(
+        baseline.thermal_throttle_events, post.thermal_throttle_events
+    )
+
+    aer_fatal: int | None
+    aer_nonfatal: int | None
+    aer_corr: int | None
+    if baseline.pcie_aer_counts and post.pcie_aer_counts:
+        aer_fatal = aer_nonfatal = aer_corr = 0
+        for bdf, pcounts in post.pcie_aer_counts.items():
+            bcounts = baseline.pcie_aer_counts.get(bdf, {})
+            aer_fatal += max(0, pcounts.get("aer_dev_fatal", 0) - bcounts.get("aer_dev_fatal", 0))
+            aer_nonfatal += max(0, pcounts.get("aer_dev_nonfatal", 0) - bcounts.get("aer_dev_nonfatal", 0))
+            aer_corr += max(0, pcounts.get("aer_dev_correctable", 0) - bcounts.get("aer_dev_correctable", 0))
+        metric_status["pcie_aer"] = "measured_delta" if (aer_fatal or aer_nonfatal or aer_corr) else "measured_zero"
+    else:
+        aer_fatal = aer_nonfatal = aer_corr = None
+        if not baseline.pcie_aer_counts and not post.pcie_aer_counts:
+            metric_status["pcie_aer"] = "unavailable"
+        elif not baseline.pcie_aer_counts:
+            metric_status["pcie_aer"] = "baseline_missing"
+        else:
+            metric_status["pcie_aer"] = "post_missing"
 
     new_storage_err: list[str] = []
     for name, pinfo in post.storage_health.items():
@@ -307,7 +334,9 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
                 deltas[sk] = d
         if deltas:
             new_nic_err[ifname] = deltas
-        if bnic.get("operstate") == "up" and pnic.get("operstate") != "up":
+        b_up = str(bnic.get("operstate") or "").lower() == "up"
+        p_state = str(pnic.get("operstate") or "").lower()
+        if b_up and p_state != "up":
             link_failures.append(f"{ifname}: operstate changed up -> {pnic.get('operstate')}")
 
     # Kernel hardware error diff preserving order
@@ -318,28 +347,29 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
     for e in new_kern:
         cat = e.get("category")
         if cat == "mce" and post.mce_count is None:
-            new_mce += 1
+            new_mce = (new_mce or 0) + 1
+            metric_status["mce"] = "kernel_log_detected"
         elif cat == "pcie_aer" and not post.pcie_aer_counts:
             if "fatal" in e.get("line", "").lower():
-                aer_fatal += 1
+                aer_fatal = (aer_fatal or 0) + 1
             else:
-                aer_nonfatal += 1
+                aer_nonfatal = (aer_nonfatal or 0) + 1
+            metric_status["pcie_aer"] = "kernel_log_detected"
 
     unexpected_reboot = bool(baseline.boot_id and post.boot_id and baseline.boot_id != post.boot_id)
     hw_changed = bool(
         baseline.hardware_fingerprint and post.hardware_fingerprint
         and baseline.hardware_fingerprint != post.hardware_fingerprint
     )
-    new_sel = max(0, (post.bmc_sel_count or 0) - (baseline.bmc_sel_count or 0)) if (
-        baseline.bmc_sel_count is not None and post.bmc_sel_count is not None) else 0
+    new_sel, metric_status["bmc_sel"] = _counter_delta(baseline.bmc_sel_count, post.bmc_sel_count)
 
     crit: list[str] = []
     warns: list[str] = []
-    if new_ue > 0:
+    if (new_ue or 0) > 0:
         crit.append(f"New uncorrectable ECC errors detected: {new_ue}")
-    if new_mce > 0:
+    if (new_mce or 0) > 0:
         crit.append(f"New Machine Check Exceptions detected: {new_mce}")
-    if aer_fatal > 0:
+    if (aer_fatal or 0) > 0:
         crit.append(f"New PCIe AER fatal errors detected: {aer_fatal}")
     if new_storage_err:
         crit.extend(new_storage_err)
@@ -350,18 +380,21 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
     if hw_changed:
         crit.append("Hardware inventory fingerprint changed during test run")
 
-    if new_ce > 0:
+    if (new_ce or 0) > 0:
         warns.append(f"New correctable ECC errors: {new_ce}")
-    if aer_nonfatal > 0 or aer_corr > 0:
+    if (aer_nonfatal or 0) > 0 or (aer_corr or 0) > 0:
         warns.append(f"New PCIe AER errors: nonfatal={aer_nonfatal}, correctable={aer_corr}")
-    if new_throt > 0:
+    if (new_throt or 0) > 0:
         warns.append(f"Thermal throttling events increased by {new_throt}")
     if link_failures:
         warns.extend(link_failures)
     if new_nic_err:
         warns.append(f"Network error counter increments on: {', '.join(new_nic_err.keys())}")
-    if new_sel > 0:
+    if (new_sel or 0) > 0:
         warns.append(f"{new_sel} new BMC SEL entry/entries recorded")
+    for mk, st in metric_status.items():
+        if st == "counter_reset":
+            warns.append(f"Hardware counter reset observed for {mk}; delta could not be computed cleanly.")
 
     return HealthDiff(
         baseline_label=baseline.label,
@@ -382,6 +415,7 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
         hardware_config_changed=hw_changed,
         new_kernel_hw_errors=new_kern,
         new_bmc_sel_entries=new_sel,
+        metric_status=metric_status,
         critical_findings=crit,
         warnings=warns,
     )

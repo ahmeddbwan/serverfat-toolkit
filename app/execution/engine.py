@@ -232,10 +232,16 @@ class ExecutionEngine:
                         continue
 
                 if self.state.global_safety_abort and spec.risk_level in ("medium", "high"):
-                    res.execution_status = ExecutionStatus.ABORTED
-                    res.acceptance_status = AcceptanceStatus.FAIL
+                    who = self.state.global_safety_abort_test_id or "an earlier test"
+                    reason = (
+                        f"Not executed due to prior safety abort ({who}): "
+                        f"{self.state.global_safety_reason}"
+                    )
+                    res.execution_status = ExecutionStatus.NOT_EXECUTED
+                    res.acceptance_status = AcceptanceStatus.NOT_EVALUATED
                     res.blocker_scope = BlockerScope.SAFETY_ABORT.value
-                    res.blocker_reason = f"Skipped due to prior critical safety abort: {self.state.global_safety_reason}"
+                    res.blocker_reason = reason
+                    res.acceptance_notes = [reason]
                     self.save_state()
                     idx += 1
                     continue
@@ -504,7 +510,9 @@ class ExecutionEngine:
                 ok_pre, why_pre = plan.pre_exec_check()
                 if not ok_pre:
                     raise PreExecBlocked(why_pre)
-            ok_g, why_g = self.safety.check_live(self.telemetry.latest, requires_thermal=spec.requires_thermal_monitoring)
+            fresh_tel = self.telemetry.sample_once()
+            self.safety.begin_workload(fresh_tel)
+            ok_g, why_g = self.safety.check_live(fresh_tel, requires_thermal=spec.requires_thermal_monitoring)
             if not ok_g:
                 raise SafetyAbortError(why_g)
 
@@ -538,11 +546,12 @@ class ExecutionEngine:
                 if gr.status == "interrupted":
                     status, fail_msg = ExecutionStatus.INTERRUPTED, "Stopped by engineer."
                 elif gr.status == "timeout":
-                    status, fail_msg = ExecutionStatus.ERROR, gr.reason
+                    status, fail_msg = ExecutionStatus.TIMED_OUT, gr.reason
                 elif gr.status == "aborted":
                     status, fail_msg = ExecutionStatus.ABORTED, gr.reason
                     self.state.global_safety_abort = True
                     self.state.global_safety_reason = gr.reason
+                    self.state.global_safety_abort_test_id = spec.test_id
                     ev = self._write_abort_evidence(spec, gr.reason)
                     if ev:
                         res.evidence_files.append(ev)
@@ -576,6 +585,7 @@ class ExecutionEngine:
             fail_msg = str(exc)
             self.state.global_safety_abort = True
             self.state.global_safety_reason = fail_msg
+            self.state.global_safety_abort_test_id = spec.test_id
             stderr_path.write_text(redact(fail_msg), encoding="utf-8")
             ev = self._write_abort_evidence(spec, fail_msg)
             if ev:
@@ -609,6 +619,10 @@ class ExecutionEngine:
                     spec.cleanup(plan, self.tests_evidence_dir)
                 except Exception:
                     pass
+            if getattr(self.safety, "swap_warnings", None):
+                for sw in self.safety.swap_warnings:
+                    if sw not in res.warnings:
+                        res.warnings.append(sw)
 
         ended = now_iso()
         dur = round(time.monotonic() - t0, 2)

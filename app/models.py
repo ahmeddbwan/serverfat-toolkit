@@ -12,9 +12,11 @@ class ExecutionStatus(str, Enum):
     COMPLETED = "completed"
     BLOCKED = "blocked"
     SKIPPED = "skipped"
+    NOT_EXECUTED = "not_executed"
     INTERRUPTED = "interrupted"
     ABORTED = "aborted"
     ERROR = "error"
+    TIMED_OUT = "timed_out"
     NOT_APPLICABLE = "not_applicable"
 
 
@@ -131,10 +133,10 @@ class EnvironmentReport:
     @property
     def qualification_scope(self) -> str:
         return {
-            "bare_metal_supported": "hardware_qualification_eligible",
+            "bare_metal_supported": "bare_metal_software_validation",
             "bare_metal_unsupported": "unsupported_platform",
-            "virtual_software_validation": "software_validation_only",
-            "container_unsupported": "unsupported_platform",
+            "virtual_software_validation": "vm_software_validation",
+            "container_unsupported": "container_automated_validation",
         }[self.execution_class]
 
     def to_dict(self) -> dict[str, Any]:
@@ -366,13 +368,13 @@ class HealthDiff:
     baseline_label: str
     post_label: str
     compared_at: str
-    new_ecc_ce: int = 0
-    new_ecc_ue: int = 0
-    new_mce: int = 0
-    new_pcie_aer_fatal: int = 0
-    new_pcie_aer_nonfatal: int = 0
-    new_pcie_aer_correctable: int = 0
-    new_thermal_throttle: int = 0
+    new_ecc_ce: int | None = None
+    new_ecc_ue: int | None = None
+    new_mce: int | None = None
+    new_pcie_aer_fatal: int | None = None
+    new_pcie_aer_nonfatal: int | None = None
+    new_pcie_aer_correctable: int | None = None
+    new_thermal_throttle: int | None = None
     new_storage_errors: list[str] = field(default_factory=list)
     raid_degraded_changes: list[str] = field(default_factory=list)
     new_nic_errors: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -380,7 +382,8 @@ class HealthDiff:
     unexpected_reboot: bool = False
     hardware_config_changed: bool = False
     new_kernel_hw_errors: list[dict[str, Any]] = field(default_factory=list)
-    new_bmc_sel_entries: int = 0
+    new_bmc_sel_entries: int | None = None
+    metric_status: dict[str, str] = field(default_factory=dict)
     critical_findings: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -426,6 +429,7 @@ class RunState:
     profile_modifications: list[str] = field(default_factory=list)
     global_safety_abort: bool = False
     global_safety_reason: str = ""
+    global_safety_abort_test_id: str | None = None
     selected_tests: list[str] = field(default_factory=list)
     run_config: dict[str, Any] = field(default_factory=dict)
     results: dict[str, TestResult] = field(default_factory=dict)
@@ -460,6 +464,7 @@ class RunState:
             "profile_modifications": list(self.profile_modifications),
             "global_safety_abort": self.global_safety_abort,
             "global_safety_reason": self.global_safety_reason,
+            "global_safety_abort_test_id": self.global_safety_abort_test_id,
             "selected_tests": list(self.selected_tests),
             "run_config": dict(self.run_config),
             "results": {k: v.to_dict() for k, v in self.results.items()},

@@ -184,15 +184,44 @@ def _parse_cpu_stress(stdout: str, stderr: str, plan: CommandPlan, ev_dir: Path)
 
 def _eval_cpu_stress(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
     m = res.metrics or {}
+    if res.exit_code not in (None, 0):
+        return AcceptanceStatus.FAIL, [f"stress-ng exited with code {res.exit_code}."]
     if m.get("error_mentions"):
         return AcceptanceStatus.FAIL, [f"CPU stress reported errors: {m.get('error_lines')}"]
+    if (m.get("stressors_failed") or 0) > 0:
+        return AcceptanceStatus.FAIL, [f"CPU stress reported {m.get('stressors_failed')} failed stressor(s)."]
     if not m.get("successful_run_marker"):
         return AcceptanceStatus.FAIL, ["stress-ng did not report 'successful run completed'; result unsupported."]
+
+    notes: list[str] = []
+    if (m.get("stressors_skipped") or 0) > 0:
+        if (m.get("stressors_passed") or 0) == 0:
+            return AcceptanceStatus.FAIL, [f"CPU stress skipped all stressors (skipped={m.get('stressors_skipped')})."]
+        notes.append(f"stress-ng skipped {m.get('stressors_skipped')} stressor(s) (passed={m.get('stressors_passed')}).")
+    if (m.get("metrics_untrustworthy") or 0) > 0:
+        notes.append(f"stress-ng reported {m.get('metrics_untrustworthy')} untrustworthy metric(s).")
+
     cfg = ((res.configured_duration or {}).get("seconds")) or 0
     rt = m.get("run_time_s")
-    if cfg and (rt is None or float(rt) < 0.9 * float(cfg)):
-        return AcceptanceStatus.FAIL, [f"CPU stress ran {rt}s of {cfg}s requested (incomplete runtime)."]
-    return AcceptanceStatus.PASS, ["CPU stress completed cleanly with verification enabled and zero new errors."]
+    if cfg:
+        if rt is not None:
+            if float(rt) < 0.9 * float(cfg):
+                return AcceptanceStatus.FAIL, [f"CPU stress exited early ({rt}s of {cfg}s requested)."]
+        else:
+            # Never classify a parser extraction miss as a hardware failure when wall-clock runtime proves full run.
+            if res.duration_s < 0.9 * float(cfg):
+                return AcceptanceStatus.FAIL, [f"CPU stress ran {res.duration_s}s of {cfg}s requested and tool duration unavailable."]
+            return AcceptanceStatus.REVIEW_REQUIRED, [
+                f"stress-ng completed cleanly (wall-clock {res.duration_s:.1f}s >= 90% of {cfg}s requested), "
+                f"but tool-reported run time could not be parsed (raw={m.get('run_time_raw')!r})."
+            ] + notes
+
+    if notes:
+        return AcceptanceStatus.REVIEW_REQUIRED, notes
+    rt_txt = f"{rt}s" if rt is not None else f"{res.duration_s:.1f}s"
+    return AcceptanceStatus.PASS, [
+        f"CPU stress completed cleanly ({rt_txt}, passed={m.get('stressors_passed')}, skipped={m.get('stressors_skipped', 0)}, failed={m.get('stressors_failed', 0)})."
+    ]
 
 
 def _per_socket_precheck(profile: dict[str, Any], inventory: dict[str, Any], *_: Any) -> PreconditionResult:

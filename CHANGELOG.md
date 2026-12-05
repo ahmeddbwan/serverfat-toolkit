@@ -3,6 +3,21 @@
 All notable changes to ServerFAT are documented in this file.
 Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`). Releases before physical hardware pilot sign-off use `0.x.y` pre-release versions; `1.0.0` is reserved for post-qualification on physical target servers.
 
+## [0.9.2] - 2026-12-05 (Pre-Release)
+
+> **Qualification Status:** Verified in automated software/fault-injection tests (including anonymized bare-metal evidence replay), Textual Pilot TUI tests, and clean Ubuntu 24.04 CLI workflow verification. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING (`v1.0.0` reserved).**
+
+### Fixed & Improved (Evidence-Driven Audit `SF-022`–`SF-032`)
+- **stress-ng Compound Duration & Summary Counters (`SF-022`, `SF-023`):** `parse_stress_ng()` now parses compound hours/minutes/seconds durations (e.g. `15 mins, 0.01 secs`), zero-valued `skipped: 0` / `passed: N` / `failed: N` / `metrics untrustworthy: N` counters accurately, exit codes, and wall-clock runtime corroboration in `cpu_stress`, `mem_stress`, and `system_burnin` without classifying parser misses as hardware failures.
+- **Execution & Acceptance Classification (`SF-024`):** Added `ExecutionStatus.NOT_EXECUTED` and `ExecutionStatus.TIMED_OUT`; tests skipped after an earlier global safety abort are marked `not_executed` + `not_evaluated` (never `fail`), and `results.json` / `summary.csv` / `report.html` / `compare.py` separate confirmed hardware failures, tool/timeout failures, safety incidents, unstarted tests, blocked tests, unavailable metrics, and pending decisions.
+- **Swap Safety Detection (`SF-025`):** Added per-workload `SafetyMonitor.begin_workload()`, `swap_in_pages` + `psi_memory_some_avg10` collection, counter-reset handling, and corroborated/sustained swap pressure evaluation preserving conservative safety protection without false aborts on transient cold-page reclamation; added `--vm-keep` to `mem_stress`.
+- **Unknown Health Metric Preservation (`SF-026`):** `diff_health()` preserves `None` (`unavailable` / `baseline_missing` / `post_missing` / `counter_reset` / `kernel_log_detected`) instead of converting unavailable ECC/MCE/AER/throttle/BMC SEL counters into `0`.
+- **Hardware-Specific Dependency Applicability (`SF-027`):** `storage_health_check` only flags missing `PERCCLI2` when compatible RAID controllers are detected or expected by the profile (while keeping `PERCCLI2` mandatory on Dell PowerEdge R760 / PERC H965i).
+- **Network Link-State Normalization (`SF-028`):** Normalized case-insensitive `operstate`, `admin_state`, sysfs `carrier`, `ethtool` `link_detected`, and interface type (`ethernet` / `wireless` / `infiniband` / `virtual`) across discovery, health diff, and reporting.
+- **Memory Duration Estimation & Coverage Accounting (`SF-029`, `SF-030`):** Calibrated `memtester_estimate()` (`60–480 s/GiB/pass`, STREAM bandwidth & NUMA scaling) with generous safety timeout headroom separated from duration estimates, and extended `memory_coverage_report()` to report SMBIOS installed, OS-visible, available, reserved, requested, safe-approved, allocated, locked, and tested RAM cleanly.
+- **Qualification Scope & Power Provenance (`SF-031`, `SF-032`):** Added explicit 5-tier qualification scope (`container_automated_validation`, `vm_software_validation`, `bare_metal_software_validation`, `dell_r760_hardware_qualification`, `project_hardware_acceptance`) and explicit Intel RAPL domain classification so CPU package power is never labeled as total system power.
+- **Dell R760 Profile & Engineering Export:** Added `tests.infrastructure_dependent_acceptance` to `dell-r760.yaml` and `engineering_assessment_rows` + enriched columns to `results.json` / `summary.csv`. Added `result/` to `.gitignore`.
+
 ## [0.9.1] - 2026-12-05 (Pre-Release)
 
 > **Qualification Status:** Hardened against mandatory safety, reliability, and execution-optimization audit findings (`SF-001`–`SF-004`, `SF-015`–`SF-021`) and verified in automated software/fault-injection tests, Textual Pilot TUI tests, and Ubuntu 24.04 workflow checks. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING.**

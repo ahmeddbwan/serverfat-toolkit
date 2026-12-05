@@ -66,8 +66,18 @@ def _sysfs_nic_details(ifname: str) -> dict[str, Any]:
                 sysfs_stats[stat_name] = int(read_text(p).strip())
             except ValueError:
                 pass
+    carrier: bool | None = None
+    c_path = base / "carrier"
+    if c_path.is_file():
+        c_raw = read_text(c_path).strip()
+        if c_raw in ("0", "1"):
+            carrier = (c_raw == "1")
+    is_wireless = (base / "wireless").exists() or (base / "phy80211").exists() or ifname.startswith(("wl", "wlan"))
+    iface_type = "wireless" if is_wireless else ("ethernet" if is_physical else "virtual")
     return {
         "is_physical": is_physical,
+        "interface_type": iface_type,
+        "carrier": carrier,
         "pci_address": pci_bdf,
         "numa_node": numa_node,
         "sriov_totalvfs": sriov_totalvfs,
@@ -90,6 +100,28 @@ def _discover_boot_devices() -> list[str]:
         if parts and parts[0].startswith("/dev/"):
             boot_devs.add(parts[0])
     return sorted(boot_devs)
+
+
+def _detect_raid_controllers(pci_devs: list[dict[str, Any]], os_disks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect compatible Dell PERC / MegaRAID / hardware RAID controllers from PCIe and disk metadata."""
+    markers = ("perc", "megaraid", "lsi", "broadcom", "avago", "smart array", "adaptec")
+    found: list[dict[str, Any]] = []
+    seen_bdf: set[str] = set()
+    for d in pci_devs:
+        cls = str(d.get("class") or "").lower()
+        txt = f"{d.get('class') or ''} {d.get('name') or ''} {d.get('vendor') or ''} {d.get('device') or ''}".lower()
+        is_raid_cls = "raid bus controller" in cls or "raid controller" in cls
+        if is_raid_cls or ("sas" in cls and any(m in txt for m in markers)) or any(m in txt for m in ("perc ", "megaraid")):
+            bdf = str(d.get("bdf") or d.get("name") or "")
+            if bdf and bdf not in seen_bdf:
+                seen_bdf.add(bdf)
+                found.append({"bdf": bdf, "name": d.get("name") or cls, "vendor": d.get("vendor")})
+    if not found:
+        for d in os_disks:
+            ident = f"{d.get('vendor') or ''} {d.get('model') or ''}".lower()
+            if any(m in ident for m in markers):
+                found.append({"device": d.get("path") or d.get("name"), "name": ident.strip()})
+    return found
 
 
 def compute_hardware_fingerprint(inv: dict[str, Any]) -> str:
@@ -227,6 +259,10 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
     )
     system_disks = prot.disks
 
+    # 6. PCIe (parse before storage assembly so HW RAID controller applicability is accurate)
+    _save_raw(evidence_dir, "lspci_vvv.txt", lspci_res.stdout)
+    pci_devs = parse_lspci_vvv(lspci_res.stdout) if lspci_res.ok else []
+
     perc = collect_perccli()
     if perc.get("available"):
         for k, txt in perc.get("raw", {}).items():
@@ -241,8 +277,11 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
             except ValueError:
                 pass
 
+    raid_ctrls = _detect_raid_controllers(pci_devs, os_disks)
     storage_info = {
         "controllers": perc.get("controllers", []),
+        "raid_controllers_detected": raid_ctrls,
+        "perccli_applicable": bool(raid_ctrls or perc.get("controllers") or perc.get("virtual_disks")),
         "perccli_available": perc.get("available", False),
         "perccli_binary": perc.get("binary"),
         "virtual_disks": perc.get("virtual_disks", []),
@@ -273,15 +312,25 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
             et = parse_ethtool(e_info.stdout, e_drv.stdout, e_perm.stdout, e_stat.stdout, e_mod.stdout)
             _save_raw(evidence_dir, f"ethtool_{safe_name(ifname)}.txt",
                       e_info.stdout + "\n" + e_drv.stdout + "\n" + e_perm.stdout)
+        op_norm = str(iface.get("operstate") or "unknown").lower()
+        link_det = et.get("link_detected")
+        carrier = sys_net.get("carrier")
+        link_up = bool(op_norm == "up" or carrier is True or (link_det is True and op_norm != "down"))
+        iface_type = sys_net["interface_type"]
+        if str(iface.get("link_type") or "").lower() == "infiniband":
+            iface_type = "infiniband"
         return {
             **iface,
             **sys_net,
+            "operstate": op_norm,
+            "interface_type": iface_type,
+            "link_up": link_up,
             "driver": et.get("driver"),
             "firmware_version": et.get("firmware_version"),
             "speed": et.get("speed"),
             "speed_mbps": et.get("speed_mbps"),
             "duplex": et.get("duplex"),
-            "link_detected": et.get("link_detected"),
+            "link_detected": link_det,
             "supported_modes": et.get("supported_modes", []),
             "permanent_mac": et.get("permanent_mac") or iface.get("mac"),
             "transceiver": et.get("transceiver", {}),
@@ -304,9 +353,6 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
         "management_interfaces": sorted(mgmt_ifaces),
     }
 
-    # 6. PCIe
-    _save_raw(evidence_dir, "lspci_vvv.txt", lspci_res.stdout)
-    pci_devs = parse_lspci_vvv(lspci_res.stdout) if lspci_res.ok else []
     pcie_info = {
         "devices": pci_devs,
         "pcie_devices": [d for d in pci_devs if d.get("is_pcie")],

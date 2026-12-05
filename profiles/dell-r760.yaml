@@ -71,6 +71,16 @@ tests:
     - assist_nic_failover
     - assist_raid_failover
     - assist_bmc_remote_mgmt
+  # Tests requiring external infrastructure/targets that do not block independent tests,
+  # but whose completed evidence is required before project hardware acceptance can succeed.
+  infrastructure_dependent_acceptance:
+    - storage_fio_seq_read
+    - storage_fio_seq_write
+    - storage_fio_rand_read
+    - storage_fio_verify
+    - net_tcp_throughput
+    - net_bidir_throughput
+    - net_multiport_simultaneous
   parameters:
     cpu_bench_duration_s: 60
     cpu_stress_duration_s: 3600

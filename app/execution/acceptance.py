@@ -36,7 +36,7 @@ def evaluate_test_acceptance(
     """
     notes: list[str] = []
 
-    if result.execution_status in (ExecutionStatus.ABORTED, ExecutionStatus.ERROR):
+    if result.execution_status in (ExecutionStatus.ABORTED, ExecutionStatus.ERROR, ExecutionStatus.TIMED_OUT):
         notes.append(f"Execution ended as {result.execution_status.value}: {result.blocker_reason or 'see logs'}")
         return AcceptanceStatus.FAIL, notes
 
@@ -49,17 +49,17 @@ def evaluate_test_acceptance(
         notes.append(f"Tool exited with non-zero exit code {result.exit_code}.")
         return AcceptanceStatus.FAIL, notes
 
-    # Check post-test hardware error deltas if available
+    # Check post-test hardware error deltas if available (unknown/None stays None, never 0)
     thresholds = profile.get("acceptance_thresholds") or {}
     if health_diff:
         if thresholds.get("require_zero_new_uncorrectable_errors", True):
-            if health_diff.get("new_ecc_ue", 0) > 0:
+            if (health_diff.get("new_ecc_ue") or 0) > 0:
                 notes.append(f"New uncorrectable ECC errors detected: {health_diff['new_ecc_ue']}")
                 return AcceptanceStatus.FAIL, notes
-            if health_diff.get("new_mce", 0) > 0:
+            if (health_diff.get("new_mce") or 0) > 0:
                 notes.append(f"New Machine Check Exceptions detected: {health_diff['new_mce']}")
                 return AcceptanceStatus.FAIL, notes
-            if health_diff.get("new_pcie_aer_fatal", 0) > 0:
+            if (health_diff.get("new_pcie_aer_fatal") or 0) > 0:
                 notes.append(f"New PCIe AER fatal errors detected: {health_diff['new_pcie_aer_fatal']}")
                 return AcceptanceStatus.FAIL, notes
             if health_diff.get("new_storage_errors"):
@@ -75,8 +75,9 @@ def evaluate_test_acceptance(
                 notes.append("Hardware configuration fingerprint changed during test run.")
                 return AcceptanceStatus.FAIL, notes
         max_ce = thresholds.get("max_new_correctable_ecc_per_run")
-        if max_ce is not None and health_diff.get("new_ecc_ce", 0) > int(max_ce):
-            notes.append(f"New correctable ECC errors ({health_diff['new_ecc_ce']}) exceed threshold ({max_ce}).")
+        new_ce = health_diff.get("new_ecc_ce")
+        if max_ce is not None and new_ce is not None and int(new_ce) > int(max_ce):
+            notes.append(f"New correctable ECC errors ({new_ce}) exceed threshold ({max_ce}).")
             return AcceptanceStatus.FAIL, notes
 
     # Delegate to test-specific evaluator if defined
@@ -89,16 +90,78 @@ def evaluate_test_acceptance(
     return AcceptanceStatus.NOT_EVALUATED, notes
 
 
-def compute_run_summary(run_state: RunState, profile: dict[str, Any], env_dict: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Summarize execution coverage and acceptance without inventing an overall numeric score."""
+def determine_qualification_scope(
+    run_state: RunState,
+    profile: dict[str, Any],
+    inventory: dict[str, Any] | None = None,
+    env_dict: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Classify qualification level rigorously without conflating generic bare-metal checks with R760 acceptance."""
+    env = env_dict or {}
+    inv = inventory or {}
+    sys_id = inv.get("system_identity") or {}
+    model = str(sys_id.get("model") or "")
+    mfg = str(sys_id.get("manufacturer") or "")
+    eclass = str(env.get("execution_class") or "")
+    etype = str(env.get("environment_type") or "bare_metal")
+
+    if eclass == "container_unsupported" or etype == "container":
+        return "container_automated_validation", {"reason": "Container environment (no physical hardware validation)."}
+    if eclass == "virtual_software_validation" or etype == "vm" or run_state.run_config.get("software_validation_mode"):
+        return "vm_software_validation", {"reason": "Virtual machine software-validation mode (not bare-metal hardware qualification)."}
+    if eclass == "bare_metal_unsupported":
+        return "unsupported_platform", {"reason": "Unsupported OS/architecture for hardware qualification."}
+
+    exp = profile.get("expected_hardware") or {}
+    thresh = profile.get("acceptance_thresholds") or {}
+    is_r760_hw = "r760" in model.lower() and "dell" in mfg.lower()
+    has_bom = bool(exp.get("expected_memory_gb") is not None and exp.get("expected_nic_ports") is not None)
+    has_perf_thresh = any(
+        thresh.get(k) is not None
+        for k in ("cpu_single_core_min_eps", "cpu_multi_core_min_eps", "memory_stream_triad_min_mb_s",
+                  "storage_seq_read_min_mb_s", "network_tcp_min_gbps")
+    )
+    if is_r760_hw and profile.get("name") == "dell-r760" and has_bom and has_perf_thresh:
+        return "project_hardware_acceptance", {
+            "reason": f"Dell PowerEdge R760 hardware ({model}) with populated BOM & acceptance thresholds.",
+            "is_dell_r760": True, "has_bom": True, "has_acceptance_thresholds": True,
+        }
+    if is_r760_hw and profile.get("name") == "dell-r760":
+        return "dell_r760_hardware_qualification", {
+            "reason": f"Dell PowerEdge R760 hardware ({model}) — BOM/project acceptance thresholds remain null/pending.",
+            "is_dell_r760": True, "has_bom": has_bom, "has_acceptance_thresholds": has_perf_thresh,
+        }
+    return "bare_metal_software_validation", {
+        "reason": f"Generic bare-metal system ({mfg or 'Unknown'} {model or 'Unknown'}); NOT Dell PowerEdge R760 or project FAT qualification.",
+        "is_dell_r760": is_r760_hw, "has_bom": has_bom, "has_acceptance_thresholds": has_perf_thresh,
+    }
+
+
+def compute_run_summary(
+    run_state: RunState,
+    profile: dict[str, Any],
+    env_dict: dict[str, Any] | None = None,
+    inventory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Summarize execution coverage and acceptance while keeping failure/safety/unstarted/unavailable states distinct."""
     from app.modules import REGISTRY
-    mandatory_ids = list((profile.get("tests") or {}).get("mandatory") or [])
+    tests_cfg = profile.get("tests") or {}
+    mandatory_ids = list(tests_cfg.get("mandatory") or [])
+    infra_req_ids = list(tests_cfg.get("infrastructure_dependent_acceptance") or [])
     results = run_state.results
 
     exec_counts: dict[str, int] = {s.value: 0 for s in ExecutionStatus}
     acc_counts: dict[str, int] = {s.value: 0 for s in AcceptanceStatus}
     by_category: dict[str, dict[str, int]] = {}
     verification_types: dict[str, str] = {}
+
+    confirmed_hw_failures: list[str] = []
+    tool_exec_failures: list[str] = []
+    safety_incidents: list[str] = []
+    not_executed_after_abort: list[str] = []
+    incomplete_tests: list[str] = []
+    missing_evidence_tests: list[str] = []
+    pending_decisions: list[str] = []
 
     failed_tests: list[str] = []
     blocked_tests: list[str] = []
@@ -112,30 +175,57 @@ def compute_run_summary(run_state: RunState, profile: dict[str, Any], env_dict: 
         exec_counts[es] = exec_counts.get(es, 0) + 1
         acc_counts[ac] = acc_counts.get(ac, 0) + 1
 
-        cat = by_category.setdefault(res.category, {"total": 0, "completed": 0, "passed": 0, "failed": 0, "blocked": 0})
+        cat = by_category.setdefault(res.category, {
+            "total": 0, "completed": 0, "passed": 0, "failed": 0, "blocked": 0, "aborted": 0, "not_executed": 0,
+        })
         cat["total"] += 1
         if res.execution_status == ExecutionStatus.COMPLETED:
             cat["completed"] += 1
         if res.acceptance_status == AcceptanceStatus.PASS:
             cat["passed"] += 1
+        if res.execution_status == ExecutionStatus.ABORTED:
+            cat["aborted"] += 1
+            safety_incidents.append(f"{tid}: {res.blocker_reason or 'safety abort'}")
+        elif res.execution_status == ExecutionStatus.NOT_EXECUTED:
+            cat["not_executed"] += 1
+            not_executed_after_abort.append(tid)
+        elif res.execution_status in (ExecutionStatus.ERROR, ExecutionStatus.TIMED_OUT):
+            tool_exec_failures.append(f"{tid} ({es}): {res.blocker_reason or 'tool execution error'}")
+        elif res.acceptance_status == AcceptanceStatus.FAIL:
+            confirmed_hw_failures.append(f"{tid}: {'; '.join(res.acceptance_notes) or 'acceptance failed'}")
+
         if res.acceptance_status == AcceptanceStatus.FAIL:
             cat["failed"] += 1
             failed_tests.append(tid)
         if res.execution_status == ExecutionStatus.BLOCKED:
             cat["blocked"] += 1
             blocked_tests.append(tid)
-        if res.execution_status in (ExecutionStatus.SKIPPED, ExecutionStatus.NOT_APPLICABLE, ExecutionStatus.INTERRUPTED):
+        if res.execution_status in (
+            ExecutionStatus.SKIPPED, ExecutionStatus.NOT_APPLICABLE,
+            ExecutionStatus.INTERRUPTED, ExecutionStatus.NOT_EXECUTED,
+        ):
             skipped_tests.append(tid)
+        if res.execution_status in (ExecutionStatus.PENDING, ExecutionStatus.RUNNING, ExecutionStatus.INTERRUPTED, ExecutionStatus.NOT_EXECUTED):
+            incomplete_tests.append(tid)
         if res.acceptance_status == AcceptanceStatus.REVIEW_REQUIRED:
-            review_items.append(f"{tid}: {'; '.join(res.acceptance_notes) or 'review required'}")
+            note = "; ".join(res.acceptance_notes) or "review required"
+            review_items.append(f"{tid}: {note}")
+            pending_decisions.append(f"{tid}: {note}")
+        if res.execution_status == ExecutionStatus.COMPLETED and not res.evidence_files and REGISTRY.get(tid) and REGISTRY[tid].risk_level != "low":
+            missing_evidence_tests.append(tid)
 
     mandatory_present = [m for m in mandatory_ids if m in results]
     all_mandatory_completed = bool(mandatory_present) and all(
         results[m].execution_status == ExecutionStatus.COMPLETED for m in mandatory_ids if m in results
     ) and all(m in results for m in mandatory_ids)
 
+    infra_missing = [
+        tid for tid in infra_req_ids
+        if tid not in results or results[tid].execution_status != ExecutionStatus.COMPLETED
+    ]
+
     execution_completed = bool(results) and all(
-        r.execution_status not in (ExecutionStatus.PENDING, ExecutionStatus.RUNNING, ExecutionStatus.INTERRUPTED)
+        r.execution_status not in (ExecutionStatus.PENDING, ExecutionStatus.RUNNING, ExecutionStatus.INTERRUPTED, ExecutionStatus.NOT_EXECUTED)
         for r in results.values()
     )
 
@@ -143,19 +233,22 @@ def compute_run_summary(run_state: RunState, profile: dict[str, Any], env_dict: 
     if hdiff.get("critical_findings"):
         for f in hdiff["critical_findings"]:
             review_items.append(f"Health diff critical: {f}")
+    unavailable_health = [
+        f"{k}={v}" for k, v in (hdiff.get("metric_status") or {}).items()
+        if v in ("unavailable", "baseline_missing", "post_missing", "counter_reset")
+    ]
 
-    env_type = (env_dict or {}).get("environment_type", "bare_metal")
-    qual_scope = (env_dict or {}).get("qualification_scope") or (
-        "software_validation_only"
-        if (run_state.run_config.get("software_validation_mode") or env_type in ("vm", "container"))
-        else "hardware_qualification_eligible"
-    )
-    is_hw_eligible = qual_scope == "hardware_qualification_eligible"
+    qual_scope, qual_detail = determine_qualification_scope(run_state, profile, inventory=inventory, env_dict=env_dict)
+    is_project_qual_eligible = qual_scope in ("dell_r760_hardware_qualification", "project_hardware_acceptance")
 
     all_evaluated_passed = (
-        is_hw_eligible
+        is_project_qual_eligible
         and acc_counts.get(AcceptanceStatus.FAIL.value, 0) == 0
         and not hdiff.get("critical_findings")
+        and not safety_incidents
+        and not tool_exec_failures
+        and not not_executed_after_abort
+        and not infra_missing
         and acc_counts.get(AcceptanceStatus.PASS.value, 0) > 0
         and all_mandatory_completed
     )
@@ -165,12 +258,22 @@ def compute_run_summary(run_state: RunState, profile: dict[str, Any], env_dict: 
         "all_mandatory_completed": all_mandatory_completed,
         "all_applicable_criteria_satisfied": all_evaluated_passed,
         "qualification_scope": qual_scope,
+        "qualification_assessment": qual_detail,
         "final_engineering_approval": (run_state.human_approval or {}).get("status", "PENDING_HUMAN_REVIEW"),
         "total_tests": len(results),
         "execution_counts": exec_counts,
         "acceptance_counts": acc_counts,
         "verification_types": verification_types,
         "by_category": by_category,
+        "confirmed_hardware_failures": confirmed_hw_failures,
+        "tool_execution_failures": tool_exec_failures,
+        "safety_incidents": safety_incidents,
+        "not_executed_after_abort": not_executed_after_abort,
+        "incomplete_tests": incomplete_tests,
+        "missing_evidence_tests": missing_evidence_tests,
+        "unavailable_health_metrics": unavailable_health,
+        "pending_engineering_decisions": pending_decisions,
+        "infrastructure_acceptance_missing": infra_missing,
         "failed_tests": failed_tests,
         "blocked_tests": blocked_tests,
         "skipped_or_interrupted_tests": skipped_tests,

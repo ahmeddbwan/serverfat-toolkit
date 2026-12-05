@@ -21,9 +21,9 @@
   th { background: #f1f5f9; font-weight: 600; }
   .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; color: #fff; text-transform: uppercase; }
   .b-pass, .b-ready, .b-completed { background: var(--pass); }
-  .b-fail, .b-aborted, .b-error, .b-incompatible { background: var(--fail); }
+  .b-fail, .b-aborted, .b-error, .b-timed_out, .b-incompatible { background: var(--fail); }
   .b-review_required, .b-blocked, .b-interrupted, .b-requires_user_action, .b-missing { background: var(--warn); }
-  .b-not_evaluated, .b-skipped, .b-not_applicable, .b-optional, .b-unavailable, .b-pending { background: var(--na); }
+  .b-not_evaluated, .b-skipped, .b-not_executed, .b-not_applicable, .b-optional, .b-unavailable, .b-pending { background: var(--na); }
   .b-running { background: var(--info); }
   .banner { padding: 12px 16px; border-radius: 6px; margin-bottom: 16px; font-size: 13px; border-left: 4px solid; }
   .banner-warn { background: #fffbeb; border-color: var(--warn); color: #78350f; }
@@ -53,11 +53,16 @@
   <div>Qualification Scope: <strong>{{ summary.qualification_scope }}</strong> — NOT valid for physical bare-metal server qualification.</div>
   {% for lim in env.limitations %}<div>{{ lim }}</div>{% endfor %}
 </div>
+{% elif summary.qualification_scope not in ("dell_r760_hardware_qualification", "project_hardware_acceptance") %}
+<div class="banner banner-warn">
+  <strong>Qualification Scope: {{ summary.qualification_scope }}</strong>
+  <div>{{ (summary.qualification_assessment or {}).get("reason") or "Generic bare-metal software validation only — NOT Dell PowerEdge R760 or project FAT hardware acceptance." }}</div>
+</div>
 {% endif %}
 
 {% if state.global_safety_abort %}
 <div class="banner banner-fail">
-  <strong>CRITICAL SAFETY ABORT TRIGGERED:</strong> {{ state.global_safety_reason }}
+  <strong>CRITICAL SAFETY ABORT TRIGGERED{% if state.global_safety_abort_test_id %} ({{ state.global_safety_abort_test_id }}){% endif %}:</strong> {{ state.global_safety_reason }}
 </div>
 {% endif %}
 
@@ -66,10 +71,10 @@
     <div class="meta" style="color:#475569">Mandatory completed: {{ summary.all_mandatory_completed }}</div></div>
   <div class="card"><div>Evaluated Acceptance</div><div class="kpi">{{ "SATISFIED" if summary.all_applicable_criteria_satisfied else "REVIEW / PENDING" }}</div>
     <div class="meta" style="color:#475569">Pass={{ summary.acceptance_counts.pass }} Fail={{ summary.acceptance_counts.fail }} Review={{ summary.acceptance_counts.review_required }} NotEval={{ summary.acceptance_counts.not_evaluated }}</div></div>
-  <div class="card"><div>Health Error Diff</div><div class="kpi">{{ "CRITICAL FINDINGS" if (state.health_diff or {}).get("critical_findings") else "NO NEW CRITICAL" }}</div>
-    <div class="meta" style="color:#475569">New ECC UE={{ (state.health_diff or {}).get("new_ecc_ue", 0) }} MCE={{ (state.health_diff or {}).get("new_mce", 0) }}</div></div>
+  <div class="card"><div>Health Error Diff</div><div class="kpi">{{ "CRITICAL FINDINGS" if (state.health_diff or {}).get("critical_findings") else ("UNAVAILABLE METRICS" if summary.unavailable_health_metrics else "NO NEW CRITICAL") }}</div>
+    <div class="meta" style="color:#475569">New ECC UE={{ state.health_diff.new_ecc_ue if (state.health_diff and state.health_diff.new_ecc_ue is not none) else "Unavailable" }} MCE={{ state.health_diff.new_mce if (state.health_diff and state.health_diff.new_mce is not none) else "Unavailable" }}</div></div>
   <div class="card"><div>Final Engineering Approval</div><div class="kpi">{{ summary.final_engineering_approval }}</div>
-    <div class="meta" style="color:#475569">Human decision required before shipment</div></div>
+    <div class="meta" style="color:#475569">Scope: {{ summary.qualification_scope }} (human decision required)</div></div>
 </div>
 
 <div class="card">
@@ -139,11 +144,16 @@
     <table>
       <tr><th>New ECC CE / UE</th><td>{{ state.health_diff.new_ecc_ce if state.health_diff.new_ecc_ce is not none else "Unavailable" }} / {{ state.health_diff.new_ecc_ue if state.health_diff.new_ecc_ue is not none else "Unavailable" }}</td>
           <th>New MCE</th><td>{{ state.health_diff.new_mce if state.health_diff.new_mce is not none else "Unavailable" }}</td></tr>
-      <tr><th>New PCIe AER (Fatal/NonFatal/Corr)</th><td>{{ state.health_diff.new_pcie_aer_fatal }} / {{ state.health_diff.new_pcie_aer_nonfatal }} / {{ state.health_diff.new_pcie_aer_correctable }}</td>
-          <th>Thermal Throttle Delta</th><td>{{ state.health_diff.new_thermal_throttle }}</td></tr>
+      <tr><th>New PCIe AER (Fatal/NonFatal/Corr)</th><td>{{ state.health_diff.new_pcie_aer_fatal if state.health_diff.new_pcie_aer_fatal is not none else "Unavailable" }} / {{ state.health_diff.new_pcie_aer_nonfatal if state.health_diff.new_pcie_aer_nonfatal is not none else "Unavailable" }} / {{ state.health_diff.new_pcie_aer_correctable if state.health_diff.new_pcie_aer_correctable is not none else "Unavailable" }}</td>
+          <th>Thermal Throttle Delta</th><td>{{ state.health_diff.new_thermal_throttle if state.health_diff.new_thermal_throttle is not none else "Unavailable" }}</td></tr>
       <tr><th>Unexpected Reboot / HW Change</th><td>{{ state.health_diff.unexpected_reboot }} / {{ state.health_diff.hardware_config_changed }}</td>
-          <th>New BMC SEL Entries</th><td>{{ state.health_diff.new_bmc_sel_entries }}</td></tr>
+          <th>New BMC SEL Entries</th><td>{{ state.health_diff.new_bmc_sel_entries if state.health_diff.new_bmc_sel_entries is not none else "Unavailable" }}</td></tr>
     </table>
+    {% if state.health_diff.metric_status %}
+      <p style="font-size:12px;color:#475569"><strong>Counter Provenance:</strong>
+        {% for mk, ms in state.health_diff.metric_status.items() %}<code>{{ mk }}={{ ms }}</code> {% endfor %}
+      </p>
+    {% endif %}
     {% if state.health_diff.critical_findings %}
       <p><strong>Critical Findings:</strong> {{ state.health_diff.critical_findings | join("; ") }}</p>
     {% endif %}
@@ -174,9 +184,13 @@
     <strong>Items Requiring Engineering Review:</strong>
     <ul>{% for item in summary.review_items %}<li>{{ item }}</li>{% endfor %}</ul>
   {% endif %}
-  {% if summary.failed_tests %}<div><strong>Failed Tests:</strong> {{ summary.failed_tests | join(", ") }}</div>{% endif %}
-  {% if summary.blocked_tests %}<div><strong>Blocked Tests:</strong> {{ summary.blocked_tests | join(", ") }}</div>{% endif %}
-  {% if summary.skipped_or_interrupted_tests %}<div><strong>Skipped / Interrupted / N/A:</strong> {{ summary.skipped_or_interrupted_tests | join(", ") }}</div>{% endif %}
+  {% if summary.confirmed_hardware_failures %}<div><strong>Confirmed Hardware / Criteria Failures:</strong> {{ summary.confirmed_hardware_failures | join("; ") }}</div>{% endif %}
+  {% if summary.tool_execution_failures %}<div><strong>Tool Execution / Timeout Failures:</strong> {{ summary.tool_execution_failures | join("; ") }}</div>{% endif %}
+  {% if summary.safety_incidents %}<div><strong>Safety Abort Incidents:</strong> {{ summary.safety_incidents | join("; ") }}</div>{% endif %}
+  {% if summary.not_executed_after_abort %}<div><strong>Not Executed After Safety Abort (Not Evaluated):</strong> {{ summary.not_executed_after_abort | join(", ") }}</div>{% endif %}
+  {% if summary.blocked_tests %}<div><strong>Blocked by Prerequisites:</strong> {{ summary.blocked_tests | join(", ") }}</div>{% endif %}
+  {% if summary.skipped_or_interrupted_tests %}<div><strong>Skipped / Interrupted / Not Executed / N/A:</strong> {{ summary.skipped_or_interrupted_tests | join(", ") }}</div>{% endif %}
+  {% if summary.unavailable_health_metrics %}<div><strong>Unavailable Health Monitoring Metrics:</strong> {{ summary.unavailable_health_metrics | join(", ") }}</div>{% endif %}
   {% if state.external_evidence %}
     <br><strong>Attached External Evidence (TSR / HW CSV / SCP):</strong>
     <ul>{% for ex in state.external_evidence %}<li>[{{ ex.kind }}] {{ ex.original_name }} (SHA-256: <code>{{ ex.sha256[:16] }}...</code>)</li>{% endfor %}</ul>

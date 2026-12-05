@@ -17,18 +17,36 @@ _FIO_PRESETS = (("30s", 30, "seconds"), ("1m", 1, "minutes"), ("5m", 5, "minutes
 _FIO_SUSTAINED_PRESETS = (("3m", 3, "minutes"), ("15m", 15, "minutes"), ("1h", 1, "hours"), ("4h", 4, "hours"))
 
 
+def _perccli_applicable(profile: dict[str, Any] | None, inventory: dict[str, Any]) -> bool:
+    """Return True only when hardware/profile actually indicates a Dell PERC / MegaRAID controller."""
+    storage = inventory.get("storage") or {}
+    if storage.get("perccli_applicable") is True:
+        return True
+    if storage.get("raid_controllers_detected") or storage.get("controllers") or storage.get("virtual_disks"):
+        return True
+    markers = ("perc", "megaraid", "lsi", "broadcom", "avago", "smart array", "adaptec")
+    for d in storage.get("os_disks") or []:
+        ident = f"{d.get('vendor') or ''} {d.get('model') or ''}".lower()
+        if any(m in ident for m in markers):
+            return True
+    exp_ctrl = str(((profile or {}).get("expected_hardware") or {}).get("storage_controller") or "").lower()
+    return any(m in exp_ctrl for m in (*markers, "raid"))
+
+
 def _run_storage_health(profile: dict[str, Any], inventory: dict[str, Any], evidence_dir: Path, **_: Any) -> dict[str, Any]:
     storage = inventory.get("storage") or {}
-    perc = collect_perccli() if which("perccli2") or which("perccli64") or which("perccli") else {
+    raid_applicable = _perccli_applicable(profile, inventory)
+    has_perc_bin = bool(which("perccli2") or which("perccli64") or which("perccli"))
+    perc = collect_perccli() if (raid_applicable or has_perc_bin) else {
         "available": False, "controllers": [], "virtual_disks": [], "physical_disks": []
     }
     disks_health: list[dict[str, Any]] = []
     issues: list[str] = []
     limitations: list[str] = []
 
-    if not perc.get("available"):
+    if raid_applicable and not perc.get("available"):
         limitations.append(
-            "PERCCLI2/PERCCLI unavailable: OS-visible virtual disks do not expose individual RAID physical drives."
+            "PERCCLI2/PERCCLI unavailable for detected RAID controller: OS-visible virtual disks do not expose individual RAID physical drives."
         )
 
     for d in storage.get("os_disks") or []:
@@ -58,12 +76,13 @@ def _run_storage_health(profile: dict[str, Any], inventory: dict[str, Any], evid
             issues.append(f"RAID Physical Disk {pd.get('eid_slt')} state={pd.get('state')} smart={pd.get('smart_alert')}")
 
     log_lines = [
-        f"Controllers={len(perc.get('controllers', []))} VDs={len(perc.get('virtual_disks', []))} "
+        f"RAID_Applicable={raid_applicable} Controllers={len(perc.get('controllers', []))} VDs={len(perc.get('virtual_disks', []))} "
         f"PDs={len(perc.get('physical_disks', []))} OS_Disks={len(disks_health)}",
         *[f"ISSUE: {i}" for i in issues],
         *[f"NOTE: {l}" for l in limitations],
     ]
     return {
+        "perccli_applicable": raid_applicable,
         "perccli_available": bool(perc.get("available")),
         "controllers": perc.get("controllers", []),
         "virtual_disks": perc.get("virtual_disks", []),

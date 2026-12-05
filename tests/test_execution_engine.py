@@ -81,7 +81,7 @@ def test_timeout_kills_child_process_group(tmp_path):
     eng = ExecutionEngine(tmp_path, state, prof, {"network": {}, "storage": {}}, env_rep, reg)
     final = eng.run()
 
-    assert final.results["slow_test"].execution_status == ExecutionStatus.ERROR
+    assert final.results["slow_test"].execution_status == ExecutionStatus.TIMED_OUT
     assert "timed out" in final.results["slow_test"].blocker_reason.lower()
     assert final.results["slow_test"].acceptance_status == AcceptanceStatus.FAIL
 

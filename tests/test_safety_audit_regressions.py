@@ -254,7 +254,7 @@ def test_sf016_memory_workloads_require_thermal_and_vm_container_gating(tmp_path
     assert eff["cpu_stress_duration_s"] <= 900
     assert eff["mem_alloc_pct"] <= 0.25
     summary = compute_run_summary(state, prof, env.to_dict())
-    assert summary["qualification_scope"] == "software_validation_only"
+    assert summary["qualification_scope"] == "vm_software_validation"
     assert summary["all_applicable_criteria_satisfied"] is False
 
     # Container blocks hardware stress unconditionally

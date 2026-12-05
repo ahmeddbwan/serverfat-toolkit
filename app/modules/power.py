@@ -17,30 +17,143 @@ from app.util import capture, read_text, terminate_process_group, which
 _POWER_LOAD_PRESETS = (("15s", 15, "seconds"), ("1m", 1, "minutes"), ("5m", 5, "minutes"), ("15m", 15, "minutes"))
 
 
-def _read_rapl_uj() -> int | None:
-    p = Path("/sys/class/powercap/intel-rapl:0/energy_uj")
-    if p.is_file():
+def _read_rapl_domains_uj() -> dict[str, tuple[str, int, int | None]]:
+    """Read Intel RAPL energy domains with explicit scope classification (never equated to total server power)."""
+    domains: dict[str, tuple[str, int, int | None]] = {}
+    root = Path("/sys/class/powercap")
+    if not root.is_dir():
+        return domains
+    for p in sorted(root.glob("intel-rapl:*")):
+        ef = p / "energy_uj"
+        if not ef.is_file():
+            continue
+        name = read_text(p / "name", p.name).strip()
+        lname = name.lower()
+        if lname.startswith("package"):
+            scope = "cpu_package_power"
+        elif lname == "core":
+            scope = "cpu_core_power"
+        elif lname in ("dram", "memory"):
+            scope = "dram_power"
+        elif lname == "psys":
+            scope = "platform_power"
+        else:
+            scope = "cpu_uncore_or_other_rapl"
         try:
-            return int(read_text(p).strip())
+            uj = int(read_text(ef).strip())
         except ValueError:
-            return None
-    return None
+            continue
+        mx = None
+        if (p / "max_energy_range_uj").is_file():
+            try:
+                mx = int(read_text(p / "max_energy_range_uj").strip())
+            except ValueError:
+                pass
+        domains[f"{p.name}:{name}"] = (scope, uj, mx)
+    return domains
 
 
-def _measure_power_watts(sample_s: float = 2.0) -> float | None:
-    e0 = _read_rapl_uj()
-    if e0 is not None:
+def _measure_power_provenance(sample_s: float = 1.5, inventory: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Collect power measurements with explicit scope/source provenance.
+
+    Never labels Intel RAPL CPU package power as total system power.
+    """
+    measurements: list[dict[str, Any]] = []
+    d0 = _read_rapl_domains_uj()
+    if d0:
         time.sleep(sample_s)
-        e1 = _read_rapl_uj()
-        if e1 is not None and e1 >= e0:
-            return round((e1 - e0) / (sample_s * 1_000_000.0), 1)
-    if which("ipmitool"):
+        d1 = _read_rapl_domains_uj()
+        pkg_total = 0.0
+        has_pkg = False
+        dram_total = 0.0
+        has_dram = False
+        plat_w = None
+        for key, (scope, e0, mx) in d0.items():
+            if key not in d1:
+                continue
+            _, e1, _ = d1[key]
+            diff = (e1 - e0) if e1 >= e0 else ((mx - e0 + e1) if mx else -1)
+            if diff < 0:
+                continue
+            watts = round(diff / (sample_s * 1_000_000.0), 2)
+            measurements.append({
+                "sensor": key.split(":", 1)[1],
+                "scope": scope,
+                "watts": watts,
+                "unit": "W",
+                "source": "linux_rapl_powercap",
+                "method": f"energy_uj delta over {sample_s}s",
+            })
+            if scope == "cpu_package_power":
+                pkg_total += watts
+                has_pkg = True
+            elif scope == "dram_power":
+                dram_total += watts
+                has_dram = True
+            elif scope == "platform_power":
+                plat_w = watts
+    else:
+        has_pkg = has_dram = False
+        pkg_total = dram_total = 0.0
+        plat_w = None
+
+    total_sys_w: float | None = None
+    total_src: str | None = None
+    rf_sys = ((inventory or {}).get("power_cooling") or {}).get("power_watts")
+    if rf_sys is not None:
+        total_sys_w = float(rf_sys)
+        total_src = "redfish_bmc"
+        measurements.append({
+            "sensor": "System Power",
+            "scope": "total_system_power",
+            "watts": total_sys_w,
+            "unit": "W",
+            "source": "redfish_bmc",
+            "method": "BMC Redfish telemetry",
+        })
+    elif which("ipmitool"):
         sdr = capture(["ipmitool", "sdr", "list"], timeout=10)
         if sdr.ok:
-            pw = parse_ipmitool_sdr(sdr.stdout).get("power") or []
-            if pw:
-                return pw[0].get("watts")
-    return None
+            for pw in parse_ipmitool_sdr(sdr.stdout).get("power") or []:
+                lbl = str(pw.get("label") or "IPMI Power")
+                ll = lbl.lower()
+                scope = "psu_input_power" if "in" in ll else ("psu_output_power" if "out" in ll else "total_system_power")
+                w = pw.get("watts")
+                if w is not None:
+                    measurements.append({
+                        "sensor": lbl,
+                        "scope": scope,
+                        "watts": float(w),
+                        "unit": "W",
+                        "source": "ipmitool_sdr",
+                        "method": "IPMI SDR reading",
+                    })
+                    if total_sys_w is None and scope == "total_system_power":
+                        total_sys_w = float(w)
+                        total_src = "ipmitool_sdr"
+
+    pkg_w = round(pkg_total, 2) if has_pkg else None
+    dram_w = round(dram_total, 2) if has_dram else None
+    limitations: list[str] = []
+    if total_sys_w is None and pkg_w is not None:
+        limitations.append(
+            "Intel RAPL measures CPU package/DRAM domains only (not total server/wall power); BMC/IPMI total system power unavailable."
+        )
+    elif not measurements:
+        limitations.append("No RAPL or BMC power sensors available.")
+
+    return {
+        "total_system_power_watts": total_sys_w,
+        "total_system_power_source": total_src,
+        "cpu_package_power_watts": pkg_w,
+        "dram_power_watts": dram_w,
+        "platform_power_watts": plat_w,
+        "power_measurements": measurements,
+        "power_scope": ("total_system_and_cpu" if (total_sys_w is not None and pkg_w is not None)
+                        else ("total_system_power" if total_sys_w is not None
+                              else ("cpu_package_power_only" if pkg_w is not None else "unavailable"))),
+        "limitations": limitations,
+    }
 
 
 def _run_power_baseline(profile: dict[str, Any], inventory: dict[str, Any], **_: Any) -> dict[str, Any]:
@@ -49,7 +162,7 @@ def _run_power_baseline(profile: dict[str, Any], inventory: dict[str, Any], **_:
     temps = sample.get("temperatures") or pc.get("temperatures") or []
     fans = pc.get("fans") or []
     psus = pc.get("psus") or []
-    idle_watts = pc.get("power_watts") or _measure_power_watts(1.0)
+    pwr = _measure_power_provenance(1.0, inventory=inventory)
     pol = profile.get("safety_policies") or {}
 
     over_thresh: list[str] = []
@@ -74,7 +187,7 @@ def _run_power_baseline(profile: dict[str, Any], inventory: dict[str, Any], **_:
         f.get("label") for f in fans
         if str(f.get("health") or f.get("status") or "").lower() in ("critical", "failed", "fault", "non-recoverable")
     ]
-    limitations = []
+    limitations = list(pwr.get("limitations") or [])
     if not temps:
         limitations.append("No hardware temperature sensors available in current environment.")
     if not psus:
@@ -89,12 +202,20 @@ def _run_power_baseline(profile: dict[str, Any], inventory: dict[str, Any], **_:
         "fan_count": len(fans),
         "psu_count": len(psus),
         "psus": psus,
-        "idle_power_watts": idle_watts,
+        "total_system_power_watts": pwr["total_system_power_watts"],
+        "cpu_package_power_watts": pwr["cpu_package_power_watts"],
+        "dram_power_watts": pwr["dram_power_watts"],
+        "platform_power_watts": pwr["platform_power_watts"],
+        "power_scope": pwr["power_scope"],
+        "power_measurements": pwr["power_measurements"],
         "over_threshold": over_thresh,
         "failed_psus": failed_psus,
         "failed_fans": failed_fans,
         "limitations": limitations,
-        "_stdout_log": f"Temps={len(temps)} Max={sample.get('max_temp_c')}C | Fans={len(fans)} | PSUs={len(psus)} | Idle={idle_watts}W\n",
+        "_stdout_log": (
+            f"Temps={len(temps)} Max={sample.get('max_temp_c')}C | Fans={len(fans)} | PSUs={len(psus)} | "
+            f"SysPower={pwr['total_system_power_watts']}W | CpuPkgPower={pwr['cpu_package_power_watts']}W ({pwr['power_scope']})\n"
+        ),
     }
 
 
@@ -105,8 +226,8 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
     dur = dspec.seconds if dspec else 15
 
     idle_sample, prev_cpu = sample_telemetry()
-    idle_w = _measure_power_watts(1.0)
-    load_w = None
+    idle_pwr = _measure_power_provenance(1.0, inventory=inventory)
+    load_pwr: dict[str, Any] = {}
     load_sample = idle_sample
     peak_temp = idle_sample.get("max_temp_c")
     stop_flag = (evidence_dir.parent.parent / "stop.request") if evidence_dir else None
@@ -149,7 +270,7 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
         load_sample, _ = sample_telemetry(prev_cpu)
         if load_sample.get("max_temp_c") is not None:
             peak_temp = load_sample["max_temp_c"] if peak_temp is None else max(peak_temp, load_sample["max_temp_c"])
-        load_w = _measure_power_watts(1.0)
+        load_pwr = _measure_power_provenance(1.0, inventory=inventory)
     else:
         end_t = time.monotonic() + dur
         while time.monotonic() < end_t:
@@ -166,11 +287,21 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
         "stress_executed": stress_executed,
         "idle_max_temp_c": idle_sample.get("max_temp_c"),
         "load_max_temp_c": peak_temp if peak_temp is not None else load_sample.get("max_temp_c"),
-        "idle_watts": idle_w,
-        "load_watts": load_w,
+        "idle_total_system_watts": idle_pwr.get("total_system_power_watts"),
+        "load_total_system_watts": load_pwr.get("total_system_power_watts"),
+        "idle_cpu_package_watts": idle_pwr.get("cpu_package_power_watts"),
+        "load_cpu_package_watts": load_pwr.get("cpu_package_power_watts"),
+        "power_scope": (load_pwr or idle_pwr).get("power_scope"),
+        "power_measurements": (load_pwr or idle_pwr).get("power_measurements", []),
         "throttle_events": load_thr,
         "new_throttle_events": new_thr,
-        "_stdout_log": f"Duration={dur}s | Stress={stress_executed} | Idle={idle_sample.get('max_temp_c')}C ({idle_w}W) -> Peak={peak_temp}C ({load_w}W) | NewThrottles={new_thr}\n",
+        "limitations": (load_pwr or idle_pwr).get("limitations", []),
+        "_stdout_log": (
+            f"Duration={dur}s | Stress={stress_executed} | Idle={idle_sample.get('max_temp_c')}C -> Peak={peak_temp}C | "
+            f"SysPower={idle_pwr.get('total_system_power_watts')}W->{load_pwr.get('total_system_power_watts')}W | "
+            f"CpuPkgPower={idle_pwr.get('cpu_package_power_watts')}W->{load_pwr.get('cpu_package_power_watts')}W | "
+            f"NewThrottles={new_thr}\n"
+        ),
     }
 
 

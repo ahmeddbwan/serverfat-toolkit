@@ -24,6 +24,7 @@ env/
 settings.json
 
 # Test outputs, evidence, logs, vendor captures & release archives
+result/
 results/
 dist/
 fleet-comparison/

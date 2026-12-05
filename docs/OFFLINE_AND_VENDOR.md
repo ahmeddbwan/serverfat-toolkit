@@ -13,7 +13,7 @@ This populates:
 - `packages/wheels/` — Python wheel files for `textual`, `PyYAML`, `Jinja2`, `jsonschema` and their dependencies, plus `packages/wheels/SHA256SUMS`.
 - `packages/apt/` — Ubuntu 24.04 `.deb` packages (`python3-venv`, `gcc`, `stress-ng`, `sysbench`, `memtester`, `fio`, `smartmontools`, `nvme-cli`, `iperf3`, `iputils-ping`, `numactl`, `lm-sensors`, `sysstat`, `ipmitool`, `perftest`, `mstflint`, `rasdaemon`, `dmidecode`, `lshw`, `pciutils`, `ethtool`), `Packages` index, and `packages/apt/SHA256SUMS`.
 
-Copy the resulting `dist/ServerFAT-<version>-portable.tar.gz` (e.g. `ServerFAT-0.9.1-portable.tar.gz`) and its `.sha256` file to USB or SCP to the target server.
+Copy the resulting `dist/ServerFAT-<version>-portable.tar.gz` (e.g. `ServerFAT-0.9.2-portable.tar.gz`) and its `.sha256` file to USB or SCP to the target server.
 
 ## 2. Offline Launch & Integrity Verification
 ```bash

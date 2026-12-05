@@ -143,8 +143,12 @@ def _read_vmstat_counter(name: str) -> int | None:
 
 
 def _read_psi_memory_full_avg10() -> float | None:
+    return _read_psi_memory_avg10("full")
+
+
+def _read_psi_memory_avg10(kind: str = "full") -> float | None:
     for line in read_text("/proc/pressure/memory").splitlines():
-        if line.startswith("full"):
+        if line.startswith(kind):
             for tok in line.split():
                 if tok.startswith("avg10="):
                     try:
@@ -189,8 +193,10 @@ def sample_telemetry(prev_cpu: tuple[int, int] | None = None) -> tuple[dict[str,
         "mce_count": _read_mce_count(),
         "pcie_aer_fatal_total": aer_fatal,
         "swap_out_pages": _read_vmstat_counter("pswpout"),
+        "swap_in_pages": _read_vmstat_counter("pswpin"),
         "oom_kill_total": _read_vmstat_counter("oom_kill"),
-        "psi_memory_full_avg10": _read_psi_memory_full_avg10(),
+        "psi_memory_full_avg10": _read_psi_memory_avg10("full"),
+        "psi_memory_some_avg10": _read_psi_memory_avg10("some"),
         "temperatures": temps,
         "max_temp_c": max_temp,
         "net_counters": _read_net_counters(),

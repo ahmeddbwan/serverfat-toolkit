@@ -110,6 +110,8 @@ def compare_runs(paths: list[str | Path], out_dir: str | Path,
         stag = res.get("service_tag") or "UNKNOWN"
         pass_c = sum(1 for t in tests.values() if t.get("acceptance_status") == "pass")
         fail_c = sum(1 for t in tests.values() if t.get("acceptance_status") == "fail")
+        abort_c = sum(1 for t in tests.values() if t.get("execution_status") == "aborted")
+        not_exec_c = sum(1 for t in tests.values() if t.get("execution_status") == "not_executed")
         blk_c = sum(1 for t in tests.values() if t.get("execution_status") == "blocked")
         hcrit = len((res.get("health_diff") or {}).get("critical_findings") or [])
 
@@ -121,9 +123,12 @@ def compare_runs(paths: list[str | Path], out_dir: str | Path,
             "logical_cpus": (inv.get("cpu") or {}).get("logical_cpus") or "?",
             "memory_gb": round(((inv.get("memory") or {}).get("total_installed_bytes") or 0) / (1024 ** 3), 1),
             "profile_name": res.get("profile_name") or "unknown",
+            "qualification_scope": res.get("qualification_scope") or "unknown",
             "status": res.get("status") or "unknown",
             "pass_count": pass_c,
             "fail_count": fail_c,
+            "safety_abort_count": abort_c,
+            "not_executed_count": not_exec_c,
             "blocked_count": blk_c,
             "health_critical_count": hcrit,
             "human_approval": (res.get("human_approval") or {}).get("status", "PENDING_HUMAN_REVIEW"),
