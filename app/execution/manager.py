@@ -150,6 +150,18 @@ def create_run_workspace(
 
     run_id = f"{stag}_{stamp}"
     run_dir = config.results_root() / stag / run_id
+    req_rid = str(run_config.get("authorized_run_id") or "").strip()
+    if req_rid:
+        from app.delivery.auth import validate_run_id
+        req_rid = validate_run_id(req_rid)
+        cand_dir = config.results_root() / stag / req_rid
+        if not cand_dir.exists():
+            run_id = req_rid
+            run_dir = cand_dir
+        else:
+            run_config["run_id_collision_note"] = (
+                f"Authorized run_id '{req_rid}' already exists locally; allocated non-colliding run_id below."
+            )
     suffix = 1
     while run_dir.exists():
         run_id = f"{stag}_{stamp}_{suffix}"
@@ -520,6 +532,8 @@ def prepare_resume(
 
 def list_runs() -> list[dict[str, Any]]:
     """List all discovered runs under results_root() sorted newest-first."""
+    from app.delivery.s3 import get_run_delivery_summary
+
     root = config.results_root()
     runs: list[dict[str, Any]] = []
     if not root.is_dir():
@@ -528,11 +542,14 @@ def list_runs() -> list[dict[str, Any]]:
         raw = read_json(st_file)
         if not isinstance(raw, dict):
             continue
+        deliv = get_run_delivery_summary(st_file.parent)
         runs.append({
             "run_id": raw.get("run_id"),
             "service_tag": raw.get("service_tag"),
             "profile_name": raw.get("profile_name"),
             "status": raw.get("status"),
+            "upload_status": deliv["status"],
+            "upload_status_label": deliv["status_label"],
             "created_at": raw.get("created_at"),
             "updated_at": raw.get("updated_at"),
             "run_dir": str(st_file.parent),

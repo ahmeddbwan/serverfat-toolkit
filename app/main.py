@@ -9,6 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from app import __version__, config
+from app.delivery import (
+    UPLOAD_STATUS_LABELS,
+    check_s3_endpoint_connectivity,
+    get_run_delivery_summary,
+    load_and_validate_upload_auth,
+    read_upload_receipt,
+    upload_run_evidence,
+    validate_project_id,
+)
 from app.discovery.health import attach_external_evidence, collect_health_snapshot
 from app.discovery.inventory import discover_hardware
 from app.duration import (
@@ -98,6 +107,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--plan-only", action="store_true", help="Display pre-execution plan and readiness without running tests")
     p_run.add_argument("--duration", help="Apply custom duration (e.g. 30s, 5m, 2h) to all duration-based tests")
     p_run.add_argument("--test-duration", action="append", default=[], help="Per-test duration override TID=VALUE_UNIT (e.g. cpu_stress=10m)")
+    p_run.add_argument("--evidence-destination", choices=["local_only", "local_and_s3"], help="Evidence delivery mode")
+    p_run.add_argument("--project-id", help="Project identifier for centralized S3 evidence path")
+    p_run.add_argument("--upload-auth", help="Path to scoped S3 upload authorization JSON file")
+    p_run.add_argument("--auto-upload", dest="auto_upload", action="store_true", default=None, help="Automatically upload finalized evidence after run ends")
+    p_run.add_argument("--no-auto-upload", dest="auto_upload", action="store_false", help="Disable post-run automatic S3 upload for this run")
+    p_run.add_argument("--upload-bandwidth-kbps", type=int, help="Optional upload bandwidth ceiling in Kbps")
     p_run.add_argument("--foreground", action="store_true", help="Run synchronously instead of detached worker")
     p_run.add_argument("--bmc-host")
     p_run.add_argument("--bmc-user", default="root")
@@ -133,6 +148,27 @@ def main(argv: list[str] | None = None) -> int:
     p_exp = sub.add_parser("export", help="Export portable ZIP archive for a run")
     p_exp.add_argument("--run-dir", required=True)
     p_exp.add_argument("--out-dir")
+    p_exp.add_argument("--upload", action="store_true", help="Also upload finalized evidence to AWS S3 after exporting")
+    p_exp.add_argument("--auth", help="Path to S3 upload authorization JSON file (with --upload)")
+
+    p_upl = sub.add_parser("upload", help="Upload finalized inspection evidence to AWS S3 using scoped presigned authorization")
+    p_upl.add_argument("--run-dir", help="Completed/aborted/stopped run directory to upload or inspect")
+    p_upl.add_argument("--auth", help="Path to scoped S3 upload authorization JSON file")
+    p_upl.add_argument("--project-id", help="Expected project identifier")
+    p_upl.add_argument("--retry", action="store_true", help="Retry a failed or incomplete upload from existing local evidence")
+    p_upl.add_argument("--force", action="store_true", help="Re-upload even objects already marked uploaded")
+    p_upl.add_argument("--status", action="store_true", help="Show S3 upload delivery status")
+    p_upl.add_argument("--receipt", action="store_true", help="Show local S3 upload receipt JSON")
+    p_upl.add_argument("--validate-config", action="store_true", help="Validate saved delivery configuration and upload authorization")
+    p_upl.add_argument("--check-connectivity", action="store_true", help="Perform read-only TLS check to S3 endpoint (with --validate-config)")
+    p_upl.add_argument("--configure", action="store_true", help="Persist non-sensitive S3 delivery settings in settings.json")
+    p_upl.add_argument("--destination", choices=["local_only", "local_and_s3"], help="Evidence destination setting")
+    p_upl.add_argument("--auto-upload", choices=["on", "off"], help="Default post-run automatic upload setting")
+    p_upl.add_argument("--bandwidth-kbps", type=int, help="Optional upload bandwidth limit in Kbps (0 disables)")
+    p_upl.add_argument("--connect-timeout", type=int, help="Upload HTTP connect timeout seconds (1..120)")
+    p_upl.add_argument("--read-timeout", type=int, help="Upload HTTP read/socket timeout seconds (5..1800)")
+    p_upl.add_argument("--max-retries", type=int, help="Bounded transient retry count per object (0..10)")
+    p_upl.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_cmp = sub.add_parser("compare", help="Compare multiple server runs or ZIP exports")
     p_cmp.add_argument("runs", nargs="+", help="Run directories or ServerFAT_*.zip files")
@@ -223,6 +259,34 @@ def main(argv: list[str] | None = None) -> int:
         if args.mem_numa_parallel:
             rcfg["mem_numa_parallel"] = True
 
+        dcfg = config.get_delivery_settings()
+        dest_mode = args.evidence_destination or dcfg["destination"]
+        proj_id = (args.project_id if args.project_id is not None else dcfg["project_id"]).strip()
+        auth_file = (args.upload_auth if args.upload_auth is not None else dcfg["upload_auth_path"]).strip()
+        auto_upl = dcfg["auto_upload"] if args.auto_upload is None else bool(args.auto_upload)
+        bw_kbps = args.upload_bandwidth_kbps if args.upload_bandwidth_kbps is not None else dcfg.get("bandwidth_limit_kbps")
+        if proj_id:
+            try:
+                validate_project_id(proj_id)
+            except ValueError as exc:
+                print(f"ERROR: Invalid --project-id: {exc}", file=sys.stderr)
+                return 2
+        rcfg["evidence_destination"] = dest_mode
+        if proj_id:
+            rcfg["project_id"] = proj_id
+        if auth_file:
+            rcfg["upload_auth_path"] = auth_file
+        rcfg["auto_upload"] = auto_upl
+        if bw_kbps and bw_kbps > 0:
+            rcfg["upload_bandwidth_kbps"] = int(bw_kbps)
+        if dest_mode == "local_and_s3" and auth_file:
+            stag_cur = str((inv.get("system_identity") or {}).get("service_tag") or "").strip()
+            aval = load_and_validate_upload_auth(auth_file, expected_project_id=proj_id or None, expected_service_tag=stag_cur or None)
+            if aval.valid and aval.config:
+                rcfg["authorized_run_id"] = aval.config.run_id
+                if not proj_id:
+                    rcfg["project_id"] = aval.config.project_id
+
         tids = [t.strip() for t in args.tests.split(",") if t.strip()] if args.tests else None
         test_durations: dict[str, Any] = {}
         if args.duration:
@@ -273,6 +337,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  Targets: CPU={rcfg.get('cpu_scope', 'all')} | Storage={rcfg.get('storage_target') or 'None'} | "
               f"Net={rcfg.get('network_interface') or 'None'} -> {rcfg.get('network_peer') or 'None'}")
         print(f"  Monitoring: {mon_chk.status.value if mon_chk else 'unknown'} ({mon_chk.detail if mon_chk else '-'})")
+        print(
+            f"  Evidence Delivery: {rcfg.get('evidence_destination', 'local_only')} | "
+            f"Project={rcfg.get('project_id') or '-'} | AutoUpload={rcfg.get('auto_upload', False)}"
+        )
         if est.get("uncertain"):
             print(f"  Estimated Duration: {format_duration_human(est['total_low_s'])} .. {format_duration_human(est['total_high_s'])} "
                   "(includes completion-based/uncertain tests)")
@@ -354,7 +422,149 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "export":
         zp = export_run_archive(Path(args.run_dir), Path(args.out_dir) if args.out_dir else None)
         print(str(zp))
+        if args.upload:
+            res = upload_run_evidence(Path(args.run_dir), auth_path=args.auth)
+            print(f"Upload: {res['status_label']} ({res['status']})")
+            if res.get("error"):
+                print(f"Upload detail: {res['error']}", file=sys.stderr)
+            return 0 if res.get("ok") else 1
         return 0
+
+    if cmd == "upload":
+        dcfg = config.get_delivery_settings()
+        if args.configure:
+            updates: dict[str, Any] = {}
+            if args.destination is not None:
+                updates["destination"] = args.destination
+            if args.project_id is not None:
+                updates["project_id"] = args.project_id
+            if args.auth is not None:
+                updates["upload_auth_path"] = args.auth
+            if args.auto_upload is not None:
+                updates["auto_upload"] = args.auto_upload == "on"
+            if args.bandwidth_kbps is not None:
+                updates["bandwidth_limit_kbps"] = args.bandwidth_kbps
+            if args.connect_timeout is not None:
+                updates["connect_timeout_s"] = args.connect_timeout
+            if args.read_timeout is not None:
+                updates["read_timeout_s"] = args.read_timeout
+            if args.max_retries is not None:
+                updates["max_retries"] = args.max_retries
+            try:
+                dcfg = config.save_delivery_settings(updates)
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            if args.json and not (args.validate_config or args.run_dir):
+                print(json.dumps(dcfg, indent=2))
+                return 0
+            print(f"Saved delivery settings: destination={dcfg['destination']} project={dcfg['project_id'] or '-'} auto_upload={dcfg['auto_upload']}")
+            if not (args.validate_config or args.run_dir or args.status or args.receipt):
+                return 0
+
+        if args.status:
+            if not args.run_dir:
+                runs = list_runs()[:10]
+                out = [{"run_id": r["run_id"], "service_tag": r["service_tag"], "upload_status": r["upload_status"], "upload_status_label": r["upload_status_label"], "run_dir": r["run_dir"]} for r in runs]
+                if args.json:
+                    print(json.dumps(out, indent=2))
+                else:
+                    for item in out:
+                        print(f"{item['run_id']} ({item['service_tag']}): {item['upload_status_label']}")
+                return 0
+            summary = get_run_delivery_summary(Path(args.run_dir))
+            if args.json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(
+                    f"Delivery: {summary['status_label']} ({summary['status']}) | "
+                    f"Bytes={summary['transferred_bytes']}/{summary['total_bytes']} | "
+                    f"Verification={summary['remote_verification_status']}"
+                )
+                if summary["last_error"]:
+                    print(f"Error: {summary['last_error']}")
+            return 0
+
+        if args.receipt:
+            if not args.run_dir:
+                print("ERROR: --receipt requires --run-dir.", file=sys.stderr)
+                return 2
+            rcpt = read_upload_receipt(Path(args.run_dir))
+            if not rcpt:
+                print("No upload-receipt.json found for this run.", file=sys.stderr)
+                return 1
+            print(json.dumps(rcpt, indent=2))
+            return 0
+
+        if args.validate_config:
+            auth_file = args.auth or dcfg.get("upload_auth_path")
+            exp_pid = args.project_id if args.project_id is not None else (dcfg.get("project_id") or None)
+            exp_stag = None
+            exp_rid = None
+            if args.run_dir:
+                st_raw = read_json(Path(args.run_dir) / "run-state.json", {}) or {}
+                exp_stag = st_raw.get("service_tag")
+                exp_rid = st_raw.get("run_id")
+            val = load_and_validate_upload_auth(
+                auth_file,
+                expected_project_id=exp_pid,
+                expected_service_tag=exp_stag,
+                expected_run_id=exp_rid,
+            )
+            conn_info = None
+            if args.check_connectivity and val.valid and val.config:
+                ok_c, msg_c = check_s3_endpoint_connectivity(val.config.bucket, val.config.region)
+                conn_info = {"reachable": ok_c, "detail": msg_c}
+            out = val.to_dict()
+            if conn_info is not None:
+                out["connectivity"] = conn_info
+            if args.json:
+                print(json.dumps(out, indent=2))
+            else:
+                print(f"Valid: {val.valid} | Expired: {val.expired}")
+                if val.config:
+                    print(f"Target: s3://{val.config.bucket}/{val.config.key_prefix} ({val.config.region})")
+                    print(f"Expires: {val.effective_expires_at}")
+                for w in val.warnings:
+                    print(f"WARNING: {w}")
+                for e in val.errors:
+                    print(f"ERROR: {e}")
+                if conn_info:
+                    print(f"Connectivity: {conn_info['detail']}")
+            return 0 if (val.valid and (conn_info is None or conn_info["reachable"])) else 1
+
+        if not args.run_dir:
+            print("ERROR: upload requires --run-dir (or --configure / --validate-config / --status).", file=sys.stderr)
+            return 2
+
+        try:
+            res = upload_run_evidence(
+                Path(args.run_dir),
+                auth_path=args.auth,
+                project_id=args.project_id,
+                force=args.force,
+                max_retries=args.max_retries,
+                connect_timeout_s=args.connect_timeout,
+                read_timeout_s=args.read_timeout,
+                bandwidth_limit_kbps=args.bandwidth_kbps,
+            )
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            st = res["state"]
+            print(
+                f"Upload {st['run_id']}: {res['status_label']} ({res['status']}) | "
+                f"Bytes={st['transferred_bytes']}/{st['total_bytes']} | "
+                f"Verification={st['remote_verification_status']}"
+            )
+            print(f"Receipt: {res['receipt_path']}")
+            if res.get("error"):
+                print(f"Error: {res['error']}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
 
     if cmd == "compare":
         out = compare_runs(args.runs, args.out_dir, deviation_threshold_pct=args.threshold)

@@ -50,7 +50,24 @@ jobs:
       - name: Verify CLI startup and read-only environment check
         run: |
           python -m app.main --help >/dev/null
-          python -m app.main run --help | grep -E "(--duration|--test-duration)"
+          python -m app.main run --help | grep -E "(--duration|--test-duration|--evidence-destination)"
+          python -m app.main upload --help | grep -E "(--run-dir|--validate-config|--retry)"
+          python scripts/generate_s3_upload_auth.py --help >/dev/null
+          python - << 'PY'
+          import datetime as dt, json, jsonschema
+          from pathlib import Path
+          from app.delivery.auth import load_and_validate_upload_auth
+          schema = json.loads(Path("schemas/upload-auth.schema.json").read_text())
+          ex = json.loads(Path("docs/examples/upload-auth.example.json").read_text())
+          jsonschema.validate(instance=ex, schema=schema)
+          res = load_and_validate_upload_auth(
+              "docs/examples/upload-auth.example.json",
+              now=dt.datetime(2026, 12, 5, 13, 0, tzinfo=dt.timezone.utc),
+              check_permissions=False,
+          )
+          assert res.valid, res.errors
+          assert "0000000000000000" not in json.dumps(res.to_dict())
+          PY
           python -m app.main check --json | python -c "import sys, json; d=json.load(sys.stdin); assert 'checks' in d; print('check_env=', d.get('environment_type'), 'checks=', len(d['checks']))"
 
       - name: Compile and smoke-verify clean-room OpenMP STREAM benchmark

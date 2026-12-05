@@ -16,12 +16,13 @@ Non-interactive / helper CLI subcommands:
 - `sudo ./serverfat.sh install-deps [--yes] [--tools a,b]` — Install missing supported APT packages (verifying offline `SHA256SUMS` if bundled) and compile bundled STREAM.
 - `sudo ./serverfat.sh discover` — Print normalized hardware inventory JSON.
 - `sudo ./serverfat.sh health` — Collect read-only baseline hardware health snapshot.
-- `sudo ./serverfat.sh run --profile quick|standard|full-fat|dell-r760|custom [--duration 5m] [--test-duration cpu_stress=30m] [--storage-dir PATH] [--net-iface IFACE --net-source-ip IP --net-peer IP] [--mem-mib N | --mem-pct 0.75] [--mem-passes N] [--mem-numa-node ID] [--mem-numa-parallel] [--vm-software-validation] [--plan-only] [--foreground]` — Inspect readiness or execute an inspection.
+- `sudo ./serverfat.sh run --profile quick|standard|full-fat|dell-r760|custom [--duration 5m] [--test-duration cpu_stress=30m] [--storage-dir PATH] [--net-iface IFACE --net-source-ip IP --net-peer IP] [--mem-mib N | --mem-pct 0.75] [--mem-passes N] [--mem-numa-node ID] [--mem-numa-parallel] [--evidence-destination local_only|local_and_s3 --project-id ID --upload-auth PATH --auto-upload] [--vm-software-validation] [--plan-only] [--foreground]` — Inspect readiness or execute an inspection.
 - `sudo ./serverfat.sh status [--run-dir PATH]` — Show active worker and recent runs.
 - `sudo ./serverfat.sh stop --run-dir PATH` — Safely stop an active run and reap child workloads.
 - `sudo ./serverfat.sh resume --run-dir PATH [--retry-failed] [--retry-blocked] [--confirm-after-reboot] [--confirm-after-safety-abort]` — Resume an interrupted run after identity/target revalidation.
 - `sudo ./serverfat.sh peer --ports 5201 --bind IP [--iface IFACE] [--timeout S]` — Start ServerFAT network test peer (`iperf3 -s`) bound only to a dedicated non-management IP/interface.
-- `sudo ./serverfat.sh export --run-dir PATH` — Generate `ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip`.
+- `sudo ./serverfat.sh export --run-dir PATH [--upload --auth AUTH.json]` — Generate `ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip` and optionally upload finalized evidence to AWS S3.
+- `sudo ./serverfat.sh upload [--run-dir PATH] [--auth AUTH.json] [--retry] [--status] [--receipt] [--validate-config [--check-connectivity]] [--configure --destination local_only|local_and_s3 --project-id ID --auto-upload on|off]` — Validate authorization and upload/retry finalized local evidence to AWS S3.
 - `sudo ./serverfat.sh compare RUN1 RUN2 ... --out-dir OUT` — Generate fleet comparison report.
 - `sudo ./serverfat.sh attach --run-dir PATH --file TSR.zip --kind tsr|hw_inventory_csv|scp` — Attach external Dell evidence.
 
@@ -41,7 +42,7 @@ Non-interactive / helper CLI subcommands:
 5. System Stability (Combined burn-in coverage & duration configuration)
 6. Redundancy Testing (Guided technician tests)
 7. Full Inspection (Structured table for Quick, Standard, Full FAT, Dell R760, or Custom inspection with Execution Preview)
-8. Results & Reports
+8. Results & Reports (includes run history, export, TSR attachment, comparison, and compact AWS S3 Evidence Delivery controls + receipt viewer)
 
 ### Flexible Test Durations
 For every duration-based test (`sysbench`, `stress-ng`, `fio`, `iperf3`, `power_cooling_load_check`, `system_burnin`), click **Edit Duration** (or **Set Bulk Duration**) to pick a preset or enter a custom numeric value with **Seconds**, **Minutes**, or **Hours**. Invalid, zero, negative, or out-of-range durations are rejected with an explanation rather than silently clamped. Configured durations, actual runtimes, and deviations are persisted in `execution-plan.json`, `results.json`, `summary.csv`, and `report.html`.

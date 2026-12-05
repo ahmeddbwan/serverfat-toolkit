@@ -30,11 +30,26 @@ tar -C "$ROOT" \
     --exclude='*.pyc' \
     --exclude='dist' \
     --exclude='*.sha256' \
+    --exclude='result' \
     --exclude='results' \
+    --exclude='settings.json' \
+    --exclude='*upload-auth*.json' \
     --exclude='.venv' \
     -cf - . | tar -C "$STAGE/$NAME" -xf -
 
+if [[ -f "$ROOT/docs/examples/upload-auth.example.json" ]]; then
+    mkdir -p "$STAGE/$NAME/docs/examples"
+    cp "$ROOT/docs/examples/upload-auth.example.json" "$STAGE/$NAME/docs/examples/upload-auth.example.json"
+fi
+if [[ -f "$ROOT/schemas/upload-auth.schema.json" ]]; then
+    mkdir -p "$STAGE/$NAME/schemas"
+    cp "$ROOT/schemas/upload-auth.schema.json" "$STAGE/$NAME/schemas/upload-auth.schema.json"
+fi
+
 chmod +x "$STAGE/$NAME/serverfat.sh" "$STAGE/$NAME/scripts/build_package.sh"
+if [[ -f "$STAGE/$NAME/scripts/generate_s3_upload_auth.py" ]]; then
+    chmod +x "$STAGE/$NAME/scripts/generate_s3_upload_auth.py"
+fi
 
 if [[ $OFFLINE_WHEELS -eq 1 ]]; then
     echo "[build_package] Downloading offline Python wheels..."

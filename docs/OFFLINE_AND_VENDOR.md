@@ -36,3 +36,8 @@ Proprietary vendor tools are **never redistributed** by ServerFAT. If your proje
 
 If `PERCCLI2` is omitted on a RAID-controller-backed volume, controller PD/VD inspection is blocked and `fio` workloads on controller virtual disks are also blocked (because RAID health cannot be verified safely). If `MLC` is omitted, only `mem_latency_mlc` is marked `BLOCKED`.
 
+## 4. Offline Inspections & Delayed AWS S3 Delivery Recovery
+- Air-gapped sites should run inspections with **Evidence Destination = `Local Only`** (default).
+- Complete hardware evidence remains stored safely under `results/<SERVICE-TAG>/<RUN-ID>/` with `SHA256SUMS` and portable ZIP export.
+- Later, from USB/copied staging storage on an internet-connected host, request a refreshed presigned upload authorization targeting the existing `<RUN-ID>` (see [AWS S3 Setup Guide](AWS_S3_SETUP_GUIDE.md)) and run `sudo ./serverfat.sh upload --run-dir <PATH> --auth <AUTH.json>` without re-running hardware tests.
+

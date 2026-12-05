@@ -39,3 +39,8 @@ To measure NIC throughput without disturbing your management/SSH connection:
   - Check `/var/lib/serverfat/bootstrap.log` if bootstrap/venv preparation fails.
   - Check `<run_dir>/worker.log`, `<run_dir>/evidence/monitoring_selftest.json`, `<run_dir>/evidence/safety_abort_*.json`, and `<run_dir>/evidence/tests/*.stderr.log`.
 
+## 6. Evidence Delivery Network & Operational Safety (AWS S3)
+- **Zero Test Interference:** S3 uploads are explicitly blocked while any benchmark/stress run holds `worker.lock` or `run-state.json` reports `running`. Automatic post-run uploads start only after telemetry stops, workloads exit, and `SHA256SUMS` is finalized.
+- **No Network Mutation / Always Verified TLS:** Uploading or validating S3 connectivity never alters network interfaces, routes, firewalls, or TLS verification (`ssl.create_default_context()` always verifies certificates and hostnames). Optional `--bandwidth-kbps` throttles upload traffic when partner uplinks are constrained.
+- **Durable Fallback:** Local evidence files are never deleted on upload attempt, failure, or success, and hardware pass/fail verdicts remain independent of S3 delivery outcomes. Failed uploads can be retried cleanly (`upload --run-dir ... --retry`) using existing finalized local artifacts.
+

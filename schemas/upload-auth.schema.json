@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ServerFAT S3 Upload Authorization",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "auth_type",
+    "generated_at",
+    "expires_at",
+    "region",
+    "bucket",
+    "project_id",
+    "service_tag",
+    "run_id",
+    "key_prefix",
+    "objects"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "auth_type": { "type": "string", "const": "s3_presigned_urls" },
+    "generated_at": { "type": "string", "minLength": 10 },
+    "expires_at": { "type": "string", "minLength": 10 },
+    "region": { "type": "string", "minLength": 4, "maxLength": 64 },
+    "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
+    "project_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "service_tag": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "run_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "key_prefix": { "type": "string", "minLength": 10, "maxLength": 512 },
+    "checksum_mode": { "type": "string", "enum": ["sha256", "none"] },
+    "sse_algorithm": { "type": ["string", "null"], "enum": ["AES256", "aws:kms", "none", null] },
+    "kms_key_id": { "type": ["string", "null"] },
+    "notes": { "type": ["string", "null"] },
+    "objects": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "evidence.zip": { "$ref": "#/$defs/objectAuth" },
+        "results.json": { "$ref": "#/$defs/objectAuth" },
+        "inventory.json": { "$ref": "#/$defs/objectAuth" },
+        "summary.csv": { "$ref": "#/$defs/objectAuth" },
+        "report.html": { "$ref": "#/$defs/objectAuth" },
+        "SHA256SUMS": { "$ref": "#/$defs/objectAuth" },
+        "upload-manifest.json": { "$ref": "#/$defs/objectAuth" }
+      }
+    }
+  },
+  "$defs": {
+    "objectAuth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "put_url"],
+      "properties": {
+        "key": { "type": "string", "minLength": 10, "maxLength": 1024 },
+        "put_url": { "type": "string", "minLength": 16 },
+        "head_url": { "type": ["string", "null"] },
+        "content_type": { "type": ["string", "null"] },
+        "expires_at": { "type": ["string", "null"] },
+        "expected_sha256_base64": { "type": ["string", "null"] },
+        "required_headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    }
+  }
+}

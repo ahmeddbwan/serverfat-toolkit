@@ -17,7 +17,7 @@ Use this procedure to qualify the first pilot Dell PowerEdge R760 before rolling
    ```bash
    git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
    cd serverfat-toolkit
-   git checkout v0.9.2
+   git checkout v0.9.3
    sudo ./serverfat.sh
    ```
 3. Open **2. Environment Setup**:
@@ -32,7 +32,7 @@ Use this procedure to qualify the first pilot Dell PowerEdge R760 before rolling
 6. Open **7. Full Inspection**, select `dell-r760` (or your site BOM profile), and launch execution after reviewing the Execution Preview.
 7. Monitor via **Live Execution Monitor** (`m`). Disconnect/reconnect SSH to verify detached continuity.
 8. Perform any SOW-required **6. Redundancy Testing** checks (PSU feed failover, NIC pull, authorized RAID rebuild, warm/cold reboot).
-9. Open **8. Results & Reports**, attach pre/post Dell TSR if collected, verify `SHA256SUMS`, and click **Export ZIP**.
+9. Open **8. Results & Reports**, attach pre/post Dell TSR if collected, verify `SHA256SUMS`, click **Export ZIP**, and (if centralized S3 delivery is used) load the server's `0600` upload authorization file, click **Validate Config**, and click **Upload Evidence** -> **View Upload Receipt** to confirm `Uploaded — Verified` (see [AWS S3 Setup Guide](AWS_S3_SETUP_GUIDE.md)).
 
 ## 3. Fleet Rollout & Comparison (Servers 1–10)
 After running ServerFAT across all 10 R760 servers, collect all 10 `ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip` archives and run:

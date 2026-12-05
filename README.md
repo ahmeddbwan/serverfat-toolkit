@@ -4,7 +4,7 @@
 
 > **Design Principle:** *Simple to operate, powerful and reliable internally.*
 >
-> **Release & Qualification Status:** `v0.9.2` (**Pre-Release**). Hardened across mandatory safety and evidence-driven accuracy audits (`SF-001`–`SF-004`, `SF-015`–`SF-032`) and verified in automated tests, anonymized bare-metal evidence replay, Textual Pilot TUI tests, and Ubuntu 24.04 workflow checks. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes).
+> **Release & Qualification Status:** `v0.9.3` (**Pre-Release**). Hardened across safety/accuracy audits (`SF-001`–`SF-004`, `SF-015`–`SF-032`) and extended with scoped presigned AWS S3 evidence delivery, verified in automated software tests, anonymized evidence replay, controlled HTTP S3 integration tests, Textual Pilot TUI tests, and Ubuntu 24.04 workflow checks. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes).
 
 ---
 
@@ -57,7 +57,7 @@ On a clean Ubuntu 24.04 Server with internet access (or an offline bundle placed
 git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
 cd serverfat-toolkit
 # Recommended: check out a specific verified tag across all servers under test
-git checkout v0.9.2
+git checkout v0.9.3
 sudo ./serverfat.sh
 ```
 
@@ -70,7 +70,7 @@ What `sudo ./serverfat.sh` handles automatically:
 
 `serverfat.sh` **never** installs tools without approval and **never** auto-starts performance or stress tests on launch.
 
-For non-interactive CLI subcommands (`check`, `install-deps`, `discover`, `health`, `run`, `status`, `stop`, `resume`, `peer`, `report`, `export`, `compare`, `attach`), run:
+For non-interactive CLI subcommands (`check`, `install-deps`, `discover`, `health`, `run`, `status`, `stop`, `resume`, `peer`, `report`, `export`, `upload`, `compare`, `attach`), run:
 
 ```bash
 sudo ./serverfat.sh --help
@@ -101,7 +101,7 @@ Main sidebar sections (press `1`–`8` or use `Up`/`Down` + `Enter`):
 5. **System Stability** — Coordinated burn-in scope, reduced-scope warning when Storage/Network are omitted, duration setup, launch preview.
 6. **Redundancy Testing** — Guided technician-confirmed failover/reboot checks (never disconnects power or drives automatically).
 7. **Full Inspection** — Profile selector (`Quick`, `Standard`, `Full FAT`, `Dell-R760`, `Custom`), structured selection table, modification badge, `Restore Profile Defaults`, and Execution Preview.
-8. **Results & Reports** — Run history, Live Monitor attach, Resume, HTML report regeneration, ZIP export, TSR/CSV/SCP attachment, multi-server comparison.
+8. **Results & Reports** — Run history, Live Monitor attach, Resume, HTML report regeneration, ZIP export, AWS S3 presigned evidence upload & receipt inspection, TSR/CSV/SCP attachment, multi-server comparison.
 
 Additional keybindings: `m` (Live Execution Monitor), `r` (Refresh discovery/readiness), `Tab`/`Shift+Tab` (move focus), `Space`/`Enter` (toggle test row or press button), `Esc`/`q` (return to Overview / quit).
 
@@ -168,9 +168,9 @@ Each run directory writes:
 - `results.json`, `summary.csv`, `report.html`, `SHA256SUMS`
 - `evidence/tests/*.stdout.log`, `*.stderr.log`, raw JSON outputs, and `telemetry/latest.json`
 
-Use **Results & Reports -> Export ZIP** (or `sudo ./serverfat.sh export --run-dir ...`) to package `ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip`, attach pre/post Dell TSR/SCP/CSV artifacts (`attach`), and compare 2+ server runs (`compare`) grouped strictly by compatible hardware/profile/tool/parameter cohorts.
+Use **Results & Reports -> Export ZIP** (or `sudo ./serverfat.sh export --run-dir ...`) to package `ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip`, attach pre/post Dell TSR/SCP/CSV artifacts (`attach`), deliver finalized evidence to a centralized private AWS S3 bucket using expiring presigned upload authorizations (`upload` / `export --upload` — keeping local evidence intact), and compare 2+ server runs (`compare`) grouped strictly by compatible hardware/profile/tool/parameter cohorts.
 
-See also [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/SAFETY_AND_OPERATIONS.md](docs/SAFETY_AND_OPERATIONS.md), and [docs/R760_PILOT_PROCEDURE.md](docs/R760_PILOT_PROCEDURE.md).
+See also [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/AWS_S3_SETUP_GUIDE.md](docs/AWS_S3_SETUP_GUIDE.md), [docs/SAFETY_AND_OPERATIONS.md](docs/SAFETY_AND_OPERATIONS.md), and [docs/R760_PILOT_PROCEDURE.md](docs/R760_PILOT_PROCEDURE.md).
 
 ---
 
@@ -183,7 +183,7 @@ See also [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/SAFETY_AND_OPERATIONS.m
 
 ## Versioning, Releases & Automated Verification
 
-- Version is tracked in [app/__init__.py](app/__init__.py), [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md), Git tags (`v0.9.2`), and GitHub Releases (`--prerelease` until bare-metal qualification completes).
+- Version is tracked in [app/__init__.py](app/__init__.py), [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md), Git tags (`v0.9.3`), and GitHub Releases (`--prerelease` until bare-metal qualification completes).
 - GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) automatically verifies dependency installation, profile schema validation, `pytest` unit/integration/Textual TUI tests, CLI startup, clean-room `stream_bench.c` compilation, and portable tarball build/checksum integrity on unprivileged `ubuntu-24.04` runners.
 - **CI does not test physical servers:** no hardware stress workloads, destructive storage actions, or privileged hardware reads run in GitHub Actions.
 

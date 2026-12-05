@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 _DEFAULT_TOOLKIT_DIR = Path(__file__).resolve().parent.parent
 
@@ -131,3 +132,92 @@ def set_results_root(path: str | Path) -> Path:
 
 WORKER_LOCK = "worker.lock"
 TELEMETRY_INTERVAL_S = 5
+
+UPLOAD_DESTINATIONS = ("local_only", "local_and_s3")
+_DEFAULT_DELIVERY_SETTINGS: dict[str, Any] = {
+    "destination": "local_only",
+    "project_id": "",
+    "upload_auth_path": "",
+    "auto_upload": False,
+    "bandwidth_limit_kbps": None,
+    "connect_timeout_s": 15,
+    "read_timeout_s": 120,
+    "max_retries": 3,
+}
+
+
+def get_delivery_settings() -> dict[str, Any]:
+    """Return non-sensitive S3 delivery configuration persisted in settings.json."""
+    from app.util import read_json
+
+    cfg = read_json(settings_file(), {})
+    raw = cfg.get("evidence_delivery") if isinstance(cfg, dict) else None
+    out = dict(_DEFAULT_DELIVERY_SETTINGS)
+    if isinstance(raw, dict):
+        if raw.get("destination") in UPLOAD_DESTINATIONS:
+            out["destination"] = str(raw["destination"])
+        if raw.get("project_id") is not None:
+            out["project_id"] = str(raw["project_id"]).strip()
+        if raw.get("upload_auth_path") is not None:
+            out["upload_auth_path"] = str(raw["upload_auth_path"]).strip()
+        if "auto_upload" in raw:
+            out["auto_upload"] = bool(raw["auto_upload"])
+        bw = raw.get("bandwidth_limit_kbps")
+        if bw is not None and bw != "":
+            try:
+                bw_int = int(bw)
+                out["bandwidth_limit_kbps"] = bw_int if bw_int > 0 else None
+            except (TypeError, ValueError):
+                pass
+        for key, lo, hi in (("connect_timeout_s", 1, 120), ("read_timeout_s", 5, 1800), ("max_retries", 0, 10)):
+            if key in raw and raw[key] is not None:
+                try:
+                    out[key] = max(lo, min(hi, int(raw[key])))
+                except (TypeError, ValueError):
+                    pass
+    return out
+
+
+def save_delivery_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    """Validate and atomically persist non-sensitive delivery settings."""
+    from app.util import read_json, write_json
+
+    current = get_delivery_settings()
+    if "destination" in updates and updates["destination"] is not None:
+        dest = str(updates["destination"]).strip()
+        if dest not in UPLOAD_DESTINATIONS:
+            raise ValueError(f"Unsupported evidence destination '{dest}'. Expected one of {UPLOAD_DESTINATIONS}.")
+        current["destination"] = dest
+    if "project_id" in updates and updates["project_id"] is not None:
+        pid = str(updates["project_id"]).strip()
+        if pid:
+            from app.delivery.auth import validate_project_id
+            validate_project_id(pid)
+        current["project_id"] = pid
+    if "upload_auth_path" in updates and updates["upload_auth_path"] is not None:
+        ap = str(updates["upload_auth_path"]).strip()
+        current["upload_auth_path"] = str(Path(ap).expanduser()) if ap else ""
+    if "auto_upload" in updates and updates["auto_upload"] is not None:
+        current["auto_upload"] = bool(updates["auto_upload"])
+    if "bandwidth_limit_kbps" in updates:
+        bw = updates["bandwidth_limit_kbps"]
+        if bw is None or bw == "" or bw == 0:
+            current["bandwidth_limit_kbps"] = None
+        else:
+            bw_int = int(bw)
+            if bw_int < 0:
+                raise ValueError("bandwidth_limit_kbps must be positive or empty.")
+            current["bandwidth_limit_kbps"] = bw_int or None
+    for key, lo, hi in (("connect_timeout_s", 1, 120), ("read_timeout_s", 5, 1800), ("max_retries", 0, 10)):
+        if key in updates and updates[key] is not None:
+            val = int(updates[key])
+            if not (lo <= val <= hi):
+                raise ValueError(f"{key} must be between {lo} and {hi}.")
+            current[key] = val
+
+    cfg = read_json(settings_file(), {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg["evidence_delivery"] = current
+    write_json(settings_file(), cfg)
+    return current

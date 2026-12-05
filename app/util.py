@@ -1,6 +1,7 @@
 """Small shared helpers: safe command capture, atomic JSON IO, secret redaction."""
 from __future__ import annotations
 
+import base64
 import datetime as _dt
 import hashlib
 import json
@@ -14,6 +15,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit, urlunsplit
 
 # --------------------------------------------------------------------- time
 
@@ -41,14 +43,24 @@ def fmt_duration(seconds: float | int | None) -> str:
 
 # ----------------------------------------------------------------- secrets
 _SECRETS: set[str] = set()
+_PRESIGNED_URL_RE = re.compile(
+    r"(https?://[^\s\"'<>?]+)\?([^\s\"'<>]*(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|Signature=)[^\s\"'<>]*)",
+    re.IGNORECASE,
+)
 _SECRET_PATTERNS = [
     re.compile(r"(?i)(password|passwd|pwd|secret|auth_token|x-auth-token|token|authorization|credential|api_key)(\"?\s*[:=]\s*\"?)([^\s\",}]+)"),
     re.compile(r"(?i)(-(?:P)|--(?:bmc-password|password)\s+)(\S+)"),
     re.compile(r"(?i)(--(?:bmc-password|password)=)(\S+)"),
     re.compile(r"(?i)(Basic\s+|Bearer\s+)([A-Za-z0-9+/=._-]{8,})"),
     re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)"),
+    re.compile(r"(?i)(X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|aws_secret_access_key|aws_session_token)(\"?\s*[:=]\s*\"?)([^\s\",}&]+)"),
+    re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b"),
 ]
-_SENSITIVE_KEY_RE = re.compile(r"(?i)password|passwd|secret|auth_token|x-auth-token|token|authorization|credential|api_key")
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)password|passwd|secret|auth_token|x-auth-token|token|authorization|credential|api_key|"
+    r"put_url|head_url|presigned_url|signed_url|upload_url|aws_secret|aws_session|aws_access_key|"
+    r"x-amz-signature|x-amz-security-token"
+)
 
 
 def register_secret(value: str | None) -> None:
@@ -67,12 +79,33 @@ def redact(text: str) -> str:
         return text
     for secret in sorted(_SECRETS, key=len, reverse=True):
         text = text.replace(secret, "********")
+    text = _PRESIGNED_URL_RE.sub(lambda m: f"{m.group(1)}?<REDACTED_PRESIGNED_QUERY>", text)
     text = _SECRET_PATTERNS[0].sub(lambda m: m.group(1) + m.group(2) + "********", text)
     text = _SECRET_PATTERNS[1].sub(lambda m: m.group(1) + "********", text)
     text = _SECRET_PATTERNS[2].sub(lambda m: m.group(1) + "********", text)
     text = _SECRET_PATTERNS[3].sub(lambda m: m.group(1) + "********", text)
     text = _SECRET_PATTERNS[4].sub(lambda m: m.group(1) + "********" + m.group(3), text)
+    text = _SECRET_PATTERNS[5].sub(lambda m: m.group(1) + m.group(2) + "********", text)
+    text = _SECRET_PATTERNS[6].sub("********", text)
     return text
+
+
+def sanitize_url_for_display(url: str | None) -> str:
+    """Return URL scheme + host + path without query string or fragment."""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(str(url).strip())
+        if not parts.scheme or not parts.netloc:
+            return redact(str(url).split("?", 1)[0])
+        host = parts.hostname or parts.netloc
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        clean = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        if parts.query:
+            return f"{clean}?<REDACTED_PRESIGNED_QUERY>"
+        return clean
+    except Exception:
+        return redact(str(url).split("?", 1)[0])
 
 
 def redact_obj(obj: Any) -> Any:
@@ -145,6 +178,18 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_file_hex_and_b64(path: Path) -> tuple[str, str, int]:
+    """Return (sha256_hex, sha256_base64, size_bytes) in a single streaming pass."""
+    h = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+            size += len(chunk)
+    digest = h.digest()
+    return digest.hex(), base64.b64encode(digest).decode("ascii"), size
 
 
 def safe_name(value: str, default: str = "UNKNOWN") -> str:

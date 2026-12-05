@@ -291,6 +291,13 @@ class ExecutionEngine:
             from app.reporting.generator import generate_reports
             generate_reports(self.run_dir, self.state, self.profile, self.inventory, self.env_report.to_dict())
 
+            # Strictly post-run: upload finalized evidence snapshot if configured (never impacts hardware results).
+            try:
+                from app.delivery.s3 import run_automatic_upload_if_configured
+                run_automatic_upload_if_configured(self.run_dir, self.state)
+            except Exception:
+                pass
+
         return self.state
 
     def _monitoring_selftest(self) -> None:

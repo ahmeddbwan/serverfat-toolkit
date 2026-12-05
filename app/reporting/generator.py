@@ -4,6 +4,8 @@ from __future__ import annotations
 import csv
 import datetime as _dt
 import json
+import os
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -17,18 +19,74 @@ from app.profiles import dump_profile_yaml, load_profile
 from app.util import now_iso, read_json, redact, redact_obj, safe_name, sha256_file, write_json, write_text
 
 
+_DELIVERY_EXCLUDED_FILES = frozenset({
+    "upload-state.json",
+    "upload-receipt.json",
+    "upload-manifest.json",
+    "upload.lock",
+    "stop.request",
+})
+
+
+def _is_evidence_artifact(p: Path, run_dir: Path) -> bool:
+    """Return True if p is a hardware evidence file included in SHA256SUMS and ZIP."""
+    if not p.is_file():
+        return False
+    if p.name == "SHA256SUMS" or p.name in _DELIVERY_EXCLUDED_FILES or p.name.startswith(".") or p.suffix == ".zip":
+        return False
+    return True
+
+
 def write_sha256sums(run_dir: Path) -> Path:
     """Write SHA256SUMS for every artifact file in run_dir (verifiable via `sha256sum -c`)."""
     run_dir = Path(run_dir)
     sums_path = run_dir / "SHA256SUMS"
     lines: list[str] = []
     for p in sorted(run_dir.rglob("*")):
-        if not p.is_file() or p.name == "SHA256SUMS" or p.name.startswith("."):
+        if not _is_evidence_artifact(p, run_dir):
             continue
         rel = p.relative_to(run_dir).as_posix()
         lines.append(f"{sha256_file(p)}  {rel}")
     sums_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return sums_path
+
+
+def verify_sha256sums(run_dir: Path) -> tuple[bool, list[str]]:
+    """Verify every file listed in SHA256SUMS inside run_dir cleanly."""
+    run_dir = Path(run_dir).resolve()
+    sums_path = run_dir / "SHA256SUMS"
+    if not sums_path.is_file():
+        return False, ["Missing SHA256SUMS manifest in run directory."]
+    errors: list[str] = []
+    count = 0
+    for idx, line in enumerate(sums_path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        raw = line.strip()
+        if not raw:
+            continue
+        parts = raw.split("  ", 1)
+        if len(parts) != 2:
+            errors.append(f"Malformed SHA256SUMS entry at line {idx}")
+            continue
+        expected_hex, rel = parts[0].strip().lower(), parts[1].strip()
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            errors.append(f"Unsafe path in SHA256SUMS at line {idx}: {rel}")
+            continue
+        target = (run_dir / rel).resolve()
+        try:
+            target.relative_to(run_dir)
+        except ValueError:
+            errors.append(f"Path escapes run directory in SHA256SUMS: {rel}")
+            continue
+        if not target.is_file():
+            errors.append(f"Missing artifact listed in SHA256SUMS: {rel}")
+            continue
+        actual_hex = sha256_file(target).lower()
+        if actual_hex != expected_hex:
+            errors.append(f"SHA-256 mismatch for {rel}: expected {expected_hex}, got {actual_hex}")
+        count += 1
+    if count == 0 and not errors:
+        return False, ["SHA256SUMS contains no entries."]
+    return len(errors) == 0, errors
 
 
 def generate_reports(
@@ -204,29 +262,52 @@ def generate_reports(
     }
 
 
-def export_run_archive(run_dir: Path, out_dir: Path | None = None) -> Path:
-    """Create a portable ZIP archive e.g. ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip."""
+def export_run_archive(
+    run_dir: Path,
+    out_dir: Path | None = None,
+    *,
+    regenerate_reports: bool = True,
+    zip_filename: str | None = None,
+) -> Path:
+    """Create a verified portable ZIP archive e.g. ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip."""
     run_dir = Path(run_dir).resolve()
     raw = read_json(run_dir / "run-state.json")
     if not raw:
         raise FileNotFoundError(f"Missing run-state.json in {run_dir}")
     state = RunState.from_dict(raw)
-    generate_reports(run_dir, state=state)
+    req_files = ("results.json", "inventory.json", "summary.csv", "report.html", "SHA256SUMS")
+    if regenerate_reports or not all((run_dir / fn).is_file() for fn in req_files):
+        generate_reports(run_dir, state=state)
 
     stag = safe_name(state.service_tag, "UNKNOWN")
     date_str = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d")
     dest_dir = Path(out_dir).resolve() if out_dir else run_dir.parent
     dest_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = dest_dir / f"ServerFAT_{stag}_{date_str}.zip"
-    if zip_path.exists():
-        zip_path = dest_dir / f"ServerFAT_{stag}_{state.run_id}.zip"
+    if zip_filename:
+        zip_path = dest_dir / safe_name(zip_filename, f"ServerFAT_{stag}_{state.run_id}.zip")
+    else:
+        zip_path = dest_dir / f"ServerFAT_{stag}_{date_str}.zip"
+        if zip_path.exists():
+            zip_path = dest_dir / f"ServerFAT_{stag}_{state.run_id}.zip"
 
     prefix = f"ServerFAT_{stag}_{state.run_id}"
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(run_dir.rglob("*")):
-            if not p.is_file() or p.name.startswith("."):
-                continue
-            arcname = f"{prefix}/{p.relative_to(run_dir).as_posix()}"
-            zf.write(p, arcname)
+    fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=f".{zip_path.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in sorted(run_dir.rglob("*")):
+                if not p.is_file() or p.name.startswith(".") or p.name in _DELIVERY_EXCLUDED_FILES or p.suffix == ".zip":
+                    continue
+                arcname = f"{prefix}/{p.relative_to(run_dir).as_posix()}"
+                zf.write(p, arcname)
+        with zipfile.ZipFile(tmp_path, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise zipfile.BadZipFile(f"Corrupted ZIP entry during verification: {bad}")
+        os.replace(tmp_path, zip_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
     return zip_path
 

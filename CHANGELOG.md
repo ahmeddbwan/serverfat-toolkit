@@ -3,6 +3,18 @@
 All notable changes to ServerFAT are documented in this file.
 Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`). Releases before physical hardware pilot sign-off use `0.x.y` pre-release versions; `1.0.0` is reserved for post-qualification on physical target servers.
 
+## [0.9.3] - 2026-12-05 (Pre-Release)
+
+> **Qualification Status:** Preserves all `v0.9.2` safety and parsing hardening while adding secure, presigned-URL-based AWS S3 evidence delivery. Verified in automated software/fault-injection/controlled-HTTP tests, Textual Pilot TUI tests, and CI verification. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING (`v1.0.0` reserved).**
+
+### Added — Secure AWS S3 Evidence Upload Integration
+- **Presigned S3 Delivery Architecture (`app/delivery/`):** Added two delivery modes (`local_only`, `local_and_s3`) with durable local evidence retention (local files are never deleted on upload) and hardware inspection status kept strictly independent from upload status.
+- **Scoped Authorization & Secret Protection (`app/delivery/auth.py`, `schemas/upload-auth.schema.json`, `app/util.py`):** Enforces HTTPS endpoints, `0600` regular-file permissions on external authorization files, strict `projects/{project_id}/servers/{service_tag}/runs/{run_id}/` deterministic key/prefix checks, path-traversal blocking, SigV4 signed-header compatibility, expiration checks, and full redaction of presigned query strings and AWS key tokens across logs, reports, receipts, and ZIPs.
+- **Evidence Integrity, Retries & Receipts (`app/delivery/s3.py`, `app/reporting/generator.py`):** Verifies local `SHA256SUMS` and ZIP CRC before upload, excludes mutable delivery metadata from hardware `SHA256SUMS` and `evidence.zip`, uploads `upload-manifest.json` last, verifies `x-amz-checksum-sha256` (or reports `Uploaded — Verification Pending` without falsely treating ETag as MD5), handles bounded exponential-backoff retries on transient errors while failing fast on expiry/403/checksum mismatch, prevents uploads during active benchmarks/stress workloads, and persists atomic `upload-state.json` and `upload-receipt.json` per run.
+- **Administrator Authorization Utility (`scripts/generate_s3_upload_auth.py`):** Standalone admin-side generator (supporting both AWS SigV4 stdlib signing and `boto3` when installed) for scoped, expiring upload authorizations, including `--checksums-from-dir --sign-checksums` post-run refresh without re-running hardware tests.
+- **CLI, Auto-Upload & TUI Integration (`app/main.py`, `app/execution/engine.py`, `app/ui/app.py`):** Added `upload` subcommand, `run` delivery options, `export --upload`, strictly post-run automatic upload hooks, and compact AWS S3 controls + `UploadReceiptModal` inside **8. Results & Reports**.
+- **Documentation & Examples:** Added [docs/AWS_S3_SETUP_GUIDE.md](docs/AWS_S3_SETUP_GUIDE.md) and [docs/examples/upload-auth.example.json](docs/examples/upload-auth.example.json) with least-privilege IAM & private bucket policies.
+
 ## [0.9.2] - 2026-12-05 (Pre-Release)
 
 > **Qualification Status:** Verified in automated software/fault-injection tests (including anonymized bare-metal evidence replay), Textual Pilot TUI tests, and clean Ubuntu 24.04 CLI workflow verification. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING (`v1.0.0` reserved).**

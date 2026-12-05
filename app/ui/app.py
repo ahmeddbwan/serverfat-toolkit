@@ -1,6 +1,7 @@
 """Interactive Textual Terminal User Interface for ServerFAT."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import datetime as _dt
 from pathlib import Path
@@ -23,9 +24,18 @@ from textual.widgets import (
     SelectionList,
     Static,
 )
+from rich.markup import escape as rich_escape
 
 from app import __version__, config
 from app.adapters.parsers import collapse_backspaces, parse_memtester
+from app.delivery import (
+    UPLOAD_STATUS_LABELS,
+    check_s3_endpoint_connectivity,
+    get_run_delivery_summary,
+    load_and_validate_upload_auth,
+    read_upload_receipt,
+    upload_run_evidence,
+)
 from app.discovery.health import attach_external_evidence, collect_health_snapshot
 from app.discovery.inventory import discover_hardware
 from app.duration import (
@@ -58,7 +68,17 @@ from app.profiles import list_profiles, load_profile
 from app.reporting.compare import compare_runs
 from app.reporting.generator import export_run_archive, generate_reports
 from app.safety.guards import validate_storage_target
-from app.util import boot_id, fmt_duration, human_bytes, parse_iso, read_json, read_text, register_secret, which
+from app.util import (
+    boot_id,
+    fmt_duration,
+    human_bytes,
+    parse_iso,
+    read_json,
+    read_text,
+    redact,
+    register_secret,
+    which,
+)
 
 NAV_ITEMS: list[tuple[str, str]] = [
     ("overview", "1. System Overview"),
@@ -173,6 +193,52 @@ class BmcConfigModal(ModalScreen[dict[str, Any] | None]):
             })
         else:
             self.dismiss(None)
+
+
+class UploadReceiptModal(ModalScreen[None]):
+    """Read-only modal displaying the local S3 upload receipt (zero credentials/URLs)."""
+
+    def __init__(self, receipt: dict[str, Any]):
+        super().__init__()
+        self.receipt = receipt
+
+    def compose(self) -> ComposeResult:
+        r = self.receipt
+        header = rich_escape(
+            f"Run ID        : {r.get('run_id', '-')}\n"
+            f"Service Tag   : {r.get('service_tag', '-')}\n"
+            f"Project ID    : {r.get('project_id') or '-'}\n"
+            f"Destination   : s3://{r.get('bucket') or '-'}/{r.get('key_prefix') or ''} ({r.get('region') or '-'})\n"
+            f"Delivery      : {r.get('delivery_status_label') or r.get('delivery_status', '-')}\n"
+            f"Verification  : {r.get('remote_verification_status', '-')}\n"
+            f"Transferred   : {human_bytes(r.get('transferred_bytes'))} / {human_bytes(r.get('total_bytes'))} "
+            f"(Attempts: {r.get('attempt_count', 0)})\n"
+            f"Started/Ended : {r.get('started_at') or '-'} -> {r.get('completed_at') or '-'}\n"
+            f"Local Evidence: Preserved={r.get('local_evidence_preserved', True)} | "
+            f"HW Status Independent={r.get('inspection_status_independent', True)}"
+        )
+        lines = [header]
+        if r.get("remote_verification_note"):
+            lines.append(f"Note: {rich_escape(redact(str(r['remote_verification_note'])))}")
+        if r.get("last_error"):
+            lines.append(f"[red]Last Error: {rich_escape(redact(str(r['last_error'])))}[/red]")
+        objs = r.get("objects") or {}
+        if objs:
+            lines.append("\n[b]Uploaded / Tracked Objects:[/b]")
+            for name, o in objs.items():
+                sha_short = str(o.get("sha256_hex") or "")[:12]
+                lines.append(rich_escape(
+                    f"  - {name:20s} | {o.get('status', '-'):20s} | HTTP {o.get('http_status') or '-'} | "
+                    f"{human_bytes(o.get('size_bytes'))} | sha256={sha_short}.. | {o.get('remote_verification_status', '-')}"
+                ))
+        with Vertical(classes="modal-card"):
+            yield Static("[b]AWS S3 Upload Receipt[/b]")
+            yield Static("\n".join(lines), id="receipt-body")
+            with Horizontal(classes="action-bar"):
+                yield Button("Close", id="receipt-close", variant="primary")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(None)
 
 
 class DurationConfigModal(ModalScreen[dict[str, Any] | None]):
@@ -1063,35 +1129,117 @@ class ServerFATApp(App):
             self._rendering = False
 
     # ---------------------------------------------------- 8. Results/Reports
-    async def _render_reports(self) -> None:
-        pane = await self._clear_content()
-        await pane.mount(Static("8. Results, Reports, Resume & Comparison", classes="section-title"))
-        runs = list_runs()
-        is_active = bool(get_active_run())
-        dt = DataTable(id="runs-table", cursor_type="row")
-        await pane.mount(dt)
-        dt.add_columns("Run ID", "Service Tag", "Profile", "Status", "Updated", "Directory")
-        for r in runs:
-            dt.add_row(str(r["run_id"]), str(r["service_tag"]), str(r["profile_name"]),
-                       str(r["status"]), str(r["updated_at"]), _shorten_path(r["run_dir"], 38), key=str(r["run_dir"]))
+    def _format_s3_status_text(self, selected_run_dir: str | None = None) -> str:
+        dcfg = config.get_delivery_settings()
+        dest_lbl = "Local + AWS S3" if dcfg["destination"] == "local_and_s3" else "Local Only"
+        auth_p = dcfg.get("upload_auth_path") or ""
+        auth_state = "Not configured"
+        if auth_p:
+            val = load_and_validate_upload_auth(
+                auth_p,
+                expected_project_id=dcfg.get("project_id") or None,
+                check_permissions=True,
+                allow_insecure_loopback_for_tests=bool(getattr(self, "_allow_loopback_s3_for_tests", False)),
+            )
+            if val.valid and val.config:
+                auth_state = f"Valid (bucket={val.config.bucket}, run={val.config.run_id}, exp={val.effective_expires_at})"
+            elif val.expired:
+                auth_state = f"Authorization Expired (exp={val.effective_expires_at})"
+            elif val.auth_missing:
+                auth_state = "Authorization file not found"
+            else:
+                auth_state = f"Invalid ({redact('; '.join(val.errors[:1]))})"
 
-        sel_opts = [(f"{r['run_id']} ({r['service_tag']} - {r['status']})", r["run_dir"], i == 0)
-                    for i, r in enumerate(runs)]
-        await pane.mount(SelectionList(*sel_opts, id="runs-select"))
-        await pane.mount(Horizontal(
-            Button("Monitor / View", id="btn-go-mon"),
-            Button("Resume Run", id="btn-resume-run", variant="primary", disabled=is_active),
-            Button("Regenerate Report", id="btn-gen-report"),
-            classes="action-bar",
-        ))
-        await pane.mount(Horizontal(
-            Button("Export ZIP", id="btn-export-zip", variant="success"),
-            Button("Attach TSR/CSV/SCP", id="btn-attach-ext"),
-            Button("Compare Selected", id="btn-compare-runs"),
-            Button("Full Path", id="btn-show-full-path"),
-            classes="action-bar",
-        ))
-        await pane.mount(RichLog(id="log-box", highlight=False, markup=False))
+        deliv_line = "Selected Run: None"
+        if selected_run_dir:
+            rdir = Path(selected_run_dir)
+            deliv = get_run_delivery_summary(rdir)
+            tot = int(deliv.get("total_bytes") or 0)
+            sent = int(deliv.get("transferred_bytes") or 0)
+            pct = f" ({int(sent * 100 / tot)}%)" if tot > 0 else ""
+            prog = f"{human_bytes(sent)} / {human_bytes(tot)}{pct}" if tot > 0 else "-"
+            deliv_line = (
+                f"Selected Run: {rdir.name} | Delivery: {deliv['status_label']} | "
+                f"Progress: {prog} | Verify: {deliv['remote_verification_status']}"
+            )
+            if deliv.get("last_error"):
+                deliv_line += f"\nDelivery Error: {redact(deliv['last_error'])}"
+
+        return (
+            f"Destination: {dest_lbl} | Project: {dcfg.get('project_id') or '-'} | "
+            f"Auto-Upload: {'On' if dcfg.get('auto_upload') else 'Off'}\n"
+            f"Auth Config: {_shorten_path(auth_p, 38) if auth_p else '-'} [{auth_state}]\n"
+            f"{deliv_line}"
+        )
+
+    async def _render_reports(self) -> None:
+        self._rendering = True
+        try:
+            pane = await self._clear_content()
+            await pane.mount(Static("8. Results, Reports, Resume & Comparison", classes="section-title"))
+            runs = list_runs()
+            is_active = bool(get_active_run())
+            dt = DataTable(id="runs-table", cursor_type="row")
+            await pane.mount(dt)
+            dt.add_columns("Run ID", "Service Tag", "Profile", "Status", "Delivery", "Updated", "Directory")
+            for r in runs:
+                dt.add_row(
+                    str(r["run_id"]),
+                    str(r["service_tag"]),
+                    str(r["profile_name"]),
+                    str(r["status"]),
+                    str(r.get("upload_status_label") or UPLOAD_STATUS_LABELS["local_only"]),
+                    str(r["updated_at"]),
+                    _shorten_path(r["run_dir"], 32),
+                    key=str(r["run_dir"]),
+                )
+
+            sel_opts = [
+                (f"{r['run_id']} ({r['service_tag']} - {r['status']} | {r.get('upload_status_label', 'Local Only')})", r["run_dir"], i == 0)
+                for i, r in enumerate(runs)
+            ]
+            await pane.mount(SelectionList(*sel_opts, id="runs-select"))
+            await pane.mount(Horizontal(
+                Button("Monitor / View", id="btn-go-mon"),
+                Button("Resume Run", id="btn-resume-run", variant="primary", disabled=is_active),
+                Button("Regenerate Report", id="btn-gen-report"),
+                classes="action-bar",
+            ))
+            await pane.mount(Horizontal(
+                Button("Export ZIP", id="btn-export-zip", variant="success"),
+                Button("Attach TSR/CSV/SCP", id="btn-attach-ext"),
+                Button("Compare Selected", id="btn-compare-runs"),
+                Button("Full Path", id="btn-show-full-path"),
+                classes="action-bar",
+            ))
+
+            dcfg = config.get_delivery_settings()
+            default_rdir = runs[0]["run_dir"] if runs else None
+            await pane.mount(Static("AWS S3 Evidence Delivery (Local evidence is always preserved)", classes="sub-title"))
+            await pane.mount(Static(self._format_s3_status_text(default_rdir), id="s3-status-box", classes="info-box", markup=False))
+            await pane.mount(Horizontal(
+                Select([("Local Only", "local_only"), ("Local + AWS S3", "local_and_s3")],
+                       value=dcfg["destination"], id="sel-s3-dest"),
+                Input(value=dcfg.get("project_id") or "", placeholder="Project ID (e.g. dell-r760-batch1)", id="in-s3-project"),
+                Select([("Auto-Upload: Off", "off"), ("Auto-Upload: On", "on")],
+                       value="on" if dcfg.get("auto_upload") else "off", id="sel-s3-auto"),
+                classes="field-row",
+            ))
+            await pane.mount(Horizontal(
+                Input(value=dcfg.get("upload_auth_path") or "", placeholder="Path to upload-auth JSON (chmod 600)", id="in-s3-auth-path"),
+                Button("Save S3 Config", id="btn-s3-save"),
+                Button("Validate Config", id="btn-s3-validate"),
+                classes="field-row",
+            ))
+            await pane.mount(Horizontal(
+                Button("Upload Evidence", id="btn-s3-upload", variant="primary"),
+                Button("Retry Failed Upload", id="btn-s3-retry"),
+                Button("View Upload Receipt", id="btn-s3-receipt"),
+                classes="action-bar",
+            ))
+            await pane.mount(RichLog(id="log-box", highlight=False, markup=False))
+        finally:
+            self._rendering = False
 
     # ---------------------------------------------------------- Live Monitor
     async def _render_monitor(self) -> None:
@@ -1164,6 +1312,7 @@ class ServerFATApp(App):
 
         hdiff = raw.get("health_diff") or {}
         hw_warn_cnt = len(hdiff.get("critical_findings") or []) + len(hdiff.get("warnings") or [])
+        deliv_sum = get_run_delivery_summary(self.active_run_dir)
 
         try:
             crit_w = self.query_one("#mon-crit-banner", Static)
@@ -1187,7 +1336,7 @@ class ServerFATApp(App):
             f"Live Metrics: CPU={_fmt_val(tel.get('cpu_util_pct'), '%')} ({_fmt_val(tel.get('cpu_avg_mhz'), ' MHz')}) | "
             f"Temp={_fmt_val(tel.get('max_temp_c'), 'C')} | MemAvail={_fmt_val(tel.get('mem_available_mb'), ' MiB')} | "
             f"ECC_UE={_fmt_val(tel.get('ecc_ue_total'))} MCE={_fmt_val(tel.get('mce_count'))} | HW Warnings: {hw_warn_cnt}\n"
-            f"Evidence: {_shorten_path(self.active_run_dir)}"
+            f"Evidence: {_shorten_path(self.active_run_dir)} | Delivery: {deliv_sum['status_label']}"
         )
         try:
             self.query_one("#mon-summary", Static).update(summary)
@@ -1277,6 +1426,8 @@ class ServerFATApp(App):
             else:
                 lst.append(tid)
             await self._render_components()
+        elif event.data_table.id == "runs-table" and event.row_key.value:
+            self._refresh_s3_status_box(str(event.row_key.value))
 
     def _edit_duration_for_test(self, tid: str, rerender_section: str) -> None:
         spec = REGISTRY.get(tid)
@@ -1466,10 +1617,33 @@ class ServerFATApp(App):
         profile_modifications: list[str] | None = None,
     ) -> None:
         try:
+            launch_cfg = dict(self.run_config)
+            dcfg = config.get_delivery_settings()
+            launch_cfg.setdefault("evidence_destination", dcfg["destination"])
+            if dcfg.get("project_id") and not launch_cfg.get("project_id"):
+                launch_cfg["project_id"] = dcfg["project_id"]
+            if dcfg.get("upload_auth_path") and not launch_cfg.get("upload_auth_path"):
+                launch_cfg["upload_auth_path"] = dcfg["upload_auth_path"]
+            if "auto_upload" not in launch_cfg:
+                launch_cfg["auto_upload"] = dcfg.get("auto_upload", False)
+            if dcfg.get("bandwidth_limit_kbps") and not launch_cfg.get("upload_bandwidth_kbps"):
+                launch_cfg["upload_bandwidth_kbps"] = dcfg["bandwidth_limit_kbps"]
+            if launch_cfg.get("evidence_destination") == "local_and_s3" and launch_cfg.get("upload_auth_path") and not launch_cfg.get("authorized_run_id"):
+                stag_cur = str((self.inventory.get("system_identity") or {}).get("service_tag") or "").strip()
+                aval = load_and_validate_upload_auth(
+                    launch_cfg["upload_auth_path"],
+                    expected_project_id=launch_cfg.get("project_id") or None,
+                    expected_service_tag=stag_cur or None,
+                )
+                if aval.valid and aval.config:
+                    launch_cfg["authorized_run_id"] = aval.config.run_id
+                    if not launch_cfg.get("project_id"):
+                        launch_cfg["project_id"] = aval.config.project_id
+
             run_dir, state, _, _ = create_run_workspace(
                 profile_name,
                 selected_tests=selected_tests,
-                run_config=self.run_config,
+                run_config=launch_cfg,
                 bmc_cfg=self.bmc_cfg,
                 inventory=self.inventory,
                 env_report=self.env_report,
@@ -1521,6 +1695,13 @@ class ServerFATApp(App):
             self.run_config["network_interface"] = str(event.value)
         elif sid == "sel-net-dir" and event.value:
             self.run_config["network_direction"] = str(event.value)
+
+    async def on_selection_list_selected_changed(self, event: SelectionList.SelectedChanged) -> None:
+        if self._rendering:
+            return
+        if event.selection_list.id == "runs-select":
+            sel = self._selected_run_dirs()
+            self._refresh_s3_status_box(sel[0] if sel else None)
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
@@ -1673,6 +1854,14 @@ class ServerFATApp(App):
                 return
             out = compare_runs(sel, config.results_root() / "comparisons")
             self.notify(f"Comparison report written: {out['html_path']}")
+        elif bid == "btn-s3-save":
+            self._save_s3_inputs()
+        elif bid == "btn-s3-validate":
+            self._validate_s3_inputs()
+        elif bid in ("btn-s3-upload", "btn-s3-retry"):
+            await self._upload_selected_run(retry=(bid == "btn-s3-retry"))
+        elif bid == "btn-s3-receipt":
+            self._show_selected_upload_receipt()
 
     async def _resume_run_dir(self, run_dir: Path) -> None:
         if get_active_run():
@@ -1740,6 +1929,132 @@ class ServerFATApp(App):
             return [str(x) for x in self.query_one("#runs-select", SelectionList).selected]
         except Exception:
             return []
+
+    def _read_s3_form_values(self) -> dict[str, Any]:
+        dest = str(self.query_one("#sel-s3-dest", Select).value or "local_only")
+        pid = self.query_one("#in-s3-project", Input).value.strip()
+        auto = str(self.query_one("#sel-s3-auto", Select).value or "off") == "on"
+        auth_p = self.query_one("#in-s3-auth-path", Input).value.strip()
+        return {
+            "destination": dest,
+            "project_id": pid,
+            "auto_upload": auto,
+            "upload_auth_path": auth_p,
+        }
+
+    def _refresh_s3_status_box(self, run_dir: str | None = None) -> None:
+        sel = run_dir or (self._selected_run_dirs()[:1] or [None])[0]
+        try:
+            self.query_one("#s3-status-box", Static).update(self._format_s3_status_text(sel))
+        except Exception:
+            pass
+
+    def _save_s3_inputs(self) -> dict[str, Any] | None:
+        try:
+            vals = self._read_s3_form_values()
+            saved = config.save_delivery_settings(vals)
+            self._refresh_s3_status_box()
+            self.notify(f"Saved S3 delivery config: {saved['destination']} (auto={saved['auto_upload']})")
+            return saved
+        except Exception as exc:
+            self.notify(f"Invalid S3 config: {redact(str(exc))}", severity="error")
+            return None
+
+    def _validate_s3_inputs(self) -> None:
+        saved = self._save_s3_inputs()
+        if saved is None:
+            return
+        sel = self._selected_run_dirs()[:1]
+        st_raw = read_json(Path(sel[0]) / "run-state.json", {}) if sel else {}
+        val = load_and_validate_upload_auth(
+            saved.get("upload_auth_path"),
+            expected_project_id=saved.get("project_id") or None,
+            expected_service_tag=(st_raw or {}).get("service_tag"),
+            expected_run_id=(st_raw or {}).get("run_id"),
+            check_permissions=True,
+            allow_insecure_loopback_for_tests=bool(getattr(self, "_allow_loopback_s3_for_tests", False)),
+        )
+        try:
+            log = self.query_one("#log-box", RichLog)
+            if val.valid and val.config:
+                msg = (
+                    f"S3 Auth VALID: bucket={val.config.bucket} prefix={val.config.key_prefix} "
+                    f"expires={val.effective_expires_at} objects={len(val.config.objects)}"
+                )
+                if not get_active_run():
+                    _, conn_msg = check_s3_endpoint_connectivity(val.config.bucket, val.config.region, timeout_s=3.0)
+                    msg += f" | {conn_msg}"
+                log.write(msg)
+                self.notify("S3 upload authorization validated.")
+            else:
+                err_txt = redact("; ".join(val.errors))
+                log.write(f"S3 Auth INVALID: {err_txt}")
+                self.notify(f"S3 Auth invalid: {err_txt}", severity="error")
+        except Exception:
+            pass
+        self._refresh_s3_status_box()
+
+    async def _upload_selected_run(self, *, retry: bool = False) -> None:
+        sel = self._selected_run_dirs()[:1]
+        if not sel:
+            self.notify("Select a run first.", severity="warning")
+            return
+        saved = self._save_s3_inputs()
+        if saved is None:
+            return
+        run_dir = Path(sel[0])
+        auth_p = saved.get("upload_auth_path") or None
+        pid = saved.get("project_id") or None
+        try:
+            self.query_one("#s3-status-box", Static).update(
+                f"Uploading run {run_dir.name} to AWS S3 (verifying local SHA256SUMS first)..."
+            )
+        except Exception:
+            pass
+
+        def _do_upload() -> dict[str, Any]:
+            return upload_run_evidence(
+                run_dir,
+                auth_path=auth_p,
+                project_id=pid,
+                allow_insecure_loopback_for_tests=bool(getattr(self, "_allow_loopback_s3_for_tests", False)),
+                check_permissions=not bool(getattr(self, "_skip_s3_perm_check_for_tests", False)),
+            )
+
+        try:
+            res = _do_upload() if self.sync_execution else await asyncio.to_thread(_do_upload)
+            try:
+                log = self.query_one("#log-box", RichLog)
+                st = res.get("state") or {}
+                log.write(
+                    f"S3 {'Retry' if retry else 'Upload'}: {res['status_label']} | "
+                    f"{human_bytes(st.get('transferred_bytes'))}/{human_bytes(st.get('total_bytes'))} | "
+                    f"verify={st.get('remote_verification_status')}"
+                )
+                if res.get("error"):
+                    log.write(f"Detail: {redact(str(res['error']))}")
+            except Exception:
+                pass
+            await self._render_reports()
+            self.notify(
+                f"S3 Delivery: {res['status_label']}",
+                severity="information" if res.get("ok") else "error",
+            )
+        except Exception as exc:
+            msg = redact(str(exc))
+            self.notify(f"Upload failed: {msg}", severity="error")
+            self._refresh_s3_status_box(str(run_dir))
+
+    def _show_selected_upload_receipt(self) -> None:
+        sel = self._selected_run_dirs()[:1]
+        if not sel:
+            self.notify("Select a run first.", severity="warning")
+            return
+        rcpt = read_upload_receipt(Path(sel[0]))
+        if not rcpt:
+            self.notify("No upload receipt recorded for this run yet.", severity="warning")
+            return
+        self.push_screen(UploadReceiptModal(rcpt))
 
     def _handle_install_deps(self) -> None:
         async def _after_confirm(ok: bool | None) -> None:

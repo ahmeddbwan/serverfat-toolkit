@@ -1,0 +1,81 @@
+{
+  "schema_version": "1.0",
+  "auth_type": "s3_presigned_urls",
+  "generated_at": "2026-12-05T12:00:00+00:00",
+  "expires_at": "2026-12-06T12:00:00+00:00",
+  "region": "us-east-1",
+  "bucket": "example-serverfat-evidence",
+  "project_id": "dell-r760-pilot-01",
+  "service_tag": "R760DEMO01",
+  "run_id": "R760DEMO01_20261205_120000",
+  "key_prefix": "projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/",
+  "checksum_mode": "sha256",
+  "sse_algorithm": "AES256",
+  "kms_key_id": null,
+  "notes": "DOCUMENTATION EXAMPLE ONLY — placeholder host/signature; replace with scripts/generate_s3_upload_auth.py output.",
+  "objects": {
+    "evidence.zip": {
+      "key": "projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/evidence.zip",
+      "put_url": "https://example-serverfat-evidence.s3.us-east-1.amazonaws.com/projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/evidence.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261205%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261205T120000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=content-type%3Bhost%3Bx-amz-server-side-encryption&X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000",
+      "content_type": "application/zip",
+      "expires_at": "2026-12-06T12:00:00+00:00",
+      "required_headers": {
+        "x-amz-server-side-encryption": "AES256"
+      }
+    },
+    "results.json": {
+      "key": "projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/results.json",
+      "put_url": "https://example-serverfat-evidence.s3.us-east-1.amazonaws.com/projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/results.json?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261205%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261205T120000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=content-type%3Bhost%3Bx-amz-server-side-encryption&X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000",
+      "content_type": "application/json",
+      "expires_at": "2026-12-06T12:00:00+00:00",
+      "required_headers": {
+        "x-amz-server-side-encryption": "AES256"
+      }
+    },
+    "inventory.json": {
+      "key": "projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/inventory.json",
+      "put_url": "https://example-serverfat-evidence.s3.us-east-1.amazonaws.com/projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/inventory.json?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261205%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261205T120000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=content-type%3Bhost%3Bx-amz-server-side-encryption&X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000",
+      "content_type": "application/json",
+      "expires_at": "2026-12-06T12:00:00+00:00",
+      "required_headers": {
+        "x-amz-server-side-encryption": "AES256"
+      }
+    },
+    "summary.csv": {
+      "key": "projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/summary.csv",
+      "put_url": "https://example-serverfat-evidence.s3.us-east-1.amazonaws.com/projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/summary.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261205%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261205T120000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=content-type%3Bhost%3Bx-amz-server-side-encryption&X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000",
+      "content_type": "text/csv; charset=utf-8",
+      "expires_at": "2026-12-06T12:00:00+00:00",
+      "required_headers": {
+        "x-amz-server-side-encryption": "AES256"
+      }
+    },
+    "report.html": {
+      "key": "projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/report.html",
+      "put_url": "https://example-serverfat-evidence.s3.us-east-1.amazonaws.com/projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/report.html?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261205%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261205T120000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=content-type%3Bhost%3Bx-amz-server-side-encryption&X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000",
+      "content_type": "text/html; charset=utf-8",
+      "expires_at": "2026-12-06T12:00:00+00:00",
+      "required_headers": {
+        "x-amz-server-side-encryption": "AES256"
+      }
+    },
+    "SHA256SUMS": {
+      "key": "projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/SHA256SUMS",
+      "put_url": "https://example-serverfat-evidence.s3.us-east-1.amazonaws.com/projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/SHA256SUMS?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261205%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261205T120000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=content-type%3Bhost%3Bx-amz-server-side-encryption&X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000",
+      "content_type": "text/plain; charset=utf-8",
+      "expires_at": "2026-12-06T12:00:00+00:00",
+      "required_headers": {
+        "x-amz-server-side-encryption": "AES256"
+      }
+    },
+    "upload-manifest.json": {
+      "key": "projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/upload-manifest.json",
+      "put_url": "https://example-serverfat-evidence.s3.us-east-1.amazonaws.com/projects/dell-r760-pilot-01/servers/R760DEMO01/runs/R760DEMO01_20261205_120000/upload-manifest.json?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261205%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261205T120000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=content-type%3Bhost%3Bx-amz-server-side-encryption&X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000",
+      "content_type": "application/json",
+      "expires_at": "2026-12-06T12:00:00+00:00",
+      "required_headers": {
+        "x-amz-server-side-encryption": "AES256"
+      }
+    }
+  }
+}
