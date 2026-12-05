@@ -25,6 +25,7 @@ from textual.widgets import (
 )
 
 from app import __version__, config
+from app.adapters.parsers import collapse_backspaces, parse_memtester
 from app.discovery.health import attach_external_evidence, collect_health_snapshot
 from app.discovery.inventory import discover_hardware
 from app.duration import (
@@ -57,7 +58,7 @@ from app.profiles import list_profiles, load_profile
 from app.reporting.compare import compare_runs
 from app.reporting.generator import export_run_archive, generate_reports
 from app.safety.guards import validate_storage_target
-from app.util import fmt_duration, human_bytes, parse_iso, read_json, read_text, register_secret
+from app.util import boot_id, fmt_duration, human_bytes, parse_iso, read_json, read_text, register_secret, which
 
 NAV_ITEMS: list[tuple[str, str]] = [
     ("overview", "1. System Overview"),
@@ -79,6 +80,26 @@ _READINESS_BADGE: dict[TestReadinessState, str] = {
 }
 
 _UNIT_OPTIONS = [("Seconds", "seconds"), ("Minutes", "minutes"), ("Hours", "hours")]
+
+
+def _fmt_val(v: Any, suffix: str = "", unavail: str = "Unavailable") -> str:
+    if v is None or v == "":
+        return unavail
+    return f"{v}{suffix}"
+
+
+def _shorten_path(p: str | Path | None, max_len: int = 46) -> str:
+    if not p:
+        return "-"
+    s = str(p)
+    if len(s) <= max_len:
+        return s
+    parts = Path(s).parts
+    if len(parts) >= 3:
+        tail = "/".join(parts[-2:])
+        if len(tail) + 6 <= max_len:
+            return f"{parts[0]}.../{tail}"
+    return f"...{s[-(max_len - 3):]}"
 
 
 class ConfirmModal(ModalScreen[bool]):
@@ -234,12 +255,13 @@ class ExecutionPreviewModal(ModalScreen[bool]):
             yield Static(f"[b]Execution Preview — {p['title']}[/b]")
             summary = (
                 f"Profile        : {p['profile_label']}\n"
+                f"Platform Scope : {p['scope_label']}\n"
                 f"Selected Tests : {len(p['selected_ids'])}  "
                 f"(Ready: {len(p['ready_rows'])} | Blocked/Not Ready: {len(p['blocked_rows'])})\n"
-                f"Est. Ready Time: {format_duration_human(p['est_ready_s'])}  "
-                f"(All Selected: {format_duration_human(p['est_total_s'])})\n"
+                f"Duration Plan  : {p['duration_summary']}\n"
+                f"Monitoring     : {p['monitoring_summary']}\n"
                 f"Targets        : {p['targets_summary']}\n"
-                f"Evidence Path  : {p['evidence_root']}"
+                f"Evidence Path  : {_shorten_path(p['evidence_root'])}"
             )
             yield Static(summary, classes="info-box")
             if p["safety_warnings"]:
@@ -442,10 +464,17 @@ class ServerFATApp(App):
         model = sys_id.get("model") or "Unknown Model"
         stag = sys_id.get("service_tag") or "UNKNOWN"
         env_lbl = self.env_report.environment_type if self.env_report else "unknown"
+        eclass = getattr(self.env_report, "execution_class", "unknown") if self.env_report else "unknown"
+        scope_tag = {
+            "bare_metal_supported": "BARE-METAL QUAL",
+            "virtual_software_validation": "VM SW VALIDATION ONLY",
+            "container_unsupported": "UNSUPPORTED (CONTAINER)",
+            "bare_metal_unsupported": "UNSUPPORTED OS/ARCH",
+        }.get(eclass, env_lbl)
         r_str, h_str, e_str = self._compute_header_status()
         txt = (
             f"[b]ServerFAT v{__version__}[/b]  |  {mfg} {model}  |  "
-            f"Service Tag: [b]{stag}[/b]  |  Env: {env_lbl}\n"
+            f"Tag: [b]{stag}[/b]  |  {scope_tag}\n"
             f"Readiness: {r_str}  |  Health: {h_str}  |  Execution: {e_str}"
         )
         try:
@@ -578,9 +607,19 @@ class ServerFATApp(App):
         env = self.env_report
 
         await pane.mount(Static("1. System Overview", classes="section-title"))
+        h = self.baseline_health
+        if h and ((h.ecc_ue_total or 0) > 0 or (h.mce_count or 0) > 0 or bool(h.bmc_sel_critical)):
+            await pane.mount(Static(
+                f"CRITICAL HARDWARE HEALTH ALERT: ECC_UE={_fmt_val(h.ecc_ue_total)} | "
+                f"MCE={_fmt_val(h.mce_count)} | SEL_CRIT={len(h.bmc_sel_critical or [])}",
+                classes="crit-banner",
+            ))
+        if env and env.global_blockers:
+            await pane.mount(Static("BLOCKERS: " + "; ".join(env.global_blockers), classes="crit-banner"))
         if env and env.environment_type != "bare_metal":
             await pane.mount(Static(
-                f"LIMITATION ({env.environment_type}, virt={env.virtualization}): " + " ".join(env.limitations),
+                f"SOFTWARE VALIDATION / NON-QUALIFICATION SCOPE ({env.execution_class}, virt={env.virtualization}): "
+                + " ".join(env.limitations),
                 classes="warn-banner",
             ))
 
@@ -604,7 +643,7 @@ class ServerFATApp(App):
             f"Tools        : {ready_tools}/{total_tools} ready | Persistent Storage: "
             f"{'OK' if (env and env.persistent_storage_ok) else 'Volatile/Action Required'}\n"
             f"Run Status   : {'ACTIVE ' + active['run_id'] if active else ('Latest ' + latest['run_id'] + ' [' + str(latest['status']) + ']' if latest else 'Idle')}\n"
-            f"Evidence Dir : {config.results_root()}"
+            f"Evidence Dir : {_shorten_path(config.results_root())}"
         )
         await pane.mount(Static(txt, classes="info-box"))
 
@@ -617,6 +656,7 @@ class ServerFATApp(App):
         await pane.mount(Horizontal(
             Button("Live Monitor", id="btn-go-mon"),
             Button("Results & Reports", id="btn-go-rep"),
+            Button("Full Evidence Path", id="btn-show-full-path"),
             classes="action-bar",
         ))
 
@@ -634,6 +674,14 @@ class ServerFATApp(App):
         await pane.mount(Horizontal(
             Button("Set Evidence Path", id="btn-set-evidence"),
             Button("Configure BMC/Redfish", id="btn-cfg-bmc"),
+            *(
+                [Button(
+                    "Disable VM Validation" if self.run_config.get("software_validation_mode") else "Enable VM Validation",
+                    id="btn-toggle-vm-val",
+                )]
+                if env and getattr(env, "execution_class", "") == "virtual_software_validation"
+                else []
+            ),
             classes="action-bar",
         ))
 
@@ -669,8 +717,9 @@ class ServerFATApp(App):
             if h:
                 await pane.mount(Static(
                     f"Snapshot: {h.label} @ {h.collected_at} | Boot ID: {h.boot_id[:12]}...\n"
-                    f"ECC CE/UE: {h.ecc_ce_total} / {h.ecc_ue_total} | MCE: {h.mce_count} | "
-                    f"Thermal Throttles: {h.thermal_throttle_events} | BMC SEL: {h.bmc_sel_count}\n"
+                    f"ECC CE/UE: {_fmt_val(h.ecc_ce_total)} / {_fmt_val(h.ecc_ue_total)} | "
+                    f"MCE: {_fmt_val(h.mce_count)} | "
+                    f"Thermal Throttles: {_fmt_val(h.thermal_throttle_events)} | BMC SEL: {_fmt_val(h.bmc_sel_count)}\n"
                     f"Limitations: {'; '.join(h.limitations) or 'None'}",
                     classes="info-box",
                 ))
@@ -742,14 +791,14 @@ class ServerFATApp(App):
             pc = inv.get("power_cooling") or {}
             await pane.mount(Static(
                 f"PSUs: {len(pc.get('psus', []))} | Fans: {len(pc.get('fans', []))} | "
-                f"Temp Sensors: {len(pc.get('temperatures', []))} | Power: {pc.get('power_watts') or 'Unavailable'} W",
+                f"Temp Sensors: {len(pc.get('temperatures', []))} | Power: {_fmt_val(pc.get('power_watts'), ' W')}",
                 classes="info-box",
             ))
             dt = DataTable()
             await pane.mount(dt)
             dt.add_columns("Sensor", "Reading", "Max", "Crit")
             for t in pc.get("temperatures", [])[:20]:
-                dt.add_row(str(t.get("label")), f"{t.get('temp_c')} C", str(t.get("max_c") or "-"), str(t.get("crit_c") or "-"))
+                dt.add_row(str(t.get("label")), _fmt_val(t.get("temp_c"), " C"), _fmt_val(t.get("max_c"), " C", "-"), _fmt_val(t.get("crit_c"), " C", "-"))
 
     # --------------------------------------------------- 4. Component Testing
     async def _render_components(self) -> None:
@@ -779,12 +828,31 @@ class ServerFATApp(App):
                     classes="field-row",
                 ))
             elif cat == "memory":
+                custom_mib = self.run_config.get("mem_custom_mib")
+                numa_nodes = sorted(((self.inventory.get("cpu") or {}).get("numa_nodes") or {}).keys())
+                numa_opts = [("NUMA: Auto", "auto")] + [(f"NUMA Node {n}", str(n)) for n in numa_nodes]
+                if len(numa_nodes) >= 2 and which("numactl"):
+                    numa_opts.append(("NUMA-Parallel", "parallel"))
+                cur_numa = "parallel" if self.run_config.get("mem_numa_parallel") else str(self.run_config.get("mem_numa_node") or "auto")
+                if cur_numa not in {v for _, v in numa_opts}:
+                    cur_numa = "auto"
+                cur_pct = str(self.run_config.get("mem_alloc_pct", "0.65"))
+                pct_opts = [("Safe Auto: 25%", "0.25"), ("Safe Auto: 50%", "0.50"), ("Safe Auto: 65%", "0.65"), ("Safe Auto: 75%", "0.75")]
+                if cur_pct not in {v for _, v in pct_opts}:
+                    cur_pct = "0.65"
+                cur_passes = str(self.run_config.get("memtester_passes", "1"))
+                if cur_passes not in ("1", "2", "4"):
+                    cur_passes = "1"
+                await pane.mount(Static(
+                    f"Memory Mode: {'Custom ' + str(custom_mib) + ' MiB' if custom_mib else 'Safe Auto (' + str(int(float(cur_pct) * 100)) + '% Avail)'} | "
+                    f"Passes={cur_passes} | NUMA={cur_numa}",
+                    classes="info-box",
+                ))
                 await pane.mount(Horizontal(
-                    Select(
-                        [("Safe Allocation: 25% Avail", "0.25"), ("Safe Allocation: 50% Avail", "0.50"),
-                         ("Safe Allocation: 65% Avail", "0.65"), ("Safe Allocation: 75% Avail", "0.75")],
-                        value=str(self.run_config.get("mem_alloc_pct", "0.65")), id="sel-mem-pct",
-                    ),
+                    Select(pct_opts, value=cur_pct, id="sel-mem-pct"),
+                    Select([("Passes: 1", "1"), ("Passes: 2", "2"), ("Passes: 4", "4")], value=cur_passes, id="sel-mem-passes"),
+                    Select(numa_opts, value=cur_numa, id="sel-mem-numa"),
+                    Button("Custom MiB/GiB", id="btn-mem-custom"),
                     classes="field-row",
                 ))
             elif cat == "storage":
@@ -916,12 +984,20 @@ class ServerFATApp(App):
     async def _render_inspection(self) -> None:
         self._rendering = True
         try:
-            pane = await self._clear_content()
-            await pane.mount(Static("7. Full Inspection Plan & Profile Builder", classes="section-title"))
-
             profs = list_profiles()
             prof_opts = [(f"{p['name'].title()} — {p['description'][:48]}", p["name"]) for p in profs if "error" not in p]
             prof_opts.append(("Custom Inspection", "custom"))
+
+            prof = self._current_profile_dict()
+            diff_notes = self._profile_diff_notes()
+            mandatory_set = set((prof.get("tests") or {}).get("mandatory") or [])
+            selected_set = set(self.inspection_selected)
+            readiness_map: dict[str, Any] = {}
+            for s in REGISTRY.values():
+                readiness_map[s.test_id] = resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config)
+
+            pane = await self._clear_content()
+            await pane.mount(Static("7. Full Inspection Plan & Profile Builder", classes="section-title"))
 
             await pane.mount(Horizontal(
                 Select(prof_opts, value=self.selected_profile, id="sel-profile"),
@@ -929,18 +1005,10 @@ class ServerFATApp(App):
                 classes="field-row",
             ))
 
-            prof = self._current_profile_dict()
-            diff_notes = self._profile_diff_notes()
             badge = f"[yellow]Modified from {self.selected_profile} ({', '.join(diff_notes)})[/yellow]" if (
                 diff_notes and self.selected_profile != "custom"
             ) else f"[green]Profile: {prof['name']}[/green]"
             await pane.mount(Static(f"{badge} — {prof['description']}", classes="status-bar"))
-
-            mandatory_set = set((prof.get("tests") or {}).get("mandatory") or [])
-            selected_set = set(self.inspection_selected)
-            readiness_map: dict[str, Any] = {}
-            for s in REGISTRY.values():
-                readiness_map[s.test_id] = resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config)
 
             dt = DataTable(id="insp-table", cursor_type="row")
             await pane.mount(dt)
@@ -960,14 +1028,21 @@ class ServerFATApp(App):
                     key=s.test_id,
                 )
 
-            est = estimate_inspection_duration(self.inspection_selected, prof, self.run_config, REGISTRY, readiness_map)
+            est = estimate_inspection_duration(
+                self.inspection_selected, prof, self.run_config, REGISTRY, readiness_map, inventory=self.inventory
+            )
             ready_cnt = sum(1 for tid in self.inspection_selected if readiness_map.get(tid) and readiness_map[tid].ready)
             blk_cnt = len(self.inspection_selected) - ready_cnt
+            dur_lbl = (
+                f"{format_duration_human(est['total_low_s'])}..{format_duration_human(est['total_high_s'])} (uncertain)"
+                if est.get("uncertain")
+                else format_duration_human(est["total_ready_s"])
+            )
             await pane.mount(Static(
                 f"Selected: [b]{len(self.inspection_selected)}[/b]  |  "
                 f"Ready: [green]{ready_cnt}[/green]  |  Blocked/Not Ready: [yellow]{blk_cnt}[/yellow]  |  "
-                f"Est. Ready Time: [b]{format_duration_human(est['total_ready_s'])}[/b]  "
-                f"(All Selected: {format_duration_human(est['total_selected_s'])})",
+                f"Duration Plan: [b]{dur_lbl}[/b]  "
+                f"(Ready Known+Est: {format_duration_human(est['total_ready_s'])})",
                 id="insp-summary-bar",
                 classes="status-bar",
             ))
@@ -992,19 +1067,20 @@ class ServerFATApp(App):
         pane = await self._clear_content()
         await pane.mount(Static("8. Results, Reports, Resume & Comparison", classes="section-title"))
         runs = list_runs()
+        is_active = bool(get_active_run())
         dt = DataTable(id="runs-table", cursor_type="row")
         await pane.mount(dt)
         dt.add_columns("Run ID", "Service Tag", "Profile", "Status", "Updated", "Directory")
         for r in runs:
             dt.add_row(str(r["run_id"]), str(r["service_tag"]), str(r["profile_name"]),
-                       str(r["status"]), str(r["updated_at"]), str(r["run_dir"]), key=str(r["run_dir"]))
+                       str(r["status"]), str(r["updated_at"]), _shorten_path(r["run_dir"], 38), key=str(r["run_dir"]))
 
         sel_opts = [(f"{r['run_id']} ({r['service_tag']} - {r['status']})", r["run_dir"], i == 0)
                     for i, r in enumerate(runs)]
         await pane.mount(SelectionList(*sel_opts, id="runs-select"))
         await pane.mount(Horizontal(
             Button("Monitor / View", id="btn-go-mon"),
-            Button("Resume Run", id="btn-resume-run", variant="primary"),
+            Button("Resume Run", id="btn-resume-run", variant="primary", disabled=is_active),
             Button("Regenerate Report", id="btn-gen-report"),
             classes="action-bar",
         ))
@@ -1012,6 +1088,7 @@ class ServerFATApp(App):
             Button("Export ZIP", id="btn-export-zip", variant="success"),
             Button("Attach TSR/CSV/SCP", id="btn-attach-ext"),
             Button("Compare Selected", id="btn-compare-runs"),
+            Button("Full Path", id="btn-show-full-path"),
             classes="action-bar",
         ))
         await pane.mount(RichLog(id="log-box", highlight=False, markup=False))
@@ -1020,14 +1097,17 @@ class ServerFATApp(App):
     async def _render_monitor(self) -> None:
         pane = await self._clear_content()
         await pane.mount(Static("Live Execution Monitor", classes="section-title"))
+        await pane.mount(Static("", id="mon-crit-banner"))
         await pane.mount(Static("Loading run status...", id="mon-summary", classes="info-box"))
         dt = DataTable(id="mon-table")
         await pane.mount(dt)
         dt.add_columns("Test", "Target", "Execution", "Acceptance", "Configured", "Actual", "Reason / Key Metric")
+        is_active = bool(get_active_run())
         await pane.mount(Horizontal(
-            Button("Stop Safely", id="btn-stop-run", variant="error"),
-            Button("Resume Run", id="btn-mon-resume", variant="primary"),
+            Button("Stop Safely", id="btn-stop-run", variant="error", disabled=not is_active),
+            Button("Resume Run", id="btn-mon-resume", variant="primary", disabled=is_active),
             Button("Switch Log View", id="btn-mon-log-mode"),
+            Button("Full Path", id="btn-show-full-path"),
             classes="action-bar",
         ))
         await pane.mount(Horizontal(
@@ -1052,32 +1132,62 @@ class ServerFATApp(App):
         failed = sum(1 for r in results.values() if r.get("acceptance_status") == "fail")
         total = max(1, len(results))
 
+        run_status = str(raw.get("status") or "")
+        is_running = bool(get_active_run()) or run_status == "running"
+        try:
+            self.query_one("#btn-mon-resume", Button).disabled = is_running
+            self.query_one("#btn-stop-run", Button).disabled = not is_running
+        except Exception:
+            pass
+
         cur_tid = raw.get("current_test_id")
         cur_name = REGISTRY[cur_tid].name if cur_tid and cur_tid in REGISTRY else (cur_tid or "-")
         cfg_s = raw.get("current_test_configured_duration_s")
         t_started = parse_iso(raw.get("current_test_started_at")) or parse_iso(raw.get("created_at"))
         now_utc = _dt.datetime.now(_dt.timezone.utc)
         elapsed_s = max(0.0, (now_utc - t_started.astimezone(_dt.timezone.utc)).total_seconds()) if t_started else None
-        if cfg_s and elapsed_s is not None and raw.get("status") == "running":
-            rem_txt = fmt_duration(max(0.0, float(cfg_s) - elapsed_s))
-            pct = min(100.0, round(elapsed_s / float(cfg_s) * 100.0, 1))
-            cfg_txt = f"{format_duration_human(cfg_s)} ({pct}% elapsed)"
+        if cfg_s and run_status == "running":
+            cfg_txt = f"{format_duration_human(cfg_s)} (time-bound)"
+        elif cur_tid and not cfg_s and run_status == "running":
+            cfg_txt = "Completion-based"
         else:
-            rem_txt = "N/A (completion-based)" if cur_tid and not cfg_s else "-"
             cfg_txt = format_duration_human(cfg_s) if cfg_s else "-"
+
+        # Live memtester pass/subtest inspection without altering raw log
+        mt_prog = ""
+        if cur_tid == "mem_integrity":
+            tlogs = sorted((self.active_run_dir / "evidence" / "tests").glob("mem_integrity_attempt*.stdout.log"))
+            if tlogs:
+                pm = parse_memtester(read_text(tlogs[-1]))
+                if pm.get("loops_started"):
+                    mt_prog = f" | Memtester Pass {pm.get('loops_started')}/{pm.get('loops_total') or '?'} ({pm.get('last_subtest') or 'running'})"
 
         hdiff = raw.get("health_diff") or {}
         hw_warn_cnt = len(hdiff.get("critical_findings") or []) + len(hdiff.get("warnings") or [])
 
+        try:
+            crit_w = self.query_one("#mon-crit-banner", Static)
+            if raw.get("global_safety_abort"):
+                crit_w.set_class(True, "crit-banner")
+                crit_w.update(f"CRITICAL SAFETY ABORT: {raw.get('global_safety_reason')}")
+            elif hdiff.get("critical_findings"):
+                crit_w.set_class(True, "crit-banner")
+                crit_w.update(f"CRITICAL HEALTH FINDING: {'; '.join(hdiff['critical_findings'])}")
+            else:
+                crit_w.set_class(False, "crit-banner")
+                crit_w.update("")
+        except Exception:
+            pass
+
         summary = (
-            f"Run: {raw.get('run_id')} | Status: {str(raw.get('status')).upper()} ({raw.get('backend')}) | "
+            f"Run: {raw.get('run_id')} | Status: {run_status.upper()} ({raw.get('backend')}) | "
             f"Progress: {completed}/{total} completed (Blocked: {blocked}, Failed: {failed})\n"
-            f"Current Test: {cur_name} | Target: {raw.get('current_target') or '-'}\n"
-            f"Configured: {cfg_txt} | Elapsed: {fmt_duration(elapsed_s)} | Est. Remaining: {rem_txt}\n"
-            f"Live Metrics: CPU={tel.get('cpu_util_pct')}% ({tel.get('cpu_avg_mhz')} MHz) | "
-            f"Temp={tel.get('max_temp_c')}C | MemAvail={tel.get('mem_available_mb')} MiB | "
-            f"ECC_UE={tel.get('ecc_ue_total')} MCE={tel.get('mce_count')} | HW Warnings: {hw_warn_cnt}\n"
-            f"Evidence: {self.active_run_dir}"
+            f"Current Test: {cur_name}{mt_prog} | Target: {raw.get('current_target') or '-'}\n"
+            f"Mode/Duration: {cfg_txt} | Elapsed: {fmt_duration(elapsed_s)}\n"
+            f"Live Metrics: CPU={_fmt_val(tel.get('cpu_util_pct'), '%')} ({_fmt_val(tel.get('cpu_avg_mhz'), ' MHz')}) | "
+            f"Temp={_fmt_val(tel.get('max_temp_c'), 'C')} | MemAvail={_fmt_val(tel.get('mem_available_mb'), ' MiB')} | "
+            f"ECC_UE={_fmt_val(tel.get('ecc_ue_total'))} MCE={_fmt_val(tel.get('mce_count'))} | HW Warnings: {hw_warn_cnt}\n"
+            f"Evidence: {_shorten_path(self.active_run_dir)}"
         )
         try:
             self.query_one("#mon-summary", Static).update(summary)
@@ -1086,6 +1196,10 @@ class ServerFATApp(App):
             for tid, r in results.items():
                 cd = r.get("configured_duration") or {}
                 cd_str = format_duration_human(cd.get("seconds")) if cd else "Native"
+                if r.get("execution_status") == "running" and tid == cur_tid and elapsed_s is not None:
+                    actual_str = fmt_duration(elapsed_s)
+                else:
+                    actual_str = f"{r.get('duration_s', 0)}s"
                 metric_preview = r.get("blocker_reason") or ", ".join(
                     f"{k}={v}" for k, v in list((r.get("metrics") or {}).items())[:3]
                 )
@@ -1095,7 +1209,7 @@ class ServerFATApp(App):
                     str(r.get("execution_status")),
                     str(r.get("acceptance_status")),
                     cd_str,
-                    f"{r.get('duration_s', 0)}s",
+                    actual_str,
                     str(metric_preview)[:45],
                 )
             log_w = self.query_one("#live-log", RichLog)
@@ -1106,7 +1220,8 @@ class ServerFATApp(App):
                 tlogs = sorted((self.active_run_dir / "evidence" / "tests").glob(f"{cur_tid}_attempt*.{suffix}"))
                 if tlogs:
                     tail_txt = read_text(tlogs[-1])
-            for line in tail_txt.splitlines()[-30:]:
+            clean_tail = collapse_backspaces(tail_txt)
+            for line in clean_tail.splitlines()[-30:]:
                 log_w.write(line)
         except Exception:
             pass
@@ -1288,23 +1403,42 @@ class ServerFATApp(App):
         if self.env_report and self.env_report.environment_type != "bare_metal":
             safety_warnings.append(f"Running in {self.env_report.environment_type}: results are not bare-metal FAT.")
 
-        est = estimate_inspection_duration(selected_ids, prof, self.run_config, REGISTRY, readiness_map)
+        est = estimate_inspection_duration(
+            selected_ids, prof, self.run_config, REGISTRY, readiness_map, inventory=self.inventory
+        )
         approved_st = self.run_config.get("approved_storage_targets") or []
         targets_summary = (
             f"CPU={self.run_config.get('cpu_scope', 'all')} | "
-            f"Storage={approved_st[0] if approved_st else 'None'} | "
+            f"Storage={_shorten_path(approved_st[0], 28) if approved_st else 'None'} | "
             f"NetPeer={self.run_config.get('network_peer') or 'None'}"
         )
         diff_notes = self._profile_diff_notes()
         prof_lbl = f"{prof['name']} (Modified: {', '.join(diff_notes)})" if diff_notes else prof["name"]
+        eclass = getattr(self.env_report, "execution_class", "unknown") if self.env_report else "unknown"
+        qscope = getattr(self.env_report, "qualification_scope", "unknown") if self.env_report else "unknown"
+        mon_chk = next((c for c in (self.env_report.checks if self.env_report else []) if c.key == "monitoring"), None)
+        mon_summary = f"{mon_chk.status.value.upper()}: {mon_chk.detail}" if mon_chk else "Unknown"
+        if est.get("uncertain"):
+            dur_summary = (
+                f"{format_duration_human(est['total_low_s'])}..{format_duration_human(est['total_high_s'])} "
+                f"(Ready est: {format_duration_human(est['total_ready_s'])}; includes completion-based tests)"
+            )
+        else:
+            dur_summary = (
+                f"{format_duration_human(est['total_ready_s'])} ready "
+                f"(All selected: {format_duration_human(est['total_selected_s'])})"
+            )
 
         preview = {
             "title": title,
             "profile_label": prof_lbl,
+            "scope_label": f"{eclass} ({qscope})",
             "selected_ids": selected_ids,
             "ready_ids": ready_ids,
             "ready_rows": ready_rows,
             "blocked_rows": blocked_rows,
+            "duration_summary": dur_summary,
+            "monitoring_summary": mon_summary,
             "est_ready_s": est["total_ready_s"],
             "est_total_s": est["total_selected_s"],
             "targets_summary": targets_summary,
@@ -1367,6 +1501,20 @@ class ServerFATApp(App):
             self.run_config["cpu_scope"] = str(event.value)
         elif sid == "sel-mem-pct" and event.value:
             self.run_config["mem_alloc_pct"] = float(event.value)
+            self.run_config.pop("mem_custom_mib", None)
+        elif sid == "sel-mem-passes" and event.value:
+            self.run_config["memtester_passes"] = int(event.value)
+        elif sid == "sel-mem-numa" and event.value:
+            v = str(event.value)
+            if v == "parallel":
+                self.run_config["mem_numa_parallel"] = True
+                self.run_config.pop("mem_numa_node", None)
+            elif v == "auto":
+                self.run_config.pop("mem_numa_parallel", None)
+                self.run_config.pop("mem_numa_node", None)
+            else:
+                self.run_config.pop("mem_numa_parallel", None)
+                self.run_config["mem_numa_node"] = v
         elif sid == "sel-fio-size" and event.value:
             self.run_config["fio_size_gb"] = int(event.value)
         elif sid == "sel-net-iface" and event.value:
@@ -1408,6 +1556,23 @@ class ServerFATApp(App):
             )
         elif bid == "btn-cfg-bmc":
             self.push_screen(BmcConfigModal(self.bmc_cfg), self._on_bmc_cfg)
+        elif bid == "btn-toggle-vm-val":
+            self.run_config["software_validation_mode"] = not bool(self.run_config.get("software_validation_mode"))
+            self._reload_system_state()
+            await self._render_setup()
+            self.notify(
+                "VM Software Validation Mode ENABLED (not hardware qualification)."
+                if self.run_config["software_validation_mode"]
+                else "VM Software Validation Mode disabled."
+            )
+        elif bid == "btn-show-full-path":
+            p = self.active_run_dir if (self._monitor_mode and self.active_run_dir) else config.results_root()
+            self.notify(f"Full path: {p}")
+        elif bid == "btn-mem-custom":
+            self.push_screen(
+                TextInputModal("Custom Memory Capacity (e.g. 4096M, 16G, or 'auto')", "16G or 4096M"),
+                self._on_mem_custom,
+            )
         elif bid == "btn-open-storage-modal":
             self._open_storage_modal()
         elif bid == "btn-save-net":
@@ -1510,17 +1675,65 @@ class ServerFATApp(App):
             self.notify(f"Comparison report written: {out['html_path']}")
 
     async def _resume_run_dir(self, run_dir: Path) -> None:
-        try:
-            _, queue, notes = prepare_resume(run_dir, retry_failed=True, retry_blocked=True, confirm_after_reboot=True)
-            self.active_run_dir = run_dir
-            if self.sync_execution:
-                run_worker_sync(self.active_run_dir, test_ids=queue, bmc_cfg=self.bmc_cfg)
-            else:
-                start_background_run(self.active_run_dir, test_ids=queue)
-            self.notify(f"Resumed {len(queue)} test(s). {' '.join(notes)}")
-            await self.navigate_to("monitor")
-        except Exception as exc:
-            self.notify(f"Resume blocked: {exc}", severity="error")
+        if get_active_run():
+            self.notify("Cannot resume while an active run is already executing.", severity="error")
+            return
+        raw = read_json(run_dir / "run-state.json") or {}
+        cur_b = boot_id()
+        rebooted = bool(raw.get("boot_id") and cur_b and raw.get("boot_id") != cur_b)
+        had_abort = bool(raw.get("global_safety_abort"))
+
+        async def _do_resume(confirm_reboot: bool, confirm_abort: bool) -> None:
+            try:
+                _, queue, notes = prepare_resume(
+                    run_dir,
+                    retry_failed=True,
+                    retry_blocked=True,
+                    confirm_after_reboot=confirm_reboot,
+                    confirm_after_safety_abort=confirm_abort,
+                )
+                self.active_run_dir = run_dir
+                if self.sync_execution:
+                    run_worker_sync(self.active_run_dir, test_ids=queue, bmc_cfg=self.bmc_cfg)
+                else:
+                    start_background_run(self.active_run_dir, test_ids=queue)
+                self.notify(f"Resumed {len(queue)} test(s). {' '.join(notes)}")
+                await self.navigate_to("monitor")
+            except Exception as exc:
+                self.notify(f"Resume blocked: {exc}", severity="error")
+
+        if rebooted or had_abort:
+            reasons = []
+            if rebooted:
+                reasons.append("Server reboot detected since run started.")
+            if had_abort:
+                reasons.append(f"Prior critical safety abort: {raw.get('global_safety_reason')}")
+            self.push_screen(
+                ConfirmModal("Confirm Resume After Reboot / Safety Abort", "\n".join(reasons) + "\n\nProceed with resume?"),
+                lambda ok: _do_resume(True, True) if ok else None,
+            )
+            return
+        await _do_resume(False, False)
+
+    async def _on_mem_custom(self, val: str | None) -> None:
+        if val is None:
+            return
+        s = val.strip().lower()
+        if not s or s == "auto":
+            self.run_config.pop("mem_custom_mib", None)
+            await self._render_components()
+            return
+        m = __import__("re").fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(gib|gb|g|mib|mb|m)?", s)
+        if not m:
+            self.notify(f"Invalid memory capacity '{val}': expected e.g. 4096M or 16G", severity="error")
+            return
+        num, unit = float(m.group(1)), m.group(2) or "m"
+        mib = int(num * 1024) if unit.startswith("g") else int(num)
+        if mib < 64:
+            self.notify("Minimum custom memory size is 64 MiB", severity="error")
+            return
+        self.run_config["mem_custom_mib"] = mib
+        await self._render_components()
 
     def _selected_run_dirs(self) -> list[str]:
         try:

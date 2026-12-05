@@ -4,7 +4,7 @@
 - **Primary OS:** Ubuntu Server 24.04 LTS (x86_64).
 - **Live Media:** Ubuntu 24.04 Live (requires a persistent mounted USB/disk path for evidence & cross-reboot resume).
 - **Access Methods:** Local console, SSH, and Dell iDRAC Virtual Console (works on 80x24+ terminals).
-- **Virtual Machines / Containers:** Supported for toolkit verification only. Virtualized metrics are clearly flagged and are **not** equivalent to bare-metal acceptance.
+- **Virtual Machines / Containers:** Supported for toolkit software verification only. VM stress tests require `--vm-software-validation` (capped duration and RAM allocation) and never count as bare-metal hardware qualification; containers block hardware stress altogether.
 
 ## 2. Single-Command Launch & CLI Subcommands
 Launch interactive TUI:
@@ -13,14 +13,14 @@ sudo ./serverfat.sh
 ```
 Non-interactive / helper CLI subcommands:
 - `sudo ./serverfat.sh check [--json]` — Environment readiness report (no stress tests run).
-- `sudo ./serverfat.sh install-deps [--yes] [--tools a,b]` — Install missing supported APT packages and compile bundled STREAM.
+- `sudo ./serverfat.sh install-deps [--yes] [--tools a,b]` — Install missing supported APT packages (verifying offline `SHA256SUMS` if bundled) and compile bundled STREAM.
 - `sudo ./serverfat.sh discover` — Print normalized hardware inventory JSON.
 - `sudo ./serverfat.sh health` — Collect read-only baseline hardware health snapshot.
-- `sudo ./serverfat.sh run --profile quick|standard|full-fat|dell-r760|custom [--duration 5m] [--test-duration cpu_stress=30m] [--foreground]` — Launch an inspection.
+- `sudo ./serverfat.sh run --profile quick|standard|full-fat|dell-r760|custom [--duration 5m] [--test-duration cpu_stress=30m] [--storage-dir PATH] [--net-iface IFACE --net-source-ip IP --net-peer IP] [--mem-mib N | --mem-pct 0.75] [--mem-passes N] [--mem-numa-node ID] [--mem-numa-parallel] [--vm-software-validation] [--plan-only] [--foreground]` — Inspect readiness or execute an inspection.
 - `sudo ./serverfat.sh status [--run-dir PATH]` — Show active worker and recent runs.
-- `sudo ./serverfat.sh stop --run-dir PATH` — Safely stop an active run.
-- `sudo ./serverfat.sh resume --run-dir PATH [--retry-failed] [--retry-blocked] [--confirm-after-reboot]` — Resume an interrupted run.
-- `sudo ./serverfat.sh peer --ports 5201 [--bind IP]` — Start ServerFAT network test peer (`iperf3 -s`).
+- `sudo ./serverfat.sh stop --run-dir PATH` — Safely stop an active run and reap child workloads.
+- `sudo ./serverfat.sh resume --run-dir PATH [--retry-failed] [--retry-blocked] [--confirm-after-reboot] [--confirm-after-safety-abort]` — Resume an interrupted run after identity/target revalidation.
+- `sudo ./serverfat.sh peer --ports 5201 --bind IP [--iface IFACE] [--timeout S]` — Start ServerFAT network test peer (`iperf3 -s`) bound only to a dedicated non-management IP/interface.
 - `sudo ./serverfat.sh export --run-dir PATH` — Generate `ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip`.
 - `sudo ./serverfat.sh compare RUN1 RUN2 ... --out-dir OUT` — Generate fleet comparison report.
 - `sudo ./serverfat.sh attach --run-dir PATH --file TSR.zip --kind tsr|hw_inventory_csv|scp` — Attach external Dell evidence.

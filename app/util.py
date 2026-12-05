@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -153,24 +154,53 @@ def safe_name(value: str, default: str = "UNKNOWN") -> str:
 
 # --------------------------------------------------------------- commands
 
+def _is_safe_path_dir(p: Path) -> bool:
+    """True if p is an existing, non-symlink, non-world-writable directory."""
+    try:
+        if not p.is_absolute():
+            return False
+        st = p.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+        if st.st_mode & 0o002:
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def tool_search_path() -> str:
     from app import config
 
-    extra = [
+    trusted = [
         str(config.tools_bin_dir()),
         "/usr/sbin",
+        "/usr/bin",
         "/sbin",
+        "/bin",
+        "/usr/local/sbin",
+        "/usr/local/bin",
         "/opt/MegaRAID/perccli2",
         "/opt/MegaRAID/perccli",
         "/opt/dell/perccli2",
     ]
     vend = config.vendor_extract_dir()
-    if vend.is_dir():
-        extra.append(str(vend))
+    if _is_safe_path_dir(vend):
+        trusted.append(str(vend))
         for p in sorted(vend.rglob("*")):
-            if p.is_dir():
-                extra.append(str(p))
-    return os.pathsep.join([os.environ.get("PATH", "/usr/bin:/bin")] + extra)
+            if _is_safe_path_dir(p):
+                trusted.append(str(p))
+
+    env_dirs: list[str] = []
+    for raw in os.environ.get("PATH", "").split(os.pathsep):
+        if raw and os.path.isabs(raw) and _is_safe_path_dir(Path(raw)):
+            env_dirs.append(raw)
+
+    ordered: list[str] = []
+    for d in trusted + env_dirs:
+        if d not in ordered:
+            ordered.append(d)
+    return os.pathsep.join(ordered)
 
 
 def which(binary: str) -> str | None:
@@ -193,6 +223,15 @@ class Captured:
 def terminate_process_group(proc: subprocess.Popen, grace_s: float = 2.0) -> None:
     """Terminate an entire process group cleanly (SIGTERM -> grace -> SIGKILL)."""
     if proc.poll() is not None:
+        # Leader already gone: still reap any surviving members of its (own-session) process group.
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -219,6 +258,60 @@ def terminate_process_group(proc: subprocess.Popen, grace_s: float = 2.0) -> Non
         proc.wait(timeout=2.0)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _set_pdeathsig() -> None:
+    """Child dies (SIGKILL) if its parent (the ServerFAT worker) dies unexpectedly -> no orphaned stress processes."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def _proc_starttime(pid: int) -> str | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+        return raw.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def spawn_workload(argv: Iterable[str], *, stdout: Any = None, stderr: Any = None, env: dict | None = None,
+                   cwd: str | None = None, registry: Path | None = None, name: str = "") -> subprocess.Popen:
+    """Start a stress/benchmark workload in its own session with parent-death protection and (optionally)
+    register its process group so an emergency stop can reap stragglers even if the worker was SIGKILLed."""
+    proc = subprocess.Popen(
+        [str(a) for a in argv], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env, cwd=cwd,
+        start_new_session=True, preexec_fn=_set_pdeathsig,
+    )
+    if registry is not None:
+        try:
+            data = read_json(registry, []) or []
+            data.append({"pid": proc.pid, "pgid": proc.pid, "starttime": _proc_starttime(proc.pid),
+                         "argv0": os.path.basename(str(list(argv)[0])), "name": name})
+            write_json(registry, data)
+        except Exception:
+            pass
+    return proc
+
+
+def reap_registered_workloads(registry: Path) -> list[int]:
+    """SIGKILL any still-running registered workload process group (start-time checked against pid reuse)."""
+    killed: list[int] = []
+    for ent in read_json(registry, []) or []:
+        pid = ent.get("pid")
+        if not isinstance(pid, int) or pid <= 1:
+            continue
+        st = _proc_starttime(pid)
+        if st is None or (ent.get("starttime") and st != ent.get("starttime")):
+            continue
+        try:
+            os.killpg(ent.get("pgid") or pid, signal.SIGKILL)
+            killed.append(pid)
+        except OSError:
+            pass
+    return killed
 
 
 def capture(argv: Iterable[str], timeout: float = 60, env: dict | None = None,

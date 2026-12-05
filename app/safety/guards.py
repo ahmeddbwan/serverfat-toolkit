@@ -1,118 +1,94 @@
-"""Safety guards and live hardware abort monitor."""
+"""Safety guards: storage-target protection, management-network protection,
+memory budgeting and the live hardware abort monitor.
+
+Public API is kept stable (``validate_storage_target``, ``identify_system_disks``,
+``detect_management_interfaces``, ``validate_network_route``,
+``calculate_safe_memory_bytes``, ``SafetyMonitor``) while the internals are
+fail-closed: anything that cannot be established with confidence blocks the
+affected workload instead of being guessed.
+"""
 from __future__ import annotations
 
+import copy
+import json
+import math
 import os
 import re
 import shutil
 import stat
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app import config
+from app.safety import topology as topo_mod
+from app.safety.topology import (  # noqa: F401  (re-exported)
+    NETWORK_FS,
+    PSEUDO_FS,
+    ProtectedDisks,
+    identify_protected_disks,
+    mount_for_path,
+    parse_mounts,
+    resolve_devno_to_disks,
+)
 from app.util import capture, meminfo, read_text
 
+# ============================================================================ storage
 
-def _parse_mounts(mounts_text: str) -> list[dict[str, str]]:
-    out = []
-    for line in mounts_text.splitlines():
-        parts = line.split()
-        if len(parts) >= 3:
-            out.append({
-                "device": parts[0],
-                "mountpoint": parts[1].replace("\\040", " "),
-                "fstype": parts[2],
-            })
-    return out
+_parse_mounts = parse_mounts
+_mount_info_for_path = lambda target, mtxt: mount_for_path(str(Path(target).resolve()), mtxt)  # noqa: E731
 
 
-def _root_disk_for_node(name: str, flat: dict[str, dict[str, Any]]) -> set[str]:
-    roots: set[str] = set()
-    visited: set[str] = set()
-    cur = name
-    while cur and cur not in visited:
-        visited.add(cur)
-        node = flat.get(cur)
-        if not node:
-            break
-        pk = node.get("pkname")
-        if pk:
-            cur = pk
-        else:
-            if node.get("type") == "disk":
-                roots.add(cur)
-            else:
-                roots.add(cur)
-            break
-    # Fallback: strip partition suffix (sda1 -> sda, nvme0n1p1 -> nvme0n1)
-    if not roots and name:
-        base = re.sub(r"p?\d+$", "", name)
-        roots.add(base or name)
-    return roots
-
-
-def identify_system_disks(lsblk_data: dict[str, Any], mounts_text: str) -> set[str]:
-    """Trace /, /boot, /boot/efi, swap, live media, and evidence mounts back to root disks."""
-    flat = lsblk_data.get("flat") or {}
-    protected_mounts = {"/", "/boot", "/boot/efi", "/cdrom", "/isodevice", "/lib/live/mount"}
-    protected_devs: set[str] = set()
-
-    for m in _parse_mounts(mounts_text):
-        mp = m["mountpoint"]
-        if mp in protected_mounts or mp.startswith("/lib/live") or mp.startswith("/run/live"):
-            if m["device"].startswith("/dev/"):
-                protected_devs.add(m["device"])
-
-    for line in read_text("/proc/swaps").splitlines()[1:]:
-        parts = line.split()
-        if parts and parts[0].startswith("/dev/"):
-            protected_devs.add(parts[0])
-
-    # Also match nodes inside lsblk that have protected mountpoints directly
-    for name, node in flat.items():
-        for mp in node.get("mountpoints") or []:
-            if mp in protected_mounts or mp == "[SWAP]" or mp.startswith(("/lib/live", "/run/live")):
-                protected_devs.add(node.get("path") or f"/dev/{name}")
-
-    disks: set[str] = set()
-    for dev_path in protected_devs:
-        real = dev_path
+def _protected_extra_paths() -> list[str]:
+    paths = []
+    for fn in (config.results_root, config.state_dir, config.toolkit_dir, config.runtime_dir):
         try:
-            if os.path.exists(dev_path):
-                real = os.path.realpath(dev_path)
-        except OSError:
+            paths.append(str(fn()))
+        except Exception:
             pass
-        bname = os.path.basename(real)
-        if bname in flat:
-            disks.update(_root_disk_for_node(bname, flat))
-        else:
-            # Handle /dev/mapper/ubuntu--vg-ubuntu--lv by checking flat matching or stripping
-            matched = False
-            for k, node in flat.items():
-                if node.get("path") == dev_path or node.get("kname") == bname:
-                    disks.update(_root_disk_for_node(k, flat))
-                    matched = True
-            if not matched:
-                # Try resolving /sys/block/*/slaves for dm-* devices
-                slaves_dir = Path(f"/sys/class/block/{bname}/slaves")
-                if slaves_dir.is_dir():
-                    for sl in slaves_dir.iterdir():
-                        disks.update(_root_disk_for_node(sl.name, flat))
-                else:
-                    disks.add(re.sub(r"p?\d+$", "", bname))
-    return disks
+    return paths
 
 
-def _mount_info_for_path(target_path: Path, mounts_text: str) -> dict[str, str]:
-    resolved = str(target_path.resolve())
-    best = {"device": "", "mountpoint": "/", "fstype": ""}
-    best_len = -1
-    for m in _parse_mounts(mounts_text):
-        mp = m["mountpoint"]
-        if resolved == mp or mp == "/" or resolved.startswith(mp.rstrip("/") + "/"):
-            if len(mp) > best_len:
-                best_len = len(mp)
-                best = m
-    return best
+def identify_system_disks(lsblk_data: dict[str, Any] | None, mounts_text: str, *, sysfs: str = topo_mod.SYSFS,
+                          swaps_text: str | None = None, extra_paths: list[str] | None = None,
+                          devno_of_path: topo_mod.DevnoResolver | None = None,
+                          devno_of_node: topo_mod.DevnoResolver | None = None) -> set[str]:
+    """Whole disks backing /, /boot, EFI, live media, swap and ServerFAT evidence/state.
+
+    ``lsblk_data`` is accepted for backward compatibility but is no longer trusted for ancestry.
+    Use :func:`identify_protected_disks` to also obtain unresolved (fail-closed) items.
+    """
+    prot = identify_protected_disks(
+        mounts_text,
+        swaps_text if swaps_text is not None else read_text("/proc/swaps"),
+        extra_paths if extra_paths is not None else _protected_extra_paths(),
+        sysfs=sysfs, devno_of_path=devno_of_path, devno_of_node=devno_of_node,
+    )
+    return prot.disks
+
+
+def _hw_raid_health_block(inv_storage: dict[str, Any], backing: set[str], hw_raid: list[str]) -> str | None:
+    """Return a blocking reason if hardware-RAID health is bad or cannot be verified."""
+    vds = inv_storage.get("virtual_disks") or []
+    pds = inv_storage.get("physical_disks") or []
+    ctrls = inv_storage.get("controllers") or []
+    perc_ok = bool(inv_storage.get("perccli_available")) or bool(vds)
+    if hw_raid and not perc_ok:
+        return (f"Target is on controller-virtual disk(s) {sorted(hw_raid)} but controller/RAID health could not be "
+                "verified (PERCCLI data unavailable); storage workload blocked.")
+    for c in ctrls:
+        st = str(c.get("overall_status") or "").strip().lower()
+        if st and st not in ("ok", "optimal", "optl", "good", "healthy", "online", "ready", "normal"):
+            return f"RAID controller {c.get('controller_id', '')} reports unhealthy status '{c.get('overall_status')}'; write/stress tests blocked."
+    for vd in vds:
+        if vd.get("degraded") or str(vd.get("state", "")).lower() in ("dgrd", "pdgd", "degraded", "partially degraded", "ofln", "offline"):
+            os_dev = os.path.basename(str(vd.get("os_device") or ""))
+            if not os_dev or os_dev in backing or not hw_raid:
+                return f"RAID virtual disk {vd.get('dg_vd')} is {vd.get('state')}; write/stress tests blocked."
+    for pd in pds:
+        if pd.get("rebuilding") or str(pd.get("state", "")).lower() in ("rbld", "rebuild", "rebuilding", "copyback"):
+            return f"Physical disk {pd.get('eid_slt')} is currently rebuilding ({pd.get('state')}); storage stress blocked."
+    return None
 
 
 def validate_storage_target(
@@ -123,298 +99,942 @@ def validate_storage_target(
     policy: dict[str, Any] | None = None,
     revalidate_meta: dict[str, Any] | None = None,
     mounts_text: str | None = None,
+    *,
+    sysfs: str = topo_mod.SYSFS,
+    swaps_text: str | None = None,
+    devno_of_path: topo_mod.DevnoResolver | None = None,
+    devno_of_node: topo_mod.DevnoResolver | None = None,
+    protected_extra_paths: list[str] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """Strict non-destructive storage target guard.
+    """Strict, fail-closed, non-destructive storage target guard.
 
-    Rejects raw block devices, unapproved paths, OS/boot/swap/live disks,
-    evidence storage mounts, degraded RAID volumes, and low disk space.
+    A target is accepted only when ALL hold: explicitly approved real directory (no symlink
+    components), on a local filesystem whose kernel device number maps through sysfs to whole
+    backing disks, none of which back the OS/boot/EFI/live-media/swap/evidence/state/toolkit
+    locations, with healthy md/hardware RAID, and enough free capacity above the safety reserve.
     """
+    devno_of_path = devno_of_path or topo_mod.default_devno
+    pol = policy or {}
     if not path:
         return False, "No approved storage test directory configured.", {}
 
     raw_str = str(path).strip()
     if raw_str.startswith("/dev/"):
         return False, f"Raw block device '{raw_str}' is forbidden. Only approved mounted directories are permitted.", {}
+    if not os.path.isabs(raw_str):
+        return False, f"Storage target '{raw_str}' must be an absolute path.", {}
 
     p = Path(raw_str)
-    if p.exists():
-        try:
-            st = p.stat()
-            if stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode):
-                return False, f"Block/character special path '{p}' is forbidden.", {}
-        except OSError as exc:
-            return False, f"Cannot stat target '{p}': {exc}", {}
-
     try:
-        resolved = p.resolve()
+        if p.exists():
+            st0 = p.stat()
+            if stat.S_ISBLK(st0.st_mode) or stat.S_ISCHR(st0.st_mode):
+                return False, f"Block/character special path '{p}' is forbidden.", {}
+        resolved = Path(os.path.realpath(raw_str))
     except OSError as exc:
         return False, f"Cannot resolve target '{p}': {exc}", {}
 
-    # Check symlink to block device
-    if resolved.exists() and stat.S_ISBLK(resolved.stat().st_mode):
-        return False, f"Resolved target '{resolved}' is a block device (forbidden).", {}
+    if os.path.abspath(raw_str) != str(resolved):
+        return False, (f"Storage target '{raw_str}' contains a symbolic link (resolves to '{resolved}'); "
+                       "approve the real directory path instead."), {}
 
-    # Must be explicitly approved
-    approved_resolved = {str(Path(a).resolve()) for a in (approved_targets or []) if a}
-    if str(resolved) not in approved_resolved:
+    approved = {os.path.realpath(a) for a in (approved_targets or []) if a}
+    if str(resolved) not in approved:
         return False, f"Storage target '{resolved}' has not been explicitly approved by the engineer.", {}
 
     if not resolved.is_dir():
         return False, f"Approved target '{resolved}' does not exist or is not a directory.", {}
-    if not os.access(resolved, os.W_OK | os.R_OK):
+    if not os.access(resolved, os.W_OK | os.R_OK | os.X_OK):
         return False, f"Approved target '{resolved}' is not readable/writable.", {}
 
     mtxt = mounts_text if mounts_text is not None else read_text("/proc/mounts")
-    mnt = _mount_info_for_path(resolved, mtxt)
-    if not mnt["device"]:
+    mnt = mount_for_path(str(resolved), mtxt)
+    fstype = mnt.get("fstype", "")
+    if not mnt.get("device") and not mnt.get("fstype"):
         return False, f"Unable to determine underlying mount/device for '{resolved}'.", {}
+    if fstype in PSEUDO_FS or fstype in NETWORK_FS or fstype.startswith("fuse"):
+        return False, f"Target '{resolved}' is on a {fstype} filesystem (memory/network/virtual); not a validated local disk.", {}
 
-    # Protect evidence directory
-    try:
-        ev_root = config.results_root().resolve()
-        if resolved == ev_root or str(resolved).startswith(str(ev_root) + os.sep) or str(ev_root).startswith(str(resolved) + os.sep):
-            return False, f"Target '{resolved}' overlaps ServerFAT evidence storage '{ev_root}'.", {}
-    except OSError:
-        pass
+    # Evidence / state / toolkit overlap by path (disk overlap is checked below)
+    protected_paths = protected_extra_paths if protected_extra_paths is not None else _protected_extra_paths()
+    for ep in protected_paths:
+        try:
+            er = os.path.realpath(ep)
+        except OSError:
+            continue
+        if resolved == Path(er) or str(resolved).startswith(er + os.sep) or er.startswith(str(resolved) + os.sep):
+            return False, f"Target '{resolved}' overlaps ServerFAT evidence/state/toolkit storage '{er}'.", {}
 
-    # Trace backing disk
+    # Kernel-backed identity of the target filesystem
+    dev_no = devno_of_path(str(resolved))
+    topo = topo_mod.resolve_mount_to_disks(mnt, dev_no, sysfs, devno_of_node=devno_of_node)
+    if not topo.ok:
+        return False, (f"Backing-device identity for '{resolved}' cannot be established confidently "
+                       f"({'; '.join(topo.reasons)}); storage workload blocked."), {}
+    backing = set(topo.disks)
+    if topo.unhealthy:
+        return False, f"Backing md RAID unhealthy ({'; '.join(topo.unhealthy)}); storage workload blocked.", {}
+
+    prot = identify_protected_disks(
+        mtxt, swaps_text if swaps_text is not None else read_text("/proc/swaps"), protected_paths,
+        sysfs=sysfs, devno_of_path=devno_of_path, devno_of_node=devno_of_node,
+    )
+    if prot.unresolved:
+        return False, ("Cannot confirm which disks hold the OS/boot/evidence/swap locations "
+                       f"({'; '.join(prot.unresolved[:3])}); storage workload blocked."), {}
     storage = inventory.get("storage") or {}
-    system_disks = set(storage.get("system_disks") or [])
-    dev = mnt["device"]
-    real_dev = os.path.realpath(dev) if os.path.exists(dev) else dev
-    dev_base = os.path.basename(real_dev)
-    flat_tree: dict[str, dict[str, Any]] = {}
+    inv_system = set(storage.get("system_disks") or [])
+    hit = backing & (prot.disks | inv_system)
+    if hit:
+        why = "; ".join(f"{d}: {', '.join(prot.sources.get(d, ['inventory system disk']))}" for d in sorted(hit))
+        return False, f"Target '{resolved}' resides on protected OS/boot/system/evidence disk(s) ({why}).", {}
+    if mnt["mountpoint"] in ("/", "/boot", "/boot/efi", "/cdrom"):
+        return False, f"Target '{resolved}' is on protected mount {mnt['mountpoint']}.", {}
 
-    def _index_tree(nodes: list[dict[str, Any]], parent: str | None = None) -> None:
-        for n in nodes:
-            n_copy = dict(n)
-            if not n_copy.get("pkname") and parent:
-                n_copy["pkname"] = parent
-            flat_tree[n_copy.get("name", "")] = n_copy
-            _index_tree(n.get("children") or [], n.get("name"))
+    # RAID / controller health
+    raid_msg = _hw_raid_health_block(storage, backing, topo.hw_raid_disks)
+    if raid_msg and not pol.get("allow_unverified_raid_health_override_for_tests_only"):
+        return False, raid_msg, {}
 
-    _index_tree(storage.get("block_tree") or storage.get("os_disks") or [])
-    backing_disks = _root_disk_for_node(dev_base, flat_tree) if dev_base in flat_tree else {re.sub(r"p?\d+$", "", dev_base)}
-
-    if mnt["mountpoint"] in ("/", "/boot", "/boot/efi", "/cdrom") or (backing_disks & system_disks):
-        return (
-            False,
-            f"Target '{resolved}' resides on protected OS/boot/system disk ({sorted(backing_disks & system_disks) or mnt['mountpoint']}).",
-            {},
-        )
-
-    # Check RAID degraded/rebuilding state
-    for vd in storage.get("virtual_disks") or []:
-        if vd.get("degraded"):
-            os_dev = vd.get("os_device") or ""
-            if not os_dev or os.path.basename(os_dev) in backing_disks or dev == os_dev:
-                return False, f"RAID virtual disk {vd.get('dg_vd')} is {vd.get('state')}; write/stress tests blocked.", {}
-    for pd in storage.get("physical_disks") or []:
-        if pd.get("rebuilding"):
-            return False, f"Physical disk {pd.get('eid_slt')} is currently rebuilding ({pd.get('state')}); storage stress blocked.", {}
-
-    # Space & reserve check
-    pol = policy or {}
+    # Space & reserves (prevent uncontrolled filling)
     min_gb = float(pol.get("min_free_disk_reserve_gb", 2.0))
     min_pct = float(pol.get("min_free_disk_reserve_pct", 10.0))
+    max_frac = float(pol.get("max_storage_test_fraction_of_free", 0.5))
     du = shutil.disk_usage(resolved)
     reserve_bytes = max(int(min_gb * (1024 ** 3)), int(du.total * (min_pct / 100.0)))
     if du.free - required_bytes < reserve_bytes:
-        return (
-            False,
-            f"Insufficient free space on '{resolved}': free={du.free / (1024**3):.2f} GiB, "
-            f"required={required_bytes / (1024**3):.2f} GiB + reserve={reserve_bytes / (1024**3):.2f} GiB.",
-            {},
-        )
+        return False, (f"Insufficient free space on '{resolved}': free={du.free / (1024**3):.2f} GiB, "
+                       f"required={required_bytes / (1024**3):.2f} GiB + reserve={reserve_bytes / (1024**3):.2f} GiB."), {}
+    if required_bytes > du.free * max_frac:
+        return False, (f"Requested test size {required_bytes / (1024**3):.2f} GiB exceeds {int(max_frac * 100)}% of free space "
+                       f"({du.free / (1024**3):.2f} GiB); reduce the dataset size."), {}
 
+    try:
+        dir_ino = os.stat(resolved).st_ino
+    except OSError:
+        dir_ino = None
     meta = {
         "resolved_path": str(resolved),
         "mountpoint": mnt["mountpoint"],
-        "device": dev,
-        "real_device": real_dev,
-        "fstype": mnt["fstype"],
-        "backing_disks": sorted(backing_disks),
+        "device": mnt["device"],
+        "real_device": os.path.realpath(mnt["device"]) if mnt["device"].startswith("/") and os.path.exists(mnt["device"]) else mnt["device"],
+        "fstype": fstype,
+        "devno": list(dev_no) if dev_no else None,
+        "backing_disks": sorted(backing),
+        "hw_raid_disks": sorted(topo.hw_raid_disks),
+        "dir_inode": dir_ino,
         "free_bytes": du.free,
         "total_bytes": du.total,
     }
     if revalidate_meta:
-        for k in ("mountpoint", "real_device", "fstype"):
-            if revalidate_meta.get(k) != meta.get(k):
+        for k in ("mountpoint", "fstype", "devno", "backing_disks", "dir_inode"):
+            if k in revalidate_meta and revalidate_meta.get(k) != meta.get(k):
                 return False, f"Storage target changed before execution ({k}: {revalidate_meta.get(k)} -> {meta.get(k)}).", meta
-
+        if "real_device" in revalidate_meta and revalidate_meta["real_device"] != meta["real_device"]:
+            return False, f"Storage target changed before execution (real_device: {revalidate_meta['real_device']} -> {meta['real_device']}).", meta
     return True, "Approved non-OS storage target verified.", meta
 
 
-def detect_management_interfaces(inventory: dict[str, Any], env: dict[str, str] | None = None,
-                                 route_out: str | None = None) -> set[str]:
-    """Identify network interfaces used by active SSH sessions or the default management route."""
+# ============================================================================ network
+
+def _ip_json(args: list[str]) -> Any:
+    r = capture(["ip", "-j", *args], timeout=5)
+    if not r.ok or not r.stdout.strip():
+        return None
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return None
+
+
+def _strip_addr(host: str) -> str:
+    """Normalise a host string from ``ss``: drop brackets, IPv6 zone and IPv4-mapped prefix."""
+    host = host.strip().strip("[]").split("%", 1)[0]
+    if host.lower().startswith("::ffff:") and "." in host:
+        host = host[7:]
+    return host
+
+
+def _owner_ifaces(addr_json: list[dict[str, Any]] | None, ip: str) -> set[str]:
+    out: set[str] = set()
+    for itf in addr_json or []:
+        for ai in itf.get("addr_info") or []:
+            if ai.get("local") == ip:
+                out.add(itf.get("ifname", ""))
+    out.discard("")
+    return out
+
+
+def parse_ssh_connections(ss_out: str, ssh_ports: set[str] | None = None) -> list[tuple[str, str]]:
+    """(local_ip, peer_ip) for established sshd connections from ``ss -H -tnp state established`` output."""
+    conns: list[tuple[str, str]] = []
+    fallback: list[tuple[str, str]] = []
+    ports = ssh_ports or {"22"}
+    for line in ss_out.splitlines():
+        cols = line.split()
+        addrs = [c for c in cols if re.match(r"^\[?[0-9a-fA-F:.%\w]+\]?:\d+$", c)]
+        if len(addrs) < 2:
+            continue
+        local, peer = addrs[0], addrs[1]
+        lhost, lport = local.rsplit(":", 1)
+        phost, _ = peer.rsplit(":", 1)
+        pair = (_strip_addr(lhost), _strip_addr(phost))
+        if "sshd" in line:
+            conns.append(pair)
+        elif lport in ports:
+            fallback.append(pair)
+    return conns or fallback
+
+
+def _expand_stack(ifaces: set[str], sysfs_net: str) -> dict[str, list[str]]:
+    """Add bond/bridge/VLAN lower and upper devices so physical ports under a logical management NIC are protected."""
+    reasons: dict[str, list[str]] = {}
+    work = list(ifaces)
+    seen = set(ifaces)
+    while work:
+        cur = work.pop()
+        base = os.path.join(sysfs_net, cur)
+        if not os.path.isdir(base):
+            continue
+        for entry in os.listdir(base):
+            if entry.startswith(("lower_", "upper_")):
+                other = entry.split("_", 1)[1]
+                reasons.setdefault(other, []).append(f"{entry.split('_')[0]} device of {cur}")
+                if other not in seen:
+                    seen.add(other)
+                    work.append(other)
+        for sub in ("bonding/slaves", "bridge/brif"):
+            fp = os.path.join(base, sub)
+            if os.path.isdir(fp):
+                for o in os.listdir(fp):
+                    reasons.setdefault(o, []).append(f"member of {cur}")
+                    if o not in seen:
+                        seen.add(o)
+                        work.append(o)
+            elif sub == "bonding/slaves" and os.path.isfile(os.path.join(base, "bonding", "slaves")):
+                for o in read_text(os.path.join(base, "bonding", "slaves")).split():
+                    reasons.setdefault(o, []).append(f"bond member of {cur}")
+                    if o not in seen:
+                        seen.add(o)
+                        work.append(o)
+        master = os.path.join(base, "master")
+        if os.path.islink(master):
+            m = os.path.basename(os.path.realpath(master))
+            reasons.setdefault(m, []).append(f"master of {cur}")
+            if m not in seen:
+                seen.add(m)
+                work.append(m)
+    return reasons
+
+
+def detect_management_details(
+    inventory: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
+    route_out: str | None = None,
+    *,
+    ss_out: str | None = None,
+    addr_json: list[dict[str, Any]] | None = None,
+    route_json: list[dict[str, Any]] | None = None,
+    sysfs_net: str = "/sys/class/net",
+    snapshot: list[str] | None = None,
+    route_get: Callable[[str, str | None], str] | None = None,
+) -> dict[str, list[str]]:
+    """Management/protected interfaces -> reasons. Combines every available signal:
+
+    active sshd connections (local address owner + route to client), SSH_* env, default routes in
+    EVERY routing table for IPv4 and IPv6 (policy routing), bond/bridge/VLAN stack expansion, and a
+    preserved snapshot taken before systemd detachment.
+    """
     env = dict(os.environ) if env is None else env
-    mgmt: set[str] = set()
+    why: dict[str, list[str]] = {}
+
+    def add(i: str, reason: str) -> None:
+        if i:
+            why.setdefault(i, []).append(reason)
+
+    if addr_json is None:
+        addr_json = _ip_json(["addr", "show"]) or []
+    if ss_out is None:
+        r = capture(["ss", "-H", "-t", "-n", "-p", "state", "established"], timeout=5)
+        ss_out = r.stdout if r.ok else ""
+
+    def _route_dev(dst: str, src: str | None) -> str | None:
+        if route_get is not None:
+            txt = route_get(dst, src)
+        else:
+            cmd = ["ip", "route", "get", dst] + (["from", src] if src else [])
+            res = capture(cmd, timeout=5)
+            txt = res.stdout if res.ok else ""
+        m = re.search(r"\bdev\s+(\S+)", txt or "")
+        return m.group(1) if m else None
 
     ssh_conn = env.get("SSH_CONNECTION") or env.get("SSH_CLIENT") or ""
+    ssh_ports = {"22"}
+    if ssh_conn:
+        cparts = ssh_conn.split()
+        if len(cparts) >= 4 and cparts[3].isdigit():
+            ssh_ports.add(cparts[3])
+
+    for local_ip, peer_ip in parse_ssh_connections(ss_out, ssh_ports=ssh_ports):
+        for i in _owner_ifaces(addr_json, local_ip):
+            add(i, f"active SSH session local address {local_ip}")
+        d = _route_dev(peer_ip, local_ip)
+        if d:
+            add(d, f"route to active SSH client {peer_ip}")
+
     if ssh_conn:
         parts = ssh_conn.split()
-        client_ip = parts[0] if parts else ""
-        if client_ip:
-            res = capture(["ip", "route", "get", client_ip], timeout=5)
-            txt = res.stdout if res.ok else ""
-            m = re.search(r"\bdev\s+(\S+)", txt)
-            if m:
-                mgmt.add(m.group(1))
+        if len(parts) >= 3:
+            for i in _owner_ifaces(addr_json, parts[2]):
+                add(i, "SSH_CONNECTION server address")
+        if parts:
+            d = _route_dev(parts[0], parts[2] if len(parts) >= 3 else None)
+            if d:
+                add(d, "route to SSH_CONNECTION client")
 
-    if route_out is None:
-        r = capture(["ip", "route", "show", "default"], timeout=5)
-        route_out = r.stdout if r.ok else ""
-    for line in route_out.splitlines():
-        m = re.search(r"\bdev\s+(\S+)", line)
-        if m:
-            mgmt.add(m.group(1))
+    # Default routes in every table / both families (policy routing & multiple management paths)
+    if route_out is not None:
+        for line in route_out.splitlines():
+            m = re.search(r"\bdev\s+(\S+)", line)
+            if m and (line.startswith("default") or " default " in line or not line.strip().startswith(("local", "broadcast"))):
+                add(m.group(1), "default route")
+    else:
+        rj = route_json
+        if rj is None:
+            rj = []
+            for fam in (["-4"], ["-6"]):
+                rj += _ip_json([*fam, "route", "show", "table", "all"]) or []
+        for r_ in rj:
+            if r_.get("dst") == "default" and r_.get("dev") and r_.get("type", "unicast") == "unicast":
+                add(r_["dev"], f"default route (table {r_.get('table', 'main')})")
+            for nh in r_.get("nexthops") or []:
+                if r_.get("dst") == "default" and nh.get("dev"):
+                    add(nh["dev"], f"default multipath route (table {r_.get('table', 'main')})")
 
-    return mgmt
+    for s in (snapshot or []):
+        add(s, "management interface snapshot preserved before detach")
+    for s in ((inventory or {}).get("network") or {}).get("management_interfaces") or []:
+        add(s, "inventory management interface")
+
+    for other, rs in _expand_stack(set(why), sysfs_net).items():
+        for rsn in rs:
+            add(other, f"stack: {rsn}")
+    return why
+
+
+def detect_management_interfaces(inventory: dict[str, Any] | None = None, env: dict[str, str] | None = None,
+                                 route_out: str | None = None, **kw: Any) -> set[str]:
+    """Set of interfaces that must not carry test traffic (see :func:`detect_management_details`)."""
+    return set(detect_management_details(inventory, env, route_out, **kw))
+
+
+def management_interfaces_for_run(inventory: dict[str, Any] | None, run_config: dict[str, Any] | None) -> set[str]:
+    """Live detection UNION the snapshot taken at run creation (detached workers have no SSH environment)."""
+    snap = list((run_config or {}).get("management_interfaces_snapshot") or [])
+    return detect_management_interfaces(inventory, snapshot=snap)
 
 
 def validate_network_route(local_iface: str, local_ip: str | None, peer_ip: str,
-                           mgmt_ifaces: set[str], route_probe_out: str | None = None) -> tuple[bool, str]:
-    """Verify test traffic routes via intended physical port and NOT a management interface."""
+                           mgmt_ifaces: set[str], route_probe_out: str | None = None, *,
+                           iface_addrs: list[str] | None = None) -> tuple[bool, str]:
+    """Verify test traffic will use the explicitly selected, non-management interface.
+
+    Requirements: explicit interface + explicit source address owned by that interface; the *natural*
+    kernel route for (source, peer) must leave via that interface (a forced ``oif`` lookup proves
+    nothing about real traffic).  The test tool must additionally bind with SO_BINDTODEVICE and the
+    result is verified from the tool's own report (see ``verify_traffic_binding``).
+    """
     if not peer_ip:
         return False, "No network test peer IP configured."
     if not local_iface:
-        return False, "No local network interface selected."
+        return False, "No local network interface explicitly selected."
     if local_iface in mgmt_ifaces:
         return False, f"Interface '{local_iface}' is a protected management/SSH interface; select a dedicated test port."
+    if not local_ip:
+        return False, f"No source IP address selected on '{local_iface}'; an explicit source address is required."
+
+    if iface_addrs is None:
+        aj = _ip_json(["addr", "show", "dev", local_iface]) or []
+        iface_addrs = [ai.get("local") for itf in aj for ai in itf.get("addr_info") or []]
+    if local_ip not in (iface_addrs or []):
+        return False, f"Source address {local_ip} is not configured on '{local_iface}'."
 
     if route_probe_out is None:
-        cmd = ["ip", "route", "get", peer_ip, "oif", local_iface]
-        if local_ip:
-            cmd = ["ip", "route", "get", peer_ip, "from", local_ip, "oif", local_iface]
-        res = capture(cmd, timeout=5)
+        fam = ["-6"] if ":" in peer_ip else []
+        res = capture(["ip", *fam, "route", "get", peer_ip, "from", local_ip], timeout=5)
         if not res.ok:
-            return False, f"No valid route to peer {peer_ip} via {local_iface}: {res.stderr.strip() or res.error}"
+            return False, f"No valid route from {local_ip} to peer {peer_ip}: {res.stderr.strip() or res.error}"
         route_probe_out = res.stdout
 
     m = re.search(r"\bdev\s+(\S+)", route_probe_out)
-    routed_dev = m.group(1) if m else local_iface
-    if routed_dev != local_iface:
-        return False, f"Route to {peer_ip} resolves to '{routed_dev}' instead of selected '{local_iface}'."
+    if not m:
+        return False, f"Cannot determine egress interface for {peer_ip} from route lookup."
+    routed_dev = m.group(1)
     if routed_dev in mgmt_ifaces:
         return False, f"Route to {peer_ip} would traverse management interface '{routed_dev}'."
-    return True, f"Verified route to {peer_ip} via {local_iface}"
+    if routed_dev != local_iface:
+        return False, f"Route to {peer_ip} resolves to '{routed_dev}' instead of selected '{local_iface}'."
+    m_src = re.search(r"\bsrc\s+(\S+)", route_probe_out)
+    if m_src and m_src.group(1) != local_ip:
+        return False, f"Route source address '{m_src.group(1)}' does not match selected source '{local_ip}'."
+    return True, f"Verified natural route to {peer_ip} from {local_ip} via {local_iface}"
+
+
+def verify_traffic_binding(iperf_json_text: str, expected_src_ip: str | None) -> tuple[bool, str]:
+    """Post-run proof from the tool's own report: connections used the intended local address."""
+    try:
+        d = json.loads(iperf_json_text)
+    except ValueError:
+        return False, "iperf3 JSON unavailable; interface binding could not be verified."
+    conns = ((d.get("start") or {}).get("connected")) or []
+    if not conns:
+        return False, "iperf3 reported no connected streams; interface binding could not be verified."
+    if not expected_src_ip:
+        return False, "No expected source address recorded."
+    bad = sorted({c.get("local_host") for c in conns if c.get("local_host") != expected_src_ip})
+    if bad:
+        return False, f"iperf3 used local address(es) {bad} instead of {expected_src_ip}."
+    return True, f"All {len(conns)} stream(s) used source address {expected_src_ip}."
+
+
+# ============================================================================ memory
+
+def _cgroup_headroom_bytes() -> int | None:
+    """Remaining memory under our cgroup limit, if one is set."""
+    try:
+        rel = ""
+        for line in read_text("/proc/self/cgroup").splitlines():
+            if line.startswith("0::"):
+                rel = line[3:].strip()
+        base = Path("/sys/fs/cgroup") / rel.lstrip("/")
+        mx = read_text(base / "memory.max").strip()
+        if not mx or mx == "max":
+            return None
+        cur = int(read_text(base / "memory.current").strip() or 0)
+        return max(0, int(mx) - cur)
+    except (OSError, ValueError):
+        return None
+
+
+def numa_node_available_bytes(node: int | str, sysfs_node: str = "/sys/devices/system/node") -> int | None:
+    txt = read_text(Path(sysfs_node) / f"node{node}" / "meminfo")
+    for line in txt.splitlines():
+        m = re.search(r"MemFree:\s+(\d+)\s*kB", line)
+        if m:
+            return int(m.group(1)) * 1024
+    return None
+
+
+class InsufficientMemory(RuntimeError):
+    pass
 
 
 def calculate_safe_memory_bytes(requested_pct: float = 0.75, mem_info_map: dict[str, int] | None = None,
-                                min_reserve_gb: float = 4.0) -> tuple[int, dict[str, Any]]:
-    """Calculate safe test memory allocation without risking OOM."""
+                                min_reserve_gb: float = 4.0, *, requested_bytes: int | None = None,
+                                numa_available_bytes: int | None = None, cgroup_headroom_bytes: int | None = None,
+                                extra_reserve_bytes: int = 0, software_validation: bool = False,
+                                live_os: bool = False) -> tuple[int, dict[str, Any]]:
+    """Safe test-memory budget (bytes) and a full accounting dict.
+
+    Budget = min(request, MemAvailable - reserve, NUMA-local free, cgroup headroom).  The reserve covers
+    the OS, SSH/management services, the telemetry monitor and allocator overhead (>= min_reserve_gb,
+    15 % of installed RAM, +512 MiB service allowance, and 25 % of RAM on live/VM small hosts).
+    """
     mi = mem_info_map if mem_info_map is not None else meminfo()
     total = int(mi.get("MemTotal", 0))
     avail = int(mi.get("MemAvailable", total))
     if total <= 0:
-        return 0, {"error": "Unable to read MemTotal", "coverage_pct": 0.0}
-
-    # On small hosts/VMs (<8 GiB), reserve max(1 GiB, 25%); on servers reserve max(min_reserve_gb, 15%)
-    if total < 8 * (1024 ** 3):
-        reserve = max(1 * (1024 ** 3), int(total * 0.25))
+        return 0, {"error": "Unable to read MemTotal", "coverage_pct": 0.0, "allocated_mb": 0,
+                   "limitation": "Unable to read MemTotal; memory workloads blocked."}
+    gib = 1024 ** 3
+    if total < 8 * gib:
+        reserve = max(1 * gib, int(total * 0.25))
     else:
-        reserve = max(int(min_reserve_gb * (1024 ** 3)), int(total * 0.15))
+        reserve = max(int(min_reserve_gb * gib), int(total * 0.15))
+    reserve += 512 * 1024 * 1024 + int(extra_reserve_bytes)
+    if live_os:
+        reserve = max(reserve, int(total * 0.25))
 
     max_safe = max(0, avail - reserve)
-    desired = int(avail * max(0.05, min(requested_pct, 0.90)))
-    alloc = min(desired, max_safe)
+    limits: dict[str, int] = {"available_minus_reserve": max_safe}
+    if requested_bytes is not None:
+        desired = int(requested_bytes)
+        limits["requested_bytes"] = desired
+    else:
+        desired = int(avail * max(0.01, min(float(requested_pct), 0.90)))
+        limits["requested_pct_of_available"] = desired
+    if numa_available_bytes is not None:
+        limits["numa_local_free"] = max(0, int(numa_available_bytes) - reserve // 4)
+    ch = cgroup_headroom_bytes if cgroup_headroom_bytes is not None else _cgroup_headroom_bytes()
+    if ch is not None:
+        limits["cgroup_headroom"] = max(0, int(ch) - 512 * 1024 * 1024)
+    alloc = min(limits.values())
+    limiting = min(limits, key=lambda k: limits[k])
     alloc_mb = max(0, alloc // (1024 * 1024))
     alloc_bytes = alloc_mb * 1024 * 1024
     coverage_pct = round((alloc_bytes / total) * 100.0, 2) if total else 0.0
     limitation = (
-        f"OS userspace memory testing allocates {alloc_mb} MiB ({coverage_pct}% of {total / (1024**3):.1f} GiB total); "
-        f"{reserve / (1024**3):.1f} GiB reserved for OS/SSH/ServerFAT/monitoring."
+        f"OS userspace memory testing plans {alloc_mb} MiB ({coverage_pct}% of {total / gib:.1f} GiB installed; "
+        f"limited by {limiting}); {reserve / gib:.1f} GiB reserved for OS/SSH/ServerFAT/monitoring. "
+        "Userspace testing can never cover kernel-reserved or firmware-reserved RAM."
     )
     return alloc_bytes, {
         "total_bytes": total,
         "available_bytes": avail,
         "reserved_bytes": reserve,
+        "requested_bytes": requested_bytes,
         "allocated_bytes": alloc_bytes,
         "allocated_mb": alloc_mb,
         "coverage_pct": coverage_pct,
+        "limiting_factor": limiting,
+        "limits": limits,
         "limitation": limitation,
     }
 
 
-class SafetyMonitor:
-    """Evaluates pre-test monitoring requirements and live execution abort conditions."""
+def allocate_workers(budget_bytes: int, desired_workers: int, min_per_worker_bytes: int = 32 * 1024 * 1024,
+                     overhead_factor: float = 1.05) -> tuple[int, int]:
+    """Split ``budget_bytes`` over workers so sum(allocations) * overhead <= budget.
 
-    def __init__(self, profile: dict[str, Any], baseline_health: dict[str, Any] | None = None):
+    Never inflates a worker above the budget share: when the share is below the per-worker minimum, workers
+    are REDUCED; if even one worker cannot be satisfied the workload is blocked (InsufficientMemory).
+    """
+    workers = max(1, int(desired_workers))
+    usable = int(budget_bytes / overhead_factor)
+    while workers >= 1:
+        per = (usable // workers) // (1024 * 1024) * (1024 * 1024)
+        if per >= min_per_worker_bytes:
+            return workers, per
+        workers -= 1
+    raise InsufficientMemory(
+        f"Safe memory budget {budget_bytes // (1024 * 1024)} MiB cannot satisfy the minimum "
+        f"{min_per_worker_bytes // (1024 * 1024)} MiB per worker; workload blocked."
+    )
+
+
+def memory_coverage_report(total_bytes: int, requested_bytes: int | None, actual_bytes: int | None,
+                           locked_bytes: int | None, tested_bytes: int | None) -> dict[str, Any]:
+    """Distinguish requested / actually allocated / locked / successfully tested / installed memory."""
+    mib = 1024 * 1024
+
+    def m(v: int | None) -> float | None:
+        return None if v is None else round(v / mib, 1)
+
+    return {
+        "installed_mib": m(total_bytes),
+        "requested_mib": m(requested_bytes),
+        "actual_allocated_mib": m(actual_bytes),
+        "locked_mib": m(locked_bytes),
+        "tested_mib": m(tested_bytes),
+        "tested_pct_of_installed": round(100.0 * tested_bytes / total_bytes, 2) if tested_bytes is not None and total_bytes else None,
+        "note": "Userspace testing excludes kernel/firmware-reserved RAM; coverage is a lower bound of installed memory, "
+                "not complete physical RAM coverage.",
+    }
+
+
+# ============================================================================ thermal / telemetry
+
+MAX_PLAUSIBLE_TEMP_C = 150.0
+MIN_PLAUSIBLE_TEMP_C = -40.0
+
+
+def valid_temp(v: Any) -> float | None:
+    """A reading is valid only if it is a real, finite, physically plausible number."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f < MIN_PLAUSIBLE_TEMP_C or f > MAX_PLAUSIBLE_TEMP_C:
+        return None
+    return f
+
+
+def classify_sensor(chip: str | None, label: str | None) -> str:
+    c, l = (chip or "").lower(), (label or "").lower()
+    if "nvme" in c or "composite" in l:
+        return "storage_nvme"
+    if c.startswith("drivetemp") or "hdd" in l or "ssd" in l:
+        return "storage_drive"
+    if any(k in c for k in ("jc42", "spd5118", "ddr", "dimm")) or "dimm" in l or "memory" in l:
+        return "dimm"
+    if c.startswith(("coretemp", "k10temp", "zenpower")):
+        return "cpu_core" if re.search(r"\bcore\s*\d+", l) else "cpu_package"
+    if re.search(r"\bcpu\s*\d*\b", l) or "package" in l or "tctl" in l or "tdie" in l or "processor" in l:
+        return "cpu_core" if re.search(r"\bcore\s*\d+", l) else "cpu_package"
+    if any(k in c for k in ("megaraid", "mpt3sas", "smartpqi", "hpsa", "perc")) or "raid" in l or "controller" in l:
+        return "controller"
+    if any(k in c for k in ("ixgbe", "i40e", "ice", "mlx", "bnxt", "igc", "tg3", "bnx", "nic")) or "nic" in l:
+        return "nic"
+    if any(k in l for k in ("inlet", "exhaust", "ambient", "chassis", "system board", "board", "pch")) or c.startswith("acpitz"):
+        return "chassis"
+    return "other"
+
+
+_CATEGORY_GROUPS = {"cpu": ("cpu_package", "cpu_core"), "storage": ("storage_nvme", "storage_drive"),
+                    "dimm": ("dimm",), "controller": ("controller",)}
+
+
+def sensor_limit(sensor: dict[str, Any], category: str, policy: dict[str, Any]) -> tuple[float | None, str]:
+    """Component-specific stop limit. NO universal fallback: unknown stays unknown."""
+    margin_key = {"cpu_package": "cpu_temp_margin_below_crit_c", "cpu_core": "cpu_temp_margin_below_crit_c",
+                  "storage_nvme": "storage_temp_margin_below_crit_c", "storage_drive": "storage_temp_margin_below_crit_c",
+                  "dimm": "dimm_temp_margin_below_crit_c"}.get(category, "other_temp_margin_below_crit_c")
+    margin = float(policy.get(margin_key, policy.get("cpu_temp_margin_below_crit_c", 5.0)))
+    crit = valid_temp(sensor.get("crit_c"))
+    if crit is not None:
+        return crit - margin, f"hardware critical {crit}C - {margin}C margin"
+    mx = valid_temp(sensor.get("max_c"))
+    if mx is not None and category in ("cpu_package", "cpu_core", "storage_nvme", "storage_drive", "dimm"):
+        return mx, f"hardware-reported maximum {mx}C"
+    vl = (policy.get("validated_thermal_limits_c") or {})
+    if category in vl and policy.get("validated_thermal_limits_source"):
+        try:
+            return float(vl[category]), f"validated policy limit {vl[category]}C ({policy['validated_thermal_limits_source']})"
+        except (TypeError, ValueError):
+            pass
+    return None, "no manufacturer or validated critical limit available"
+
+
+def _sid(t: dict[str, Any]) -> str:
+    return str(t.get("id") or f"{t.get('chip', '')}:{t.get('label', '')}")
+
+
+class _Tracker:
+    """Per-metric failure tracking. Counts failures once per distinct sample (not per poll)."""
+
+    def __init__(self, name: str, now: float):
+        self.name = name
+        self.first_seen = now
+        self.last_ok_at: float | None = None
+        self.last_ok_value: Any = None
+        self.consecutive_failures = 0
+        self.last_key: Any = None
+        self.last_reason = ""
+
+    def observe(self, ok: bool, now: float, key: Any, value: Any = None, reason: str = "") -> None:
+        if ok:
+            self.last_ok_at, self.last_ok_value = now, value
+            self.consecutive_failures = 0
+            self.last_key = key
+            self.last_reason = ""
+        else:
+            if key is None or key != self.last_key or self.consecutive_failures == 0:
+                self.consecutive_failures += 1
+            self.last_key = key
+            self.last_reason = reason
+
+    def gap_s(self, now: float) -> float:
+        return now - (self.last_ok_at if self.last_ok_at is not None else self.first_seen)
+
+
+class SafetyMonitor:
+    """Pre-test monitoring gate and live abort monitor.
+
+    Bounded loss-of-telemetry policy (documented in docs/SAFETY_AND_OPERATIONS.md): a mandatory metric
+    aborts the affected workload after ``telemetry_max_failed_samples`` consecutive invalid/missing/stale
+    samples (default 3, i.e. ~15 s at the 5 s sampling interval) OR ``telemetry_max_gap_s`` (default 20 s)
+    since its last valid reading, whichever comes first.  Each metric is tracked independently;
+    valid unrelated telemetry never resets another metric's counter.
+    """
+
+    def __init__(self, profile: dict[str, Any], baseline_health: dict[str, Any] | None = None,
+                 clock: Callable[[], float] = time.monotonic, bare_metal: bool = True,
+                 software_validation: bool = False):
         self.profile = profile
         self.policy = profile.get("safety_policies") or {}
         self.baseline = baseline_health or {}
-        self._consecutive_mon_failures = 0
+        self._clock = clock
+        self.bare_metal = bare_metal
+        self.software_validation = software_validation
+        self._trackers: dict[str, _Tracker] = {}
+        self._expected_temps: dict[str, str] = {}      # sensor id -> category (mandatory sensors)
+        self._memory_floor_mb: float = 0.0
+        self._prev_throttle: int | None = None
+        self._throttle_streak = 0
+        self._throttle_key: Any = None
+        self._prev_swapout: int | None = None
+        self._prev_oom: int | None = None
+        self._prev_key: Any = None
+        self.last_valid_telemetry: dict[str, Any] | None = None
+        self.abort_info: dict[str, Any] | None = None
+        self.max_failed_samples = int(self.policy.get("telemetry_max_failed_samples", 3))
+        self.max_gap_s = float(self.policy.get("telemetry_max_gap_s", 20.0))
+        self.max_age_s = float(self.policy.get("telemetry_max_age_s", 20.0))
 
-    def check_pre_test_monitoring(self, requires_thermal: bool, telemetry_snapshot: dict[str, Any] | None) -> tuple[bool, str]:
+    # ----------------------------------------------------------------- helpers
+    def _t(self, name: str) -> _Tracker:
+        if name not in self._trackers:
+            self._trackers[name] = _Tracker(name, self._clock())
+        return self._trackers[name]
+
+    def set_memory_floor_mb(self, mb: float) -> None:
+        self._memory_floor_mb = max(0.0, float(mb))
+
+    def memory_abort_threshold_mb(self, total_mb: float | None) -> float:
+        pol = self.policy.get("min_available_memory_abort_mb")
+        if pol is not None:
+            base = float(pol)
+        else:
+            base = max(256.0, min(8192.0, 0.04 * float(total_mb or 0.0)))
+        return max(base, self._memory_floor_mb)
+
+    def _sample_age(self, tel: dict[str, Any]) -> float | None:
+        mono = tel.get("monotonic_s")
+        if isinstance(mono, (int, float)) and not isinstance(mono, bool):
+            return self._clock() - float(mono)
+        ep = tel.get("epoch_s")
+        if isinstance(ep, (int, float)) and not isinstance(ep, bool):
+            return time.time() - float(ep)
+        return None  # unknown age (legacy sample) -> not treated as stale
+
+    @staticmethod
+    def _sample_key(tel: dict[str, Any]) -> Any:
+        return tel.get("monotonic_s") or tel.get("epoch_s") or tel.get("timestamp")
+
+    @staticmethod
+    def _temps(tel: dict[str, Any] | None) -> list[dict[str, Any]]:
+        out = []
+        for t in (tel or {}).get("temperatures") or []:
+            if isinstance(t, dict):
+                out.append(t)
+        return out
+
+    def _classify(self, t: dict[str, Any]) -> str:
+        return t.get("category") or classify_sensor(t.get("chip"), t.get("label"))
+
+    @staticmethod
+    def components_for(category: str) -> tuple[str, ...]:
+        return {"memory": ("cpu", "dimm"), "storage": ("cpu", "storage")}.get(category, ("cpu",))
+
+    # -------------------------------------------------------------- pre-test gate
+    def check_pre_test_monitoring(self, requires_thermal: bool, telemetry_snapshot: dict[str, Any] | None,
+                                  components: tuple[str, ...] = ("cpu",), risk_level: str = "high",
+                                  bmc_ok: bool | None = None) -> tuple[bool, str]:
         if not requires_thermal:
             return True, ""
         require = bool(self.policy.get("require_thermal_monitoring", True))
         override = bool(self.policy.get("allow_reduced_monitoring_override", False))
-        temps = (telemetry_snapshot or {}).get("temperatures") or []
-        if temps:
+        # A reduced-monitoring override is honoured ONLY for non-bare-metal software validation.
+        if not require and self.bare_metal:
+            require = True
+        reduced_ok = (not require or override or self.software_validation) and not self.bare_metal
+
+        tel = telemetry_snapshot or {}
+        age = self._sample_age(tel) if tel else None
+        stale = age is not None and age > self.max_age_s
+        temps = [] if stale else self._temps(tel)
+        problems: list[str] = []
+        limits_missing: list[str] = []
+        have: dict[str, int] = {}
+        for t in temps:
+            v = valid_temp(t.get("temp_c"))
+            if v is None:
+                continue
+            cat = self._classify(t)
+            have[cat] = have.get(cat, 0) + 1
+            lim, _src = sensor_limit(t, cat, self.policy)
+            if lim is None and any(cat in _CATEGORY_GROUPS.get(c, ()) for c in components):
+                limits_missing.append(f"{t.get('label') or _sid(t)} ({cat})")
+        for comp in components:
+            cats = _CATEGORY_GROUPS.get(comp, (comp,))
+            if comp == "cpu" and not any(have.get(c) for c in cats):
+                problems.append("no valid CPU temperature reading" + (" (telemetry stale)" if stale else ""))
+        if limits_missing:
+            problems.append("no manufacturer/validated critical limit for: " + ", ".join(sorted(set(limits_missing))[:4]))
+        if self.policy.get("require_bmc_monitoring") and bmc_ok is False and self.bare_metal:
+            problems.append("BMC health/fan/PSU monitoring is required but unavailable")
+
+        mi_ok = valid_nonneg(tel.get("mem_available_mb")) if tel else False
+        if tel and not mi_ok and not stale:
+            problems.append("MemAvailable reading unavailable")
+
+        if not problems:
+            # remember mandatory sensors at the moment monitoring is proven available
+            for t in temps:
+                if valid_temp(t.get("temp_c")) is not None:
+                    cat = self._classify(t)
+                    if any(cat in _CATEGORY_GROUPS.get(c, ()) for c in components) or cat in ("cpu_package", "cpu_core"):
+                        self._expected_temps[_sid(t)] = cat
             return True, ""
-        if not require or override:
-            return True, "WARNING: Thermal sensors unavailable; proceeding under explicit reduced-monitoring policy."
-        return False, (
-            "Required thermal monitoring is unavailable (no CPU/chassis temperature sensors readable). "
-            "Stress test blocked by safety policy."
-        )
+        if reduced_ok:
+            return True, ("WARNING: mandatory monitoring incomplete (" + "; ".join(problems) +
+                          "); proceeding under explicit reduced-monitoring policy (software validation only, NOT hardware qualification).")
+        return False, ("Required thermal/safety monitoring is unavailable: " + "; ".join(problems) +
+                       ". Stress test blocked by safety policy; no component-specific critical limit may be assumed.")
+
+    # ------------------------------------------------------------------- live
+    def _abort(self, reason: str, metric: str = "", extra: dict[str, Any] | None = None) -> tuple[bool, str]:
+        self.abort_info = {
+            "reason": reason, "metric": metric, "bare_metal": self.bare_metal,
+            "evaluated_at_monotonic": self._clock(),
+            "max_failed_samples": self.max_failed_samples, "max_gap_s": self.max_gap_s,
+            "trackers": {n: {"consecutive_failures": t.consecutive_failures, "gap_s": round(t.gap_s(self._clock()), 1),
+                             "last_valid_value": t.last_ok_value, "last_reason": t.last_reason}
+                         for n, t in self._trackers.items()},
+            "last_valid_telemetry": copy.deepcopy(self.last_valid_telemetry),
+            **(extra or {}),
+        }
+        return False, reason
+
+    def _check_trackers(self) -> tuple[bool, str] | None:
+        now = self._clock()
+        for n, t in self._trackers.items():
+            if t.consecutive_failures >= self.max_failed_samples or (t.consecutive_failures > 0 and t.gap_s(now) >= self.max_gap_s):
+                return self._abort(
+                    f"Mandatory monitoring lost: {n} unavailable for {t.consecutive_failures} consecutive sample(s) / "
+                    f"{t.gap_s(now):.0f}s ({t.last_reason or 'no valid reading'}); {t.consecutive_failures} consecutive failure(s) "
+                    f"exceeded the {self.max_failed_samples}-sample / {self.max_gap_s:.0f}s bound.", n)
+        return None
 
     def check_live(self, telemetry: dict[str, Any] | None, requires_thermal: bool = False) -> tuple[bool, str]:
-        """Return (safe_to_continue, abort_reason)."""
-        if not telemetry:
-            self._consecutive_mon_failures += 1
-            if requires_thermal and self._consecutive_mon_failures >= 3:
-                return False, "Required hardware telemetry failed 3 consecutive samples."
-            return True, ""
+        """Return (safe_to_continue, abort_reason). Missing data is never treated as healthy."""
+        now = self._clock()
+        tel = telemetry if isinstance(telemetry, dict) else None
+        if tel is not None and not tel:
+            tel = None
+        key = self._sample_key(tel) if tel else None
 
-        self._consecutive_mon_failures = 0
-        margin = float(self.policy.get("cpu_temp_margin_below_crit_c", 5.0))
-        fallback_cpu = float(self.policy.get("fallback_cpu_max_temp_c", 95.0))
-        fallback_nvme = float(self.policy.get("fallback_nvme_max_temp_c", 75.0))
+        age = self._sample_age(tel) if tel else None
+        stale = tel is not None and age is not None and age > self.max_age_s
+        if stale:
+            key = ("stale", key)
 
-        for t in telemetry.get("temperatures") or []:
-            val = t.get("temp_c")
+        all_valid = True
+        if requires_thermal:
+            if stale and age is not None and age > self.max_gap_s:
+                return self._abort(
+                    f"Mandatory monitoring stale for {age:.1f}s (> {self.max_gap_s:.0f}s bound).",
+                    "telemetry_stale",
+                )
+            # --- mandatory CPU / component temperatures, tracked per sensor
+            by_id = {}
+            if tel is not None and not stale:
+                for t in self._temps(tel):
+                    by_id[_sid(t)] = t
+                    cat = self._classify(t)
+                    if valid_temp(t.get("temp_c")) is not None and cat in ("cpu_package", "cpu_core") and _sid(t) not in self._expected_temps:
+                        self._expected_temps[_sid(t)] = cat
+            if not self._expected_temps:
+                tr = self._t("temperature:cpu")
+                cpu_ok = any(valid_temp(t.get("temp_c")) is not None and self._classify(t) in ("cpu_package", "cpu_core")
+                             for t in by_id.values())
+                tr.observe(cpu_ok, now, key, None, "no valid CPU temperature reading" + (" (stale)" if stale else ""))
+                all_valid &= cpu_ok
+            for sid, cat in list(self._expected_temps.items()):
+                tr = self._t(f"temperature:{sid}")
+                t = by_id.get(sid)
+                v = valid_temp(t.get("temp_c")) if t else None
+                reason = ("sensor missing from telemetry" if t is None else "invalid/non-finite reading") if not stale else "telemetry stale"
+                tr.observe(v is not None, now, key, v, reason)
+                all_valid &= v is not None
+
+            # --- mandatory MemAvailable
+            ma = tel.get("mem_available_mb") if (tel is not None and not stale) else None
+            ok_m = valid_nonneg(ma)
+            self._t("mem_available").observe(ok_m, now, key, ma, "MemAvailable unavailable" + (" (stale)" if stale else ""))
+            all_valid &= ok_m
+
+            # --- ECC / MCE counters: had a baseline -> must stay readable
+            for metric, bkey in (("ecc_ue_total", "ecc_ue_total"), ("mce_count", "mce_count")):
+                if self.baseline.get(bkey) is not None:
+                    cur = tel.get(metric) if (tel is not None and not stale) else None
+                    okc = isinstance(cur, int) and not isinstance(cur, bool)
+                    self._t(metric).observe(okc, now, key, cur, f"{metric} unreadable (had baseline)")
+                    all_valid &= okc
+
+            if tel is not None and all_valid and not stale:
+                self.last_valid_telemetry = copy.deepcopy(tel)
+            lost = self._check_trackers()
+            if lost:
+                return lost
+        elif tel is not None and not stale:
+            self.last_valid_telemetry = copy.deepcopy(tel)
+
+        if tel is None or stale:
+            return True, ""   # non-mandatory path: no data -> no evidence of health, but nothing to evaluate
+
+        new_sample = key != self._prev_key
+        self._prev_key = key
+
+        # --- component-specific thermal limits
+        for t in self._temps(tel):
+            val = valid_temp(t.get("temp_c"))
             if val is None:
                 continue
-            label = str(t.get("label") or "")
-            crit = t.get("crit_c")
-            if crit is not None:
-                limit = float(crit) - margin
-                src = f"hardware crit {crit}C - {margin}C margin"
-            elif "nvme" in label.lower() or "composite" in label.lower():
-                limit = fallback_nvme
-                src = f"documented NVMe limit {limit}C"
-            else:
-                limit = fallback_cpu
-                src = f"documented fallback thermal limit {limit}C"
-            if float(val) >= limit:
-                return False, f"Critical thermal condition: {label} at {val}C >= {limit}C ({src})"
+            cat = self._classify(t)
+            lim, src = sensor_limit(t, cat, self.policy)
+            if lim is not None and val >= lim:
+                return self._abort(f"Critical thermal condition: {t.get('label') or _sid(t)} [{cat}] at {val}C >= {lim}C ({src})",
+                                   f"temperature:{_sid(t)}")
 
-        # New uncorrectable ECC / MCE
-        b_ue = self.baseline.get("ecc_ue_total")
-        c_ue = telemetry.get("ecc_ue_total")
+        # --- sustained thermal throttling (counter increasing across consecutive samples)
+        thr = tel.get("thermal_throttle_events")
+        if isinstance(thr, int) and not isinstance(thr, bool) and new_sample:
+            if self._prev_throttle is not None and thr > self._prev_throttle:
+                self._throttle_streak += 1
+            elif self._prev_throttle is not None:
+                self._throttle_streak = 0
+            self._prev_throttle = thr
+            need = int(self.policy.get("throttle_sustained_samples", 6))
+            if self._throttle_streak >= need:
+                return self._abort(f"Sustained thermal throttling: throttle counter rose in {self._throttle_streak} consecutive samples", "thermal_throttle")
+
+        # --- new uncorrectable ECC / MCE
+        b_ue, c_ue = self.baseline.get("ecc_ue_total"), tel.get("ecc_ue_total")
         if b_ue is not None and c_ue is not None:
             new_ue = c_ue - b_ue
             if new_ue > int(self.policy.get("max_new_uncorrectable_ecc", 0)):
-                return False, f"Uncorrectable ECC errors detected during test (new={new_ue})"
-
-        b_mce = self.baseline.get("mce_count")
-        c_mce = telemetry.get("mce_count")
+                return self._abort(f"Uncorrectable ECC errors detected during test (new={new_ue})", "ecc_ue_total")
+        b_mce, c_mce = self.baseline.get("mce_count"), tel.get("mce_count")
         if b_mce is not None and c_mce is not None:
             new_mce = c_mce - b_mce
             if new_mce > int(self.policy.get("max_new_mce", 0)):
-                return False, f"Machine Check Exceptions detected during test (new={new_mce})"
+                return self._abort(f"Machine Check Exceptions detected during test (new={new_mce})", "mce_count")
 
-        # Emergency low RAM (< 256 MiB available)
-        avail_mb = telemetry.get("mem_available_mb")
-        if avail_mb is not None and avail_mb < 256:
-            return False, f"Unsafe memory exhaustion: only {avail_mb} MiB available"
+        # --- PCIe / storage critical errors
+        for k, label in (("pcie_aer_fatal_total", "PCIe AER fatal errors"), ("storage_io_errors_total", "storage I/O errors")):
+            b, c = self.baseline.get(k), tel.get(k)
+            if b is not None and c is not None and c - b > int(self.policy.get("max_new_aer_fatal", 0)):
+                return self._abort(f"{label} detected during test (new={c - b})", k)
 
-        # Critical PSU / fan failure reported by Redfish/IPMI if present
-        for psu in telemetry.get("failed_psus") or []:
-            return False, f"Critical PSU failure reported: {psu}"
+        # --- memory pressure (early, scaled to installed RAM, never 256 MiB on big servers)
+        avail_mb = tel.get("mem_available_mb")
+        if valid_nonneg(avail_mb):
+            thr_mb = self.memory_abort_threshold_mb(tel.get("mem_total_mb"))
+            if float(avail_mb) < thr_mb:
+                return self._abort(f"Unsafe memory pressure: only {avail_mb} MiB available (< {thr_mb:.0f} MiB safety floor)", "mem_available")
+        if new_sample:
+            so = tel.get("swap_out_pages")
+            if isinstance(so, int) and not isinstance(so, bool):
+                if self._prev_swapout is not None and so - self._prev_swapout > int(self.policy.get("max_swap_out_pages_per_sample", 25000)):
+                    return self._abort(f"Swapping under test load ({so - self._prev_swapout} pages swapped out in one sample)", "swap")
+                self._prev_swapout = so
+            oom = tel.get("oom_kill_total")
+            if isinstance(oom, int) and not isinstance(oom, bool):
+                if self._prev_oom is not None and oom > self._prev_oom:
+                    return self._abort(f"Kernel OOM kill detected during test (+{oom - self._prev_oom})", "oom_kill")
+                self._prev_oom = oom
+        psi = tel.get("psi_memory_full_avg10")
+        if isinstance(psi, (int, float)) and not isinstance(psi, bool) and math.isfinite(psi) and psi > float(self.policy.get("max_memory_psi_full_avg10", 10.0)):
+            return self._abort(f"Severe memory pressure (PSI full avg10={psi}%)", "psi_memory")
 
+        # --- BMC / cooling / power events
+        for psu in tel.get("failed_psus") or []:
+            return self._abort(f"Critical PSU failure reported: {psu}", "psu")
+        for fan in tel.get("failed_fans") or []:
+            return self._abort(f"Fan failure / cooling degradation reported: {fan}", "fan")
+        for ev in tel.get("bmc_critical_events") or []:
+            return self._abort(f"BMC critical thermal/power event: {ev}", "bmc")
         return True, ""
 
+
+def valid_nonneg(v: Any) -> bool:
+    if v is None or isinstance(v, bool):
+        return False
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(f) and f >= 0

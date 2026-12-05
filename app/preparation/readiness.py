@@ -1,6 +1,7 @@
 """Environment readiness checks and supported dependency installation."""
 from __future__ import annotations
 
+import fcntl
 import os
 import platform
 import shutil
@@ -10,6 +11,7 @@ from typing import Any
 
 from app import config
 from app.models import EnvironmentReport, ReadinessCheck, ReadinessStatus
+from app.preparation.integrity import verify_sha256_manifest
 from app.preparation.tools import TOOLS, ToolStatus, compile_stream, extract_vendor_packages, probe_all
 from app.util import capture, meminfo, now_iso, read_json, read_text, which
 
@@ -156,25 +158,36 @@ def _check_time_sync() -> ReadinessCheck:
 
 
 def _check_monitoring_caps(tools: dict[str, ToolStatus]) -> tuple[ReadinessCheck, dict[str, bool]]:
+    from app.monitoring.collector import sample_telemetry
+    from app.safety.guards import valid_temp
+
     hwmon_present = any(Path("/sys/class/hwmon").glob("hwmon*")) if Path("/sys/class/hwmon").is_dir() else False
     thermal_zone = any(Path("/sys/class/thermal").glob("thermal_zone*")) if Path("/sys/class/thermal").is_dir() else False
     edac_present = any(Path("/sys/devices/system/edac/mc").glob("mc*")) if Path("/sys/devices/system/edac/mc").is_dir() else False
     sensors_ok = tools["sensors"].status == "ready"
     ipmi_ok = tools["ipmitool"].status == "ready" and (Path("/dev/ipmi0").exists() or Path("/dev/ipmidev/0").exists())
+    tel, _ = sample_telemetry()
+    valid_temps = [t for t in (tel.get("temperatures") or []) if valid_temp(t.get("temp_c")) is not None]
+    cpu_temps = [t for t in valid_temps if str(t.get("category", "")).startswith("cpu")]
     caps = {
         "hwmon": hwmon_present,
         "thermal_zone": thermal_zone,
         "sensors": sensors_ok,
         "edac": edac_present,
         "ipmi": ipmi_ok,
+        "readable_temps": bool(valid_temps),
+        "cpu_temps": bool(cpu_temps),
     }
-    if hwmon_present or thermal_zone or sensors_ok or ipmi_ok:
-        sources = [k for k, v in caps.items() if v]
+    if valid_temps:
+        sources = [k for k in ("hwmon", "thermal_zone", "sensors", "ipmi") if caps[k]]
         chk = ReadinessCheck("monitoring", "Hardware Monitoring", "monitoring", ReadinessStatus.READY,
-                             f"Active sources: {', '.join(sources)}")
+                             f"{len(valid_temps)} readable temp sensor(s) ({len(cpu_temps)} CPU); sources: {', '.join(sources) or 'sysfs'}")
+    elif ipmi_ok:
+        chk = ReadinessCheck("monitoring", "Hardware Monitoring", "monitoring", ReadinessStatus.READY,
+                             "IPMI device available (local hwmon temps unavailable)")
     else:
         chk = ReadinessCheck("monitoring", "Hardware Monitoring", "monitoring", ReadinessStatus.REQUIRES_USER_ACTION,
-                             "No thermal sensors detected (hwmon/lm-sensors/IPMI unavailable); high-risk stress tests will block",
+                             "No readable hardware temperature sensors (hwmon/thermal_zone/lm-sensors/IPMI unavailable); high-risk stress tests will block",
                              "Install lm-sensors/ipmitool or configure Redfish iDRAC monitoring")
     return chk, caps
 
@@ -414,93 +427,153 @@ def assess_environment(run_config: dict[str, Any] | None = None, bmc_cfg: dict[s
 
 
 def install_supported_packages(tool_keys: list[str] | None = None, use_offline: bool = True) -> dict[str, Any]:
-    """Install missing supported APT packages, extract vendor tools, compile STREAM.
+    """Install missing supported APT packages, extract verified vendor tools, compile STREAM.
 
-    Never performs apt-get upgrade, dist-upgrade, kernel changes, or firmware updates.
+    Refuses to modify dependencies while a test run is active, verifies SHA256SUMS for
+    offline APT/vendor bundles, and never performs OS/kernel/driver/firmware upgrades.
     """
-    vendor_res = extract_vendor_packages()
-    current = probe_all()
-    if tool_keys is None:
-        keys = [k for k, t in TOOLS.items() if t.package and current[k].status != "ready"]
-        if current["stream"].status != "ready":
-            keys.append("stream")
-    else:
-        keys = list(tool_keys)
+    from app.execution.manager import get_active_run
 
-    apt_pkgs: list[str] = []
-    want_stream = "stream" in keys or "gcc" in keys
-    if want_stream and current["gcc"].status != "ready":
-        for pkg_name in ("gcc", "libc6-dev"):
-            if pkg_name not in apt_pkgs:
-                apt_pkgs.append(pkg_name)
-    for k in keys:
-        t = TOOLS.get(k)
-        if not t:
-            continue
-        if k == "turbostat":
-            apt_pkgs.append(f"linux-tools-{os.uname().release}")
-        elif t.package and t.package not in apt_pkgs:
-            apt_pkgs.append(t.package)
+    active = get_active_run()
+    if active:
+        msg = f"Cannot install or update dependencies while a test run is active ({active.get('run_id')})."
+        return {
+            "requested_tools": list(tool_keys or []),
+            "apt_packages": [],
+            "vendor": {"extracted": [], "installed_debs": [], "errors": []},
+            "stream_built": False,
+            "stream_detail": "",
+            "errors": [msg],
+            "log": "",
+            "tools": {k: v.as_dict() for k, v in probe_all().items()},
+        }
 
-    installed_log = ""
-    errors: list[str] = list(vendor_res["errors"])
+    sdir = config.state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_path = sdir / "install.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {
+                "requested_tools": list(tool_keys or []),
+                "apt_packages": [],
+                "vendor": {"extracted": [], "installed_debs": [], "errors": []},
+                "stream_built": False,
+                "stream_detail": "",
+                "errors": ["Another ServerFAT package installation is already in progress."],
+                "log": "",
+                "tools": {k: v.as_dict() for k, v in probe_all().items()},
+            }
 
-    if apt_pkgs:
-        if os.geteuid() != 0:
-            errors.append("Root privileges required to install OS packages.")
+        vendor_res = extract_vendor_packages()
+        current = probe_all()
+        if tool_keys is None:
+            keys = [k for k, t in TOOLS.items() if t.package and current[k].status != "ready"]
+            if current["stream"].status != "ready":
+                keys.append("stream")
         else:
-            env = {"DEBIAN_FRONTEND": "noninteractive"}
-            bundle = config.apt_bundle_dir()
-            done = False
-            if use_offline and bundle.is_dir() and ((bundle / "Packages").is_file() or (bundle / "Packages.gz").is_file()):
-                with tempfile.NamedTemporaryFile("w", suffix=".list", delete=False) as tf:
-                    tf.write(f"deb [trusted=yes] file://{bundle} ./\n")
-                    src_list = tf.name
-                try:
-                    u = capture(["apt-get", "-o", f"Dir::Etc::sourcelist={src_list}", "-o", "Dir::Etc::sourceparts=-",
-                                 "-o", "APT::Get::List-Cleanup=0", "update"], timeout=60, env=env)
-                    r = capture(["apt-get", "-o", f"Dir::Etc::sourcelist={src_list}", "-o", "Dir::Etc::sourceparts=-",
-                                 "install", "-y", "--no-install-recommends", *apt_pkgs], timeout=300, env=env)
+            keys = list(tool_keys)
+
+        apt_pkgs: list[str] = []
+        want_stream = "stream" in keys or "gcc" in keys
+        if want_stream and current["gcc"].status != "ready":
+            for pkg_name in ("gcc", "libc6-dev"):
+                if pkg_name not in apt_pkgs:
+                    apt_pkgs.append(pkg_name)
+        for k in keys:
+            t = TOOLS.get(k)
+            if not t:
+                continue
+            if k == "turbostat":
+                apt_pkgs.append(f"linux-tools-{os.uname().release}")
+            elif t.package and t.package not in apt_pkgs:
+                apt_pkgs.append(t.package)
+
+        installed_log = ""
+        errors: list[str] = list(vendor_res["errors"])
+
+        if apt_pkgs:
+            if os.geteuid() != 0:
+                errors.append("Root privileges required to install OS packages.")
+            else:
+                env = {"DEBIAN_FRONTEND": "noninteractive"}
+                bundle = config.apt_bundle_dir()
+                done = False
+                bundle_has_files = bundle.is_dir() and any(
+                    not p.name.startswith(".") and p.name not in ("SHA256SUMS", "SHA256SUMS.asc", "SHA256SUMS.sig")
+                    and p.name.lower() != "readme.md"
+                    for p in bundle.iterdir()
+                )
+                offline_failed_integrity = False
+                if use_offline and bundle_has_files:
+                    ok_m, m_msg, _ = verify_sha256_manifest(bundle)
+                    if not ok_m:
+                        errors.append(f"Offline APT bundle integrity check failed: {m_msg}")
+                        offline_failed_integrity = True
+                    else:
+                        if (bundle / "Packages").is_file() or (bundle / "Packages.gz").is_file():
+                            with tempfile.NamedTemporaryFile("w", suffix=".list", delete=False) as tf:
+                                os.chmod(tf.name, 0o600)
+                                tf.write(f"deb [trusted=yes] file://{bundle} ./\n")
+                                src_list = tf.name
+                            try:
+                                u = capture(["apt-get", "-o", f"Dir::Etc::sourcelist={src_list}", "-o", "Dir::Etc::sourceparts=-",
+                                             "-o", "APT::Get::List-Cleanup=0", "update"], timeout=60, env=env)
+                                r = capture(["apt-get", "-o", f"Dir::Etc::sourcelist={src_list}", "-o", "Dir::Etc::sourceparts=-",
+                                             "install", "-y", "--no-install-recommends", *apt_pkgs], timeout=300, env=env)
+                                installed_log += u.stdout + r.stdout
+                                if r.ok:
+                                    done = True
+                            finally:
+                                Path(src_list).unlink(missing_ok=True)
+                        if not done:
+                            debs: list[str] = []
+                            for p in apt_pkgs:
+                                for f in sorted(bundle.glob(f"{p}_*.deb")):
+                                    chk = capture(["dpkg-deb", "--info", str(f)], timeout=15)
+                                    if not chk.ok:
+                                        errors.append(f"Corrupt .deb in offline bundle: {f.name}")
+                                        offline_failed_integrity = True
+                                        break
+                                    debs.append(str(f))
+                            if debs and not offline_failed_integrity:
+                                r = capture(["apt-get", "install", "-y", "--no-install-recommends", *debs], timeout=300, env=env)
+                                installed_log += r.stdout
+                                if r.ok:
+                                    done = True
+                if not done and not offline_failed_integrity:
+                    u = capture(["apt-get", "-qq", "update"], timeout=180, env=env)
+                    r = capture(["apt-get", "install", "-y", "--no-install-recommends", *apt_pkgs], timeout=600, env=env)
                     installed_log += u.stdout + r.stdout
-                    if r.ok:
-                        done = True
-                finally:
-                    Path(src_list).unlink(missing_ok=True)
-            if not done and use_offline and bundle.is_dir():
-                debs: list[str] = []
-                for p in apt_pkgs:
-                    for f in sorted(bundle.glob(f"{p}_*.deb")):
-                        debs.append(str(f))
-                if debs:
-                    r = capture(["apt-get", "install", "-y", "--no-install-recommends", *debs], timeout=300, env=env)
-                    installed_log += r.stdout
-                    if r.ok:
-                        done = True
-            if not done:
-                u = capture(["apt-get", "-qq", "update"], timeout=180, env=env)
-                r = capture(["apt-get", "install", "-y", "--no-install-recommends", *apt_pkgs], timeout=600, env=env)
-                installed_log += u.stdout + r.stdout
-                if not r.ok:
-                    errors.append(r.stderr.strip() or r.error or "apt-get install failed")
+                    if not r.ok:
+                        errors.append(r.stderr.strip() or r.error or "apt-get install failed")
 
-    stream_built = False
-    stream_msg = ""
-    if want_stream or which("gcc"):
-        ok, msg = compile_stream()
-        stream_built = ok
-        stream_msg = msg
-        if not ok and want_stream:
-            errors.append(f"STREAM build: {msg}")
+        stream_built = False
+        stream_msg = ""
+        if want_stream or which("gcc"):
+            ok, msg = compile_stream()
+            stream_built = ok
+            stream_msg = msg
+            if not ok and want_stream:
+                errors.append(f"STREAM build: {msg}")
 
-    after = probe_all()
-    return {
-        "requested_tools": keys,
-        "apt_packages": apt_pkgs,
-        "vendor": vendor_res,
-        "stream_built": stream_built,
-        "stream_detail": stream_msg,
-        "errors": errors,
-        "log": installed_log,
-        "tools": {k: v.as_dict() for k, v in after.items()},
-    }
+        after = probe_all()
+        return {
+            "requested_tools": keys,
+            "apt_packages": apt_pkgs,
+            "vendor": vendor_res,
+            "stream_built": stream_built,
+            "stream_detail": stream_msg,
+            "errors": errors,
+            "log": installed_log,
+            "tools": {k: v.as_dict() for k, v in after.items()},
+        }
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
 

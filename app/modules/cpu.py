@@ -76,12 +76,16 @@ def _run_cpu_spec_verify(profile: dict[str, Any], inventory: dict[str, Any], **_
 
 
 def _eval_cpu_spec(res: TestResult, profile: dict[str, Any], *_: Any) -> tuple[AcceptanceStatus, list[str]]:
+    if not res.metrics.get("model_name") and not res.metrics.get("logical_cpus"):
+        return AcceptanceStatus.FAIL, ["Unable to read CPU model or topology."]
     mm = res.metrics.get("bom_mismatches") or []
     if mm:
         return AcceptanceStatus.FAIL, mm
     exp = profile.get("expected_hardware") or {}
     if not exp.get("cpu_model") and not exp.get("cpu_sockets"):
-        return AcceptanceStatus.PASS, ["CPU topology & instruction sets discovered and verified."]
+        return AcceptanceStatus.NOT_EVALUATED, [
+            "CPU topology & instruction sets discovered (functional discovery only; no BOM CPU expectation configured)."
+        ]
     return AcceptanceStatus.PASS, ["CPU configuration matches expected BOM specification."]
 
 
@@ -138,7 +142,7 @@ def _eval_cpu_bench(key: str):
     def _eval(res: TestResult, profile: dict[str, Any], *_: Any) -> tuple[AcceptanceStatus, list[str]]:
         eps = res.metrics.get("events_per_second")
         if eps is None:
-            return AcceptanceStatus.REVIEW_REQUIRED, ["Unable to parse sysbench events_per_second."]
+            return AcceptanceStatus.FAIL, ["Unable to parse sysbench events_per_second; benchmark unsupported by evidence."]
         th = (profile.get("acceptance_thresholds") or {}).get(key)
         if th is None:
             return AcceptanceStatus.NOT_EVALUATED, [f"Measured {eps} events/s (no threshold configured in profile)."]
@@ -179,9 +183,16 @@ def _parse_cpu_stress(stdout: str, stderr: str, plan: CommandPlan, ev_dir: Path)
 
 
 def _eval_cpu_stress(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
-    if res.metrics.get("completed_clean"):
-        return AcceptanceStatus.PASS, ["CPU stress completed cleanly with verification enabled and zero new errors."]
-    return AcceptanceStatus.REVIEW_REQUIRED, ["CPU stress finished; review stress-ng log for anomalies."]
+    m = res.metrics or {}
+    if m.get("error_mentions"):
+        return AcceptanceStatus.FAIL, [f"CPU stress reported errors: {m.get('error_lines')}"]
+    if not m.get("successful_run_marker"):
+        return AcceptanceStatus.FAIL, ["stress-ng did not report 'successful run completed'; result unsupported."]
+    cfg = ((res.configured_duration or {}).get("seconds")) or 0
+    rt = m.get("run_time_s")
+    if cfg and (rt is None or float(rt) < 0.9 * float(cfg)):
+        return AcceptanceStatus.FAIL, [f"CPU stress ran {rt}s of {cfg}s requested (incomplete runtime)."]
+    return AcceptanceStatus.PASS, ["CPU stress completed cleanly with verification enabled and zero new errors."]
 
 
 def _per_socket_precheck(profile: dict[str, Any], inventory: dict[str, Any], *_: Any) -> PreconditionResult:
@@ -208,6 +219,7 @@ def get_tests() -> list[TestSpec]:
             risk_level="low",
             estimated_duration_s=5,
             native_control_label="Discovery check",
+            execution_mode="readonly_parallel",
             build_plan=lambda p, i, rc, ev: CommandPlan(internal_fn=_run_cpu_spec_verify, target="all_sockets"),
             evaluate_acceptance=_eval_cpu_spec,
         ),

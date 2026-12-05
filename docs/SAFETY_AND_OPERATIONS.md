@@ -1,38 +1,41 @@
 # Safety Controls, Operations & Troubleshooting
 
-## 1. Safe Storage Target Preparation
+## 1. Safe Storage Target Preparation & Topology Verification
 ServerFAT **never** formats disks, modifies partition tables, changes RAID arrays, or writes to raw block devices (`/dev/...`).
+All block-device checks resolve kernel `st_dev` / `st_rdev` and follow the full sysfs graph (`/sys/dev/block`, partitions, LVM, Device Mapper, `md` RAID, multipath, multi-backing devices). Devices whose backing disks cannot be resolved fail closed and block `fio` workloads.
 To run `fio` storage performance and CRC32C verification benchmarks:
-1. Create or mount a dedicated non-OS volume (e.g. a virtual disk on the PERC H965i formatted as `ext4`/`xfs` and mounted at `/mnt/fat_data`).
-2. Ensure `/mnt/fat_data` is **not** backing `/`, `/boot`, `/boot/efi`, swap, or the ServerFAT `results/` evidence directory.
-3. In **4. Component Testing -> Storage** (or `--storage-dir /mnt/fat_data`), enter `/mnt/fat_data` and click **Approve Storage Directory**.
+1. Create or mount a dedicated non-OS volume (e.g. a healthy virtual disk on the PERC H965i formatted as `ext4`/`xfs` and mounted at `/mnt/fat_data`).
+2. Ensure `/mnt/fat_data` shares **zero** physical/virtual backing disks with `/`, `/boot`, `/boot/efi`, swap, live media, or ServerFAT's evidence/state/toolkit paths, and ensure any controller/RAID VD health is verified healthy (when PERCCLI2 data is missing on a controller VD, `fio` is blocked).
+3. In **4. Component Testing -> Storage** (or `--storage-dir /mnt/fat_data`), enter `/mnt/fat_data` and click **Approve Storage Directory**. ServerFAT creates an exclusive `StorageWorkdir` (`O_DIRECTORY|O_NOFOLLOW`, `O_CREAT|O_EXCL` test files), revalidates inode/mount identity right before launch, and cleans up only files created by the active run.
 
-## 2. Network Test Peer Preparation
-To measure NIC throughput without accidentally testing across your management/SSH interface:
+## 2. Network Test Peer Preparation & Management Protection
+To measure NIC throughput without disturbing your management/SSH connection:
 1. On a second Ubuntu host or connected test peer with matching NIC speed, run:
    ```bash
-   sudo ./serverfat.sh peer --ports 5201 --bind 198.51.100.2
+   sudo ./serverfat.sh peer --ports 5201 --bind 198.51.100.2 --timeout 3600
    ```
-2. On the Server under Test, in **4. Component Testing -> Network**, select the dedicated high-speed physical port (non-management), enter `198.51.100.2`, and save.
-3. ServerFAT runs `ip route get <peer> oif <iface>` and blocks the test if traffic would traverse a protected management/SSH interface.
+   (`peer` refuses management interface IPs and wildcard binds.)
+2. On the Server under Test, in **4. Component Testing -> Network** (or `--net-iface`, `--net-source-ip`, `--net-peer`), select the dedicated high-speed physical port (non-management), select a source IP owned by that interface, enter `198.51.100.2`, and save.
+3. Management detection combines active IPv4/IPv6 `ss` SSH sessions, `SSH_*` env vars, default routes across all IPv4/IPv6 policy routing tables, bond/bridge/VLAN lower & upper devices, and a pre-detach snapshot preserved into systemd workers.
+4. ServerFAT verifies the **natural** route (`ip route get <peer> from <src>`, never forced `oif`), passes `-B <src> --bind-dev <iface>` to `iperf3`, and checks `verify_traffic_binding()` against `iperf3`'s reported connected local addresses.
 
-## 3. Background Execution, Disconnects & Resume
-- ServerFAT launches test runs via `systemd-run --unit=serverfat-<RUN_ID>` (or `setsid` detached fallback if systemd is absent).
-- Closing your terminal or losing SSH does **not** stop active tests. Re-run `sudo ./serverfat.sh` and press `m` (**Live Monitor**) to reattach.
-- An exclusive `flock` lock in `/run/serverfat/worker.lock` prevents duplicate conflicting runs.
-- On **Resume**, ServerFAT revalidates server Service Tag / System UUID, profile SHA-256 hash, storage targets, and checks `boot_id`. If the server rebooted, stress tests require explicit confirmation (`--confirm-after-reboot` or TUI confirmation).
+## 3. Mandatory Telemetry, Thermal Limits & Memory Safety
+- **Bounded Loss-of-Telemetry Abort (`SF-015`):** During stress/memory workloads, mandatory sensors (each discovered CPU package/core temperature, `MemAvailable`, plus ECC/MCE counters if baselined) are tracked independently. Empty, `NaN`/`Inf`, out-of-range, or stale (`> telemetry_max_age_s`, default `20 s`) readings increment only that metric's failure counter. Unrelated valid readings never reset a missing sensor's counter. After `telemetry_max_failed_samples` (`3`) consecutive failed samples or `telemetry_max_gap_s` (`20 s`), the workload aborts cleanly with `abort_info` and `last_valid_telemetry` preserved.
+- **Component-Specific Thermal Limits (`SF-019`):** Sensors are categorized (`cpu_package`, `cpu_core`, `dimm`, `storage_nvme`, `storage_drive`, `controller`, `nic`, `chassis`) and compared against hardware `crit_c - margin`, hardware `max_c`, or explicitly documented `validated_thermal_limits_c`. No universal fallback temperatures are assumed for unrelated components. Sustained thermal throttling, fan/PSU failures, BMC critical events, new ECC UE, MCEs, or PCIe AER fatal deltas abort active workloads immediately.
+- **Bare-Metal vs VM Software-Validation Mode (`SF-016`):** `memtester`, `STREAM`, `mlc`, and `mem_stress` require active thermal monitoring on bare metal (never bypassable by YAML overrides). Virtual machines run only when explicitly enabled with `--vm-software-validation` (or TUI toggle), which caps memory/duration and marks runs `software_validation_only`. Containers and unsupported OSes block hardware stress while keeping read-only checks available.
+- **Memory Allocation & Pressure (`SF-021`):** `allocate_workers()` respects `MemAvailable`, OS/SSH/monitoring headroom, NUMA-local free memory, cgroup memory limits, and live OS RAM, scaling down or blocking instead of exceeding budget, and aborting early on low memory floor, swap-out bursts, PSI `full avg10`, or OOM kills.
 
-## 4. Ubuntu Live OS Limitations
-When running from an Ubuntu Live ISO/USB:
-- Root `/` uses volatile `overlay`/`tmpfs`. ServerFAT detects this and warns in **Environment Preparation**.
-- Set a **Persistent Evidence Directory** on an external USB stick or non-tested persistent volume (`Set Evidence Path` button or `SERVERFAT_RESULTS=/mnt/usb/results`) before running tests if you need evidence or resume state to survive a reboot.
+## 4. Background Execution, Cleanup & Resume
+- ServerFAT launches detached runs via `systemd-run --unit=serverfat-<RUN_ID> --collect --property=Restart=no` (or `setsid` fallback).
+- Workloads run under `WorkloadGuard` with `PR_SET_PDEATHSIG=SIGKILL` and are registered in `<run_dir>/workloads.json` so emergency `stop` and stale cleanup leave zero orphaned `stress-ng`, `fio`, `memtester`, or `iperf3` processes.
+- An exclusive non-unlinked `flock` lock in `/run/serverfat/worker.lock` prevents duplicate conflicting runs without race conditions.
+- On **Resume**, ServerFAT revalidates server Service Tag, System UUID, hardware fingerprint, profile SHA-256, storage/network targets, and requires explicit `--confirm-after-reboot` after a reboot or `--confirm-after-safety-abort` after a prior critical safety abort.
 
-## 5. Safety Limitations & Known Constraints
-- **Userspace Memory Coverage:** Linux userspace `memtester` / `stress-ng` cannot lock 100% of physical RAM (memory is reserved for Ubuntu, SSH, monitoring, and ServerFAT to prevent OOM). Actual tested capacity and percentage are always recorded in results and reports.
-- **No Raw Block Writes:** Raw block-device destructive writes are outside the initial release scope by design.
-- **Thermal Monitoring Gate:** High-risk stress tests require readable temperature sensors (`hwmon`, `lm-sensors`, `ipmitool`, or Redfish) unless `allow_reduced_monitoring_override: true` is explicitly set in the YAML profile.
-- **Turbo / Frequency Tools:** `turbostat` on Ubuntu requires `linux-tools-$(uname -r)` matching the running kernel.
+## 5. Offline Package Provenance & Known Constraints
+- Offline `packages/wheels/`, `packages/apt/`, and `packages/vendor/` installs require valid `SHA256SUMS` manifests (optional GPG keyring via `SERVERFAT_TRUSTED_GPG_KEYRING`); concurrent venv modifications are blocked while an active test run holds `worker.lock`.
+- **Userspace Memory Coverage:** Linux userspace `memtester` / `stress-ng` cannot lock 100% of physical RAM; installed, requested, allocated, and tested capacities are reported separately.
+- **Ubuntu Live OS:** Root `/` uses volatile `overlay`/`tmpfs`; set a persistent evidence path (`SERVERFAT_RESULTS=/mnt/usb/results`) before running tests so results and resume state survive reboot.
 - **Troubleshooting:**
-  - Check `/var/lib/serverfat/bootstrap.log` if venv creation fails.
-  - Check `<run_dir>/worker.log` and `<run_dir>/evidence/tests/<test_id>_attempt*.stderr.log` for per-test diagnostics.
+  - Check `/var/lib/serverfat/bootstrap.log` if bootstrap/venv preparation fails.
+  - Check `<run_dir>/worker.log`, `<run_dir>/evidence/monitoring_selftest.json`, `<run_dir>/evidence/safety_abort_*.json`, and `<run_dir>/evidence/tests/*.stderr.log`.
 

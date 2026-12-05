@@ -71,8 +71,9 @@ def generate_reports(
     }
     env_safe = {"environment_type": "unknown", "virtualization": "unknown", "limitations": [], "tools": {}, **(env_dict or {})}
 
-    summary = compute_run_summary(state, profile)
+    summary = compute_run_summary(state, profile, env_dict=env_safe)
     generated_at = now_iso()
+    mon_selftest = read_json(run_dir / "evidence" / "monitoring_selftest.json", None)
 
     # 1. results.json
     results_payload = {
@@ -82,12 +83,18 @@ def generate_reports(
         "profile_name": state.profile_name,
         "profile_modified": state.profile_modified,
         "profile_modifications": state.profile_modifications,
+        "execution_class": env_safe.get("execution_class", "unknown"),
+        "qualification_scope": summary.get("qualification_scope"),
         "status": state.status,
         "summary": summary,
+        "monitoring_selftest": mon_selftest,
+        "global_safety_abort": state.global_safety_abort,
+        "global_safety_reason": state.global_safety_reason,
         "health_diff": state.health_diff,
         "tests": {k: v.to_dict() for k, v in state.results.items()},
         "external_evidence": state.external_evidence,
         "human_approval": state.human_approval,
+        "integrity_note": "SHA256SUMS provides SHA-256 file integrity checksums (not cryptographic digital signatures).",
     }
     results_json_path = run_dir / "results.json"
     write_json(results_json_path, results_payload)

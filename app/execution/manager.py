@@ -20,7 +20,8 @@ from app.models import ExecutionStatus, RunState, TestResult, default_human_appr
 from app.modules import REGISTRY
 from app.preparation.readiness import assess_environment, check_persistent_storage
 from app.profiles import dump_profile_yaml, load_profile
-from app.util import boot_id, capture, now_iso, read_json, safe_name, which, write_json
+from app.safety.guards import detect_management_interfaces, validate_network_route, validate_storage_target
+from app.util import boot_id, capture, now_iso, read_json, reap_registered_workloads, safe_name, which, write_json
 
 
 def _lock_path() -> Path:
@@ -42,8 +43,26 @@ def _pid_alive(pid: int | None) -> bool:
 def get_active_run() -> dict[str, Any] | None:
     """Return active worker metadata if a background run is currently alive."""
     lp = _lock_path()
+    if not lp.exists():
+        return None
     meta = read_json(lp)
-    if not isinstance(meta, dict):
+    # Probe actual flock first (authoritative even if PID/systemd raced)
+    try:
+        fd = os.open(lp, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            lock_held = False
+        except OSError:
+            lock_held = True
+        finally:
+            os.close(fd)
+    except OSError:
+        lock_held = False
+
+    if lock_held:
+        return meta if isinstance(meta, dict) else {"active": True}
+    if not isinstance(meta, dict) or meta.get("active") is False:
         return None
     if _pid_alive(meta.get("pid")):
         return meta
@@ -72,6 +91,7 @@ def acquire_worker_lock(run_id: str, run_dir: Path, unit: str | None = None) -> 
         "pid": os.getpid(),
         "systemd_unit": unit,
         "started_at": now_iso(),
+        "active": True,
     }
     os.ftruncate(fd, 0)
     os.lseek(fd, 0, os.SEEK_SET)
@@ -83,16 +103,20 @@ def acquire_worker_lock(run_id: str, run_dir: Path, unit: str | None = None) -> 
 def release_worker_lock(fd: int | None) -> None:
     if fd is None:
         return
+    # Never unlink worker.lock (unlink introduces an inode race for concurrent flock callers).
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, __import__("json").dumps({"active": False, "released_at": now_iso()}).encode("utf-8"))
+        os.fsync(fd)
+    except OSError:
+        pass
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         pass
     try:
         os.close(fd)
-    except OSError:
-        pass
-    try:
-        _lock_path().unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -140,6 +164,11 @@ def create_run_workspace(
         inv = discover_hardware(evidence_dir=run_dir / "evidence", bmc_cfg=bmc_cfg)
         fp = str(inv.get("hardware_fingerprint") or fp)
 
+    # Preserve live management interfaces BEFORE detaching into systemd/setsid
+    live_mgmt = sorted(detect_management_interfaces(inv))
+    prev_snap = list(run_config.get("management_interfaces_snapshot") or [])
+    run_config["management_interfaces_snapshot"] = sorted(set(prev_snap) | set(live_mgmt))
+
     if selected_tests is None:
         selected_tests = list((profile.get("tests") or {}).get("mandatory") or [])
         for opt in (profile.get("tests") or {}).get("optional") or []:
@@ -161,7 +190,7 @@ def create_run_workspace(
                 configured_duration=dspec.to_dict() if dspec is not None else None,
             )
 
-    est_info = estimate_inspection_duration(list(results.keys()), profile, run_config, REGISTRY)
+    est_info = estimate_inspection_duration(list(results.keys()), profile, run_config, REGISTRY, inventory=inv)
     baseline = collect_health_snapshot(inv, evidence_dir=run_dir / "evidence", label="baseline", bmc_cfg=bmc_cfg)
 
     state = RunState(
@@ -198,6 +227,7 @@ def create_run_workspace(
         "profile_sha256": p_sha,
         "created_at": state.created_at,
         "estimated_total_duration_s": est_info["total_selected_s"],
+        "duration_estimate": est_info,
         "configured_durations": configured_durations,
         "selected_tests": [REGISTRY[t].metadata_dict() for t in state.selected_tests if t in REGISTRY],
         "run_config": run_config,
@@ -231,7 +261,9 @@ def start_background_run(run_dir: Path, test_ids: list[str] | None = None) -> di
             "systemd-run",
             f"--unit={unit_name}",
             "--description=ServerFAT Hardware Validation Worker",
+            "--collect",
             "--property=KillMode=control-group",
+            "--property=Restart=no",
             f"--working-directory={config.toolkit_dir()}",
             f"--setenv=PYTHONPATH={config.toolkit_dir()}",
             f"--setenv=SERVERFAT_HOME={config.toolkit_dir()}",
@@ -306,11 +338,12 @@ def run_worker_sync(run_dir: Path, test_ids: list[str] | None = None, bmc_cfg: d
 
 
 def stop_run(run_dir: Path, wait_s: float = 10.0) -> bool:
-    """Request safe stop of an active run and wait briefly for clean teardown."""
+    """Request safe stop of an active run, escalate if needed, and reap registered workloads."""
     run_dir = Path(run_dir).resolve()
     (run_dir / "stop.request").write_text(f"stop requested at {now_iso()}\n")
     raw = read_json(run_dir / "run-state.json") or {}
     pid = raw.get("worker_pid")
+    unit = raw.get("systemd_unit")
     if _pid_alive(pid):
         try:
             os.kill(pid, signal.SIGTERM)
@@ -320,10 +353,19 @@ def stop_run(run_dir: Path, wait_s: float = 10.0) -> bool:
     while time.monotonic() < deadline:
         st = (read_json(run_dir / "run-state.json") or {}).get("status")
         if st in ("stopped", "completed", "aborted"):
+            reap_registered_workloads(run_dir / "workloads.json")
             return True
         if not _pid_alive(pid):
             break
         time.sleep(0.3)
+    if unit and which("systemctl"):
+        capture(["systemctl", "stop", unit], timeout=10)
+    if _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    reap_registered_workloads(run_dir / "workloads.json")
     return True
 
 
@@ -332,9 +374,10 @@ def prepare_resume(
     retry_failed: bool = False,
     retry_blocked: bool = False,
     confirm_after_reboot: bool = False,
+    confirm_after_safety_abort: bool = False,
     bmc_cfg: dict[str, Any] | None = None,
 ) -> tuple[RunState, list[str], list[str]]:
-    """Revalidate environment, server identity, reboot state, and return tests to resume."""
+    """Revalidate environment, hardware identity/fingerprint, reboot, safety abort, and targets."""
     run_dir = Path(run_dir).resolve()
     raw = read_json(run_dir / "run-state.json")
     if not raw:
@@ -347,6 +390,14 @@ def prepare_resume(
     if active:
         raise RuntimeError(f"Another run ({active.get('run_id')}) is currently active.")
 
+    reap_registered_workloads(run_dir / "workloads.json")
+
+    if state.global_safety_abort and not confirm_after_safety_abort:
+        raise RuntimeError(
+            f"Prior critical safety abort recorded ({state.global_safety_reason}). "
+            "Pass confirm_after_safety_abort=True (or confirm in TUI/CLI) after resolving the hardware issue."
+        )
+
     # Revalidate environment & hardware identity
     env_rep = assess_environment(run_config=state.run_config, bmc_cfg=bmc_cfg)
     if env_rep.is_live_os and not check_persistent_storage(run_dir)["persistent"]:
@@ -357,6 +408,7 @@ def prepare_resume(
     cur_inv = discover_hardware(bmc_cfg=bmc_cfg)
     cur_stag = safe_name((cur_inv.get("system_identity") or {}).get("service_tag") or "UNKNOWN")
     cur_uuid = str((cur_inv.get("system_identity") or {}).get("uuid") or "")
+    cur_fp = str(cur_inv.get("hardware_fingerprint") or "")
     if state.service_tag != "UNKNOWN" and cur_stag != "UNKNOWN" and cur_stag != state.service_tag:
         raise RuntimeError(
             f"Server identity mismatch: run belongs to '{state.service_tag}', current host is '{cur_stag}'."
@@ -364,6 +416,10 @@ def prepare_resume(
     if state.system_uuid and cur_uuid and state.system_uuid != cur_uuid:
         raise RuntimeError(
             f"System UUID mismatch: run UUID {state.system_uuid}, current host UUID {cur_uuid}."
+        )
+    if state.hardware_fingerprint and cur_fp and state.hardware_fingerprint != cur_fp:
+        raise RuntimeError(
+            f"Hardware fingerprint changed ({state.hardware_fingerprint} -> {cur_fp}); verify hardware before resuming."
         )
 
     # Verify profile compatibility
@@ -387,10 +443,32 @@ def prepare_resume(
                 res.attempts[-1].execution_status = ExecutionStatus.INTERRUPTED
                 res.attempts[-1].ended_at = now_iso()
 
+    # Preserve/update management interface snapshot and revalidate network target
+    prev_snap = list(state.run_config.get("management_interfaces_snapshot") or [])
+    cur_mgmt = sorted(detect_management_interfaces(cur_inv, snapshot=prev_snap))
+    state.run_config["management_interfaces_snapshot"] = cur_mgmt
+
+    if state.run_config.get("network_peer") and not (
+        state.run_config.get("allow_loopback_peer") and str(state.run_config.get("network_peer")) in ("127.0.0.1", "::1")
+    ):
+        nif = state.run_config.get("network_interface")
+        ifaces = (cur_inv.get("network") or {}).get("interfaces") or []
+        iobj = next((i for i in ifaces if i.get("ifname") == nif), None)
+        if nif:
+            src_ip = state.run_config.get("network_source_ip") or next(
+                (a.get("local") for a in (iobj or {}).get("addrs") or [] if a.get("local")), None
+            )
+            ok_net, net_why = validate_network_route(
+                nif, src_ip, str(state.run_config["network_peer"]), set(cur_mgmt),
+                iface_addrs=[a.get("local") for a in (iobj or {}).get("addrs") or [] if a.get("local")] or None,
+            )
+            if not ok_net:
+                notes.append(f"Previously configured network target invalid: {net_why}")
+                state.run_config["network_peer"] = None
+
     # Revalidate approved storage targets before queuing storage tests
     approved = state.run_config.get("approved_storage_targets") or []
     if approved:
-        from app.safety.guards import validate_storage_target
         valid_targets = []
         for tgt in approved:
             ok, why, _ = validate_storage_target(tgt, approved, cur_inv, policy=profile.get("safety_policies"))
@@ -426,6 +504,11 @@ def prepare_resume(
                 "Reboot detected: revalidation completed. Pass confirm_after_reboot=True (or confirm in TUI) "
                 f"before restarting stress workloads ({', '.join(stress_queued[:4])})."
             )
+
+    if getattr(env_rep, "execution_class", "bare_metal_supported") in ("container_unsupported", "bare_metal_unsupported"):
+        stress_queued = [tid for tid in queue if REGISTRY.get(tid) and REGISTRY[tid].risk_level in ("medium", "high")]
+        if stress_queued:
+            notes.append(f"Platform {env_rep.execution_class}: stress tests ({', '.join(stress_queued)}) will remain blocked.")
 
     state.global_safety_abort = False
     state.global_safety_reason = ""

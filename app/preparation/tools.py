@@ -6,10 +6,12 @@ import re
 import shutil
 import stat
 import tarfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from app import config
+from app.preparation.integrity import verify_sha256_manifest
 from app.util import capture, which
 
 
@@ -130,7 +132,10 @@ def probe(tool: Tool) -> ToolStatus:
 
 
 def probe_all() -> dict[str, ToolStatus]:
-    return {k: probe(t) for k, t in TOOLS.items()}
+    items = list(TOOLS.items())
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda kv: (kv[0], probe(kv[1])), items))
+    return dict(results)
 
 
 def _safe_extract_tar(archive: Path, dest: Path) -> list[str]:
@@ -156,17 +161,32 @@ def _safe_extract_tar(archive: Path, dest: Path) -> list[str]:
 
 
 def extract_vendor_packages() -> dict[str, list[str]]:
-    """Scan packages/vendor/ for supported vendor archives, binaries, or .debs."""
+    """Scan packages/vendor/ for SHA-256 verified vendor archives, binaries, or .debs."""
     vdir = config.vendor_dir()
     edest = config.vendor_extract_dir()
     summary: dict[str, list[str]] = {"extracted": [], "installed_debs": [], "errors": []}
     if not vdir.is_dir():
         return summary
 
+    payloads = [
+        item for item in sorted(vdir.iterdir())
+        if not item.name.startswith(".")
+        and item.name.lower() != "readme.md"
+        and item.name not in ("SHA256SUMS", "SHA256SUMS.asc", "SHA256SUMS.sig")
+    ]
+    if not payloads:
+        return summary
+
+    ok_manifest, manifest_msg, _ = verify_sha256_manifest(vdir, [p.name for p in payloads])
+    if not ok_manifest:
+        summary["errors"].append(
+            f"Vendor package verification failed: {manifest_msg} "
+            "Record verified Dell/Intel SHA-256 digests in packages/vendor/SHA256SUMS before installation."
+        )
+        return summary
+
     edest.mkdir(parents=True, exist_ok=True)
-    for item in sorted(vdir.iterdir()):
-        if item.name.startswith(".") or item.name.lower() == "readme.md":
-            continue
+    for item in payloads:
         lname = item.name.lower()
         try:
             if item.is_file() and lname.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
@@ -175,6 +195,10 @@ def extract_vendor_packages() -> dict[str, list[str]]:
                 summary["extracted"].extend(files)
             elif item.is_file() and lname.endswith(".deb"):
                 if os.geteuid() == 0:
+                    chk = capture(["dpkg-deb", "--info", str(item)], timeout=15)
+                    if not chk.ok:
+                        summary["errors"].append(f"{item.name}: invalid .deb package ({chk.stderr.strip() or chk.error})")
+                        continue
                     res = capture(["dpkg", "-i", str(item)], timeout=120)
                     if res.ok:
                         summary["installed_debs"].append(item.name)
@@ -193,7 +217,7 @@ def extract_vendor_packages() -> dict[str, list[str]]:
 
 
 def compile_stream() -> tuple[bool, str]:
-    """Compile bundled OpenMP STREAM benchmark into state tools_bin_dir."""
+    """Compile bundled OpenMP STREAM benchmark atomically into state tools_bin_dir."""
     src = config.third_party_dir() / "stream" / "stream_bench.c"
     if not src.is_file():
         return False, f"STREAM source missing: {src}"
@@ -203,10 +227,13 @@ def compile_stream() -> tuple[bool, str]:
     out_dir = config.tools_bin_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     out_bin = out_dir / "stream"
-    res = capture([gcc, "-O3", "-fopenmp", str(src), "-o", str(out_bin), "-lm"], timeout=60)
+    tmp_bin = out_dir / f".stream.tmp.{os.getpid()}"
+    res = capture([gcc, "-O3", "-fopenmp", str(src), "-o", str(tmp_bin), "-lm"], timeout=60)
     if not res.ok:
-        res = capture([gcc, "-O3", str(src), "-o", str(out_bin), "-lm"], timeout=60)
+        res = capture([gcc, "-O3", str(src), "-o", str(tmp_bin), "-lm"], timeout=60)
     if not res.ok:
+        tmp_bin.unlink(missing_ok=True)
         return False, res.stderr.strip() or res.error or "gcc failed"
-    out_bin.chmod(0o755)
+    tmp_bin.chmod(0o755)
+    os.replace(tmp_bin, out_bin)
     return True, str(out_bin)

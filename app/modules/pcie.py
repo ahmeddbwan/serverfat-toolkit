@@ -74,6 +74,8 @@ def _run_pcie_link_verify(profile: dict[str, Any], inventory: dict[str, Any], **
 
 
 def _eval_pcie_link(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
+    if (res.metrics.get("pcie_device_count") or 0) == 0:
+        return AcceptanceStatus.NOT_EVALUATED, ["No PCIe endpoints discovered in this environment."]
     deg = res.metrics.get("degraded_width_devices") or []
     if deg:
         return AcceptanceStatus.FAIL, [f"{d['bdf']}: {d['reason']}" for d in deg]
@@ -86,9 +88,12 @@ def _eval_pcie_link(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[st
 def _run_pcie_aer(inventory: dict[str, Any], **_: Any) -> dict[str, Any]:
     aer_sysfs = _read_pcie_aer_counts()
     lspci_aer = []
+    aer_capable_lspci = 0
     for d in (inventory.get("pcie") or {}).get("pcie_devices") or []:
         ce = d.get("aer_cesta") or ""
         ue = d.get("aer_uesta") or ""
+        if ce or ue:
+            aer_capable_lspci += 1
         # lspci marks active error flags with '+' (without '-')
         if any(tok.endswith("+") for tok in ue.split()):
             lspci_aer.append({"bdf": d.get("bdf"), "type": "uncorrectable", "flags": ue})
@@ -100,15 +105,18 @@ def _run_pcie_aer(inventory: dict[str, Any], **_: Any) -> dict[str, Any]:
     corr_total = sum(v.get("aer_dev_correctable", 0) for v in aer_sysfs.values())
     return {
         "aer_sysfs_devices": len(aer_sysfs),
+        "aer_capable_lspci_devices": aer_capable_lspci,
         "fatal_total": fatal_total,
         "nonfatal_total": nonfatal_total,
         "correctable_total": corr_total,
         "active_lspci_aer": lspci_aer,
-        "_stdout_log": f"PCIe AER: fatal={fatal_total} nonfatal={nonfatal_total} correctable={corr_total}\n",
+        "_stdout_log": f"PCIe AER: sysfs_devs={len(aer_sysfs)} lspci_aer_devs={aer_capable_lspci} fatal={fatal_total} nonfatal={nonfatal_total} correctable={corr_total}\n",
     }
 
 
 def _eval_pcie_aer(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
+    if (res.metrics.get("aer_sysfs_devices") or 0) == 0 and (res.metrics.get("aer_capable_lspci_devices") or 0) == 0:
+        return AcceptanceStatus.NOT_EVALUATED, ["PCIe AER counters/registers unavailable in this environment."]
     if res.metrics.get("fatal_total", 0) > 0 or res.metrics.get("nonfatal_total", 0) > 0:
         return AcceptanceStatus.FAIL, [
             f"PCIe AER fatal={res.metrics.get('fatal_total')} nonfatal={res.metrics.get('nonfatal_total')}"
@@ -129,6 +137,7 @@ def get_tests() -> list[TestSpec]:
             risk_level="low",
             estimated_duration_s=10,
             native_control_label="Topology scan",
+            execution_mode="readonly_parallel",
             build_plan=lambda p, i, rc, ev: CommandPlan(internal_fn=_run_pcie_link_verify, target="all_pcie"),
             evaluate_acceptance=_eval_pcie_link,
         ),
@@ -141,6 +150,7 @@ def get_tests() -> list[TestSpec]:
             risk_level="low",
             estimated_duration_s=5,
             native_control_label="AER register scan",
+            execution_mode="readonly_parallel",
             build_plan=lambda p, i, rc, ev: CommandPlan(internal_fn=_run_pcie_aer, target="all_pcie"),
             evaluate_acceptance=_eval_pcie_aer,
         ),

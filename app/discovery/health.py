@@ -5,6 +5,7 @@ Never clears kernel logs, BMC SEL, or hardware error counters.
 from __future__ import annotations
 
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +51,7 @@ def _read_mce_count() -> int | None:
             m = re.search(r"MCE\s+errors?:\s*(\d+)", res.stdout, re.I)
             if m:
                 return int(m.group(1))
-    return 0
+    return None
 
 
 def _read_pcie_aer_counts() -> dict[str, dict[str, int]]:
@@ -111,25 +112,32 @@ def _collect_nic_counters(inventory: dict[str, Any]) -> dict[str, dict[str, Any]
     return out
 
 
+def _inspect_single_disk(d: dict[str, Any], evidence_dir: Path | None, label: str) -> tuple[str, dict[str, Any]]:
+    dev = d.get("path") or f"/dev/{d.get('name')}"
+    name = d.get("name") or safe_name(dev)
+    entry: dict[str, Any] = {"device": dev, "tran": d.get("tran")}
+    if which("smartctl"):
+        s = capture(["smartctl", "-a", "-j", dev], timeout=15)
+        if evidence_dir and s.stdout:
+            write_text(evidence_dir / "health" / f"{label}_smartctl_{safe_name(name)}.json", s.stdout)
+        if s.stdout:
+            entry.update(parse_smartctl_json(s.stdout))
+    if d.get("tran") == "nvme" and which("nvme"):
+        nv = capture(["nvme", "smart-log", dev, "-o", "json"], timeout=15)
+        if evidence_dir and nv.stdout:
+            write_text(evidence_dir / "health" / f"{label}_nvme_{safe_name(name)}.json", nv.stdout)
+        if nv.stdout:
+            entry["nvme_log"] = parse_nvme_smart(nv.stdout)
+    return name, entry
+
+
 def _collect_storage_health(inventory: dict[str, Any], evidence_dir: Path | None, label: str) -> tuple[dict[str, Any], dict[str, Any]]:
     storage_health: dict[str, Any] = {}
-    for d in (inventory.get("storage") or {}).get("os_disks", []):
-        dev = d.get("path") or f"/dev/{d.get('name')}"
-        name = d.get("name") or safe_name(dev)
-        entry: dict[str, Any] = {"device": dev, "tran": d.get("tran")}
-        if which("smartctl"):
-            s = capture(["smartctl", "-a", "-j", dev], timeout=15)
-            if evidence_dir and s.stdout:
-                write_text(evidence_dir / "health" / f"{label}_smartctl_{safe_name(name)}.json", s.stdout)
-            if s.stdout:
-                entry.update(parse_smartctl_json(s.stdout))
-        if d.get("tran") == "nvme" and which("nvme"):
-            nv = capture(["nvme", "smart-log", dev, "-o", "json"], timeout=15)
-            if evidence_dir and nv.stdout:
-                write_text(evidence_dir / "health" / f"{label}_nvme_{safe_name(name)}.json", nv.stdout)
-            if nv.stdout:
-                entry["nvme_log"] = parse_nvme_smart(nv.stdout)
-        storage_health[name] = entry
+    os_disks = (inventory.get("storage") or {}).get("os_disks", [])
+    if os_disks:
+        with ThreadPoolExecutor(max_workers=min(4, len(os_disks))) as pool:
+            for name, entry in pool.map(lambda d: _inspect_single_disk(d, evidence_dir, label), os_disks):
+                storage_health[name] = entry
 
     raid_state: dict[str, Any] = {}
     perc = collect_perccli()
@@ -142,6 +150,30 @@ def _collect_storage_health(inventory: dict[str, Any], evidence_dir: Path | None
     return storage_health, raid_state
 
 
+def _read_dmesg(evidence_dir: Path | None, label: str) -> tuple[bool, list[dict[str, Any]]]:
+    dmesg_res = capture(["dmesg", "-T"], timeout=15)
+    if not dmesg_res.ok:
+        dmesg_res = capture(["dmesg"], timeout=15)
+    if evidence_dir and dmesg_res.stdout:
+        write_text(evidence_dir / "health" / f"{label}_dmesg.txt", dmesg_res.stdout)
+    hw_errors = parse_dmesg_hardware_errors(dmesg_res.stdout) if dmesg_res.ok else []
+    return dmesg_res.ok, hw_errors
+
+
+def _read_journal(evidence_dir: Path | None, label: str) -> None:
+    jres = capture(["journalctl", "-k", "-p", "err", "-n", "100", "--no-pager"], timeout=10)
+    if evidence_dir and jres.ok and jres.stdout:
+        write_text(evidence_dir / "health" / f"{label}_journal_kern_err.txt", jres.stdout)
+
+
+def _read_sensors_snapshot() -> dict[str, Any]:
+    if which("sensors"):
+        sres = capture(["sensors", "-j"], timeout=10)
+        if sres.ok:
+            return parse_sensors_json(sres.stdout)
+    return {}
+
+
 def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None = None,
                             label: str = "baseline", bmc_cfg: dict[str, Any] | None = None) -> HealthSnapshot:
     """Collect a read-only hardware health snapshot (never resets logs/counters)."""
@@ -151,31 +183,26 @@ def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None
         limitations.append("EDAC sysfs counters unavailable (expected in VMs or unsupported memory controllers)")
 
     mce = _read_mce_count()
+    if mce is None:
+        limitations.append("MCE counter unavailable (rasdaemon / ras-mc-ctl not active)")
     aer = _read_pcie_aer_counts()
     throttle = _read_thermal_throttle_count()
 
-    dmesg_res = capture(["dmesg", "-T"], timeout=15)
-    if not dmesg_res.ok:
-        dmesg_res = capture(["dmesg"], timeout=15)
-    if evidence_dir and dmesg_res.stdout:
-        write_text(evidence_dir / "health" / f"{label}_dmesg.txt", dmesg_res.stdout)
-    hw_errors = parse_dmesg_hardware_errors(dmesg_res.stdout) if dmesg_res.ok else []
-    if not dmesg_res.ok:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_dmesg = pool.submit(_read_dmesg, evidence_dir, label)
+        f_journal = pool.submit(_read_journal, evidence_dir, label)
+        f_sensors = pool.submit(_read_sensors_snapshot)
+        f_nic = pool.submit(_collect_nic_counters, inventory)
+        dmesg_ok, hw_errors = f_dmesg.result()
+        f_journal.result()
+        sensors = f_sensors.result()
+        nic_counters = f_nic.result()
+
+    if not dmesg_ok:
         limitations.append("dmesg unreadable (check privileges or dmesg_restrict)")
 
-    # Record hardware journal errors too if available
-    jres = capture(["journalctl", "-k", "-p", "err", "-n", "100", "--no-pager"], timeout=10)
-    if evidence_dir and jres.ok and jres.stdout:
-        write_text(evidence_dir / "health" / f"{label}_journal_kern_err.txt", jres.stdout)
-
+    # Keep PERCCLI and BMC (ipmitool / Redfish) serialized to avoid overwhelming controllers/BMC
     storage_health, raid_state = _collect_storage_health(inventory, evidence_dir, label)
-    nic_counters = _collect_nic_counters(inventory)
-
-    sensors: dict[str, Any] = {}
-    if which("sensors"):
-        sres = capture(["sensors", "-j"], timeout=10)
-        if sres.ok:
-            sensors = parse_sensors_json(sres.stdout)
 
     sel_count = None
     sel_crit: list[str] = []
@@ -199,7 +226,9 @@ def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None
             sensors["ipmi"] = parse_ipmitool_sdr(sdr_r.stdout)
 
     from app.discovery.inventory import compute_hardware_fingerprint
-    fp = inventory.get("hardware_fingerprint") or compute_hardware_fingerprint(inventory)
+    fp = str(inventory.get("hardware_fingerprint") or "")
+    if not fp and any(inventory.get(k) for k in ("system_identity", "cpu", "memory")):
+        fp = compute_hardware_fingerprint(inventory)
 
     return HealthSnapshot(
         label=label,

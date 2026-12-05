@@ -1,10 +1,10 @@
 # ServerFAT — Server Hardware Validation & Factory Acceptance Testing Toolkit
 
-**ServerFAT** is a standalone, single-command Python + Textual terminal toolkit for pre-shipment server hardware inspection, performance benchmarking, stability testing, and signed evidence collection on **Ubuntu Server 24.04 LTS** (`x86_64`).
+**ServerFAT** is a standalone, single-command Python + Textual terminal toolkit for pre-shipment server hardware inspection, performance benchmarking, stability testing, and SHA-256 checksum-verified evidence collection on **Ubuntu Server 24.04 LTS** (`x86_64`).
 
 > **Design Principle:** *Simple to operate, powerful and reliable internally.*
 >
-> **Release & Qualification Status:** `v0.9.0` (**Pre-Release**). Software, TUI, safety guards, and tool execution mechanics are verified in automated CI and Ubuntu 24.04 containers. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes).
+> **Release & Qualification Status:** `v0.9.1` (**Pre-Release**). Hardened against mandatory safety, reliability, and execution-optimization audit findings and verified in automated software/fault-injection tests, Textual Pilot TUI tests, and Ubuntu 24.04 workflow checks. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes).
 
 ---
 
@@ -32,7 +32,7 @@
 
 - **Primary Target:** Ubuntu Server **24.04 LTS** (`x86_64`), bare metal.
 - **Live Media:** Ubuntu **24.04 Live** (`overlay`/`tmpfs` root detected automatically; set a persistent external USB/disk evidence directory before running tests so results and resume state survive reboot).
-- **Virtual Machines / Containers:** Supported for software development and CI smoke verification only; `ServerFAT` flags non-bare-metal environments prominently and never presents VM/container results as physical hardware qualification.
+- **Virtual Machines / Containers:** Supported for toolkit software verification only; VM runs require explicit `--vm-software-validation` mode (capped intensity/duration) and containers block hardware stress entirely. `ServerFAT` flags non-bare-metal environments prominently and never presents VM/container results as physical hardware qualification.
 - **Consoles:** Works over SSH, local TTY, and Dell iDRAC Virtual Console at **80x24** or larger terminal sizes.
 
 ---
@@ -57,7 +57,7 @@ On a clean Ubuntu 24.04 Server with internet access (or an offline bundle placed
 git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
 cd serverfat-toolkit
 # Recommended: check out a specific verified tag across all servers under test
-git checkout v0.9.0
+git checkout v0.9.1
 sudo ./serverfat.sh
 ```
 
@@ -132,22 +132,23 @@ Completion-based tests (`mem_integrity` passes, `mem_bandwidth_stream` iteration
 
 ## Storage & Network Testing Requirements
 
-- **Storage (`fio`):** Requires an explicitly approved **non-OS** mounted filesystem directory with sufficient free capacity (`dataset + safety reserve`), configured via `Component Testing -> Storage -> Approve Storage Directory` or `--storage-dir /mnt/fat_data`.
-- **Network (`iperf3`):** Requires a dedicated **non-management** physical NIC port plus a reachable peer running `iperf3 -s`, e.g.:
+- **Storage (`fio`):** Requires an explicitly approved **non-OS** mounted local filesystem directory validated by kernel `st_dev` + sysfs topology with healthy `md`/hardware RAID (`PERCCLI2` verified when backed by a RAID controller) and sufficient free capacity (`dataset + safety reserve`), configured via `Component Testing -> Storage -> Approve Storage Directory` or `--storage-dir /mnt/fat_data`. Tests run inside a toolkit-owned `StorageWorkdir` using `O_CREAT|O_EXCL` files with post-run ownership-checked cleanup.
+- **Network (`iperf3`):** Requires a dedicated **non-management** physical NIC port, explicit non-management source IP (`--net-source-ip`), verified natural route (`ip route get <peer> from <src>`), `SO_BINDTODEVICE` (`--bind-dev`), and a reachable peer running `iperf3 -s`, e.g.:
   ```bash
   # On the connected peer host (example RFC 5737 documentation IP):
-  sudo ./serverfat.sh peer --ports 5201 --bind 198.51.100.2
+  sudo ./serverfat.sh peer --ports 5201 --bind 198.51.100.2 --timeout 3600
   ```
-  Supports TX, RX (`-R`), and bidirectional directions.
+  Supports TX, RX (`-R`), and bidirectional directions, plus post-run `verify_traffic_binding()` proof from `iperf3` JSON.
 
 ---
 
 ## Safety Restrictions
 
-- **Zero Destructive Block Writes:** Refuses `/dev/*`, raw block/character devices, symlinks to block devices, `/`, `/boot`, `/boot/efi`, swap, live USB mounts, ServerFAT's own evidence mount, and degraded/rebuilding RAID volumes.
-- **Management NIC Route Guard:** Runs `ip route get <peer> oif <iface>` and blocks traffic that would egress over the detected SSH/management interface.
-- **OOM Prevention:** Reserves OS/toolkit/SSH memory before allocating `memtester` / `stress-ng` memory.
-- **Thermal & Error Abort Gate:** Blocks unmonitored stress tests when temperature telemetry is unavailable (unless explicitly overridden in YAML via `allow_reduced_monitoring_override: true`) and aborts active workloads immediately on critical temperature thresholds, new uncorrectable ECC, new MCEs, or critical PSU faults.
+- **Bootstrap & Offline Package Integrity:** Validates `packages/wheels/SHA256SUMS`, `packages/apt/SHA256SUMS`, and `packages/vendor/SHA256SUMS` before privileged offline installation, blocks symlinks/path traversal/world-writable locations, and holds `/var/lib/serverfat/bootstrap.lock` while refusing venv replacement during active test runs.
+- **Zero Destructive Block Writes:** Refuses `/dev/*`, raw block/character devices, symlinks, unresolvable/unknown device numbers, pseudo/network/FUSE mounts, `/`, `/boot`, `/boot/efi`, swap, live USB mounts, ServerFAT's own evidence mount, and degraded/rebuilding/unverified RAID volumes.
+- **Management NIC Route Guard:** Combines live `ss` IPv4/IPv6 SSH connections, `SSH_*`, all routing tables, bond/bridge/VLAN stack expansion, and a pre-detach interface snapshot; checks natural kernel routing (`ip route get <peer> from <src>`) without forced `oif` overrides and verifies actual `iperf3` source-IP binding.
+- **Memory & Early Pressure Guard:** Budgets against `MemAvailable`, OS/SSH/monitoring headroom, NUMA-local free memory, cgroup limits, and live-OS RAM; scales down workers or blocks rather than exceeding safe limits and aborts early on PSI `full avg10`, swap-out spikes, kernel OOM kills, or critically low free RAM.
+- **Component-Specific Thermal & Mandatory Telemetry Gate:** Requires fresh readable per-component sensors using manufacturer `crit_c - margin`, `max_c`, or documented validated policy limits (no universal CPU/NVMe fallbacks); aborts after bounded telemetry loss (default 3 consecutive invalid/missing/stale samples or 20 s gap), sustained throttling, fan/PSU/BMC critical events, or new ECC UE / MCE / PCIe AER fatal errors.
 - **Secret Protection:** BMC/iDRAC passwords remain in memory only and are scrubbed from saved JSON, CSV, HTML, logs, and ZIP archives.
 
 ---
@@ -182,7 +183,7 @@ See also [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/SAFETY_AND_OPERATIONS.m
 
 ## Versioning, Releases & Automated Verification
 
-- Version is tracked in [app/__init__.py](app/__init__.py), [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md), Git tags (`v0.9.0`), and GitHub Releases (`--prerelease` until bare-metal qualification completes).
+- Version is tracked in [app/__init__.py](app/__init__.py), [pyproject.toml](pyproject.toml), [CHANGELOG.md](CHANGELOG.md), Git tags (`v0.9.1`), and GitHub Releases (`--prerelease` until bare-metal qualification completes).
 - GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) automatically verifies dependency installation, profile schema validation, `pytest` unit/integration/Textual TUI tests, CLI startup, clean-room `stream_bench.c` compilation, and portable tarball build/checksum integrity on unprivileged `ubuntu-24.04` runners.
 - **CI does not test physical servers:** no hardware stress workloads, destructive storage actions, or privileged hardware reads run in GitHub Actions.
 

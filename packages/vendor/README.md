@@ -21,8 +21,16 @@ Place any of the following in `packages/vendor/`:
 
 Official source: Intel Developer Zone -> Intel Memory Latency Checker.
 
+## Integrity Manifest Requirement (`SHA256SUMS`)
+Before ServerFAT extracts or installs any file from `packages/vendor/`, you MUST record the verified SHA-256 digests in `packages/vendor/SHA256SUMS`:
+
+```bash
+(cd packages/vendor && sha256sum <your-vendor-files> > SHA256SUMS)
+```
+
+Unmanifested files, symlinks, path-traversal archives, or SHA-256 mismatches are rejected automatically. Optionally set `SERVERFAT_TRUSTED_GPG_KEYRING` and provide `SHA256SUMS.asc` for GPG signature verification.
+
 ## Behavior When Missing
-Both tools are **optional** for overall ServerFAT execution:
-- Without `PERCCLI2`, storage SMART/NVMe checks, OS block discovery, and `fio` benchmarks still run; only controller-level PD/VD/CacheVault inspection is marked unavailable/blocked.
+- Without `PERCCLI2`, controller-level PD/VD/CacheVault inspection is unavailable/blocked, AND `fio` storage benchmarks on controller-backed virtual disks are blocked (because RAID/rebuild health cannot be safely verified without controller tooling). Non-RAID local NVMe/SATA targets remain testable if healthy.
 - Without `Intel MLC`, `memtester`, `stress-ng`, and `STREAM` memory bandwidth tests still run; only the MLC latency matrix test is marked blocked.
 

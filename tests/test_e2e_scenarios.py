@@ -79,11 +79,11 @@ def test_scenario_f_and_g_detached_worker_disconnect_and_resume(tmp_path, monkey
     info = manager.start_background_run(run_dir)
     assert info["backend"] == "detached"
 
-    # Wait up to 15s for detached worker to complete independently
-    deadline = time.monotonic() + 15
+    # Wait up to 15s for detached worker to complete independently (including final report generation)
+    deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         st = read_json(run_dir / "run-state.json")
-        if st and st.get("status") == "completed":
+        if st and st.get("status") == "completed" and (run_dir / "report.html").is_file():
             break
         time.sleep(0.3)
     st = read_json(run_dir / "run-state.json")
@@ -105,6 +105,11 @@ def test_scenario_h_critical_hardware_error_aborts_stress_safely(tmp_path, monke
     """Scenario H: critical hardware error during stress stops workload safely and preserves evidence."""
     prof, _, psha = load_profile("standard")
     env_rep = assess_environment()
+    env_rep.environment_type = "bare_metal"
+    env_rep.virtualization = "none"
+    env_rep.os_name = "ubuntu"
+    env_rep.os_version = "24.04"
+    env_rep.arch = "x86_64"
     run_dir = tmp_path / "HWERR" / "HWERR_01"
     run_dir.mkdir(parents=True)
     state = RunState(
@@ -132,10 +137,17 @@ def test_scenario_h_critical_hardware_error_aborts_stress_safely(tmp_path, monke
         ),
     }
     eng = ExecutionEngine(run_dir, state, prof, _stub_inv("HWERR"), env_rep, reg)
-    # Provide healthy pre-test temp, then inject uncorrectable ECC error during live monitoring
-    safe_tel = {"temperatures": [{"label": "CPU", "temp_c": 50.0, "crit_c": 100.0}], "ecc_ue_total": 0}
+    # Provide healthy pre-test telemetry, then inject uncorrectable ECC error during live monitoring
+    safe_tel = {
+        "temperatures": [{"chip": "coretemp-isa-0000", "label": "Package id 0", "temp_c": 50.0, "crit_c": 100.0}],
+        "ecc_ue_total": 0,
+        "mce_count": 0,
+        "mem_available_mb": 16000.0,
+        "mem_total_mb": 32000.0,
+        "monotonic_s": time.monotonic(),
+    }
     eng.telemetry.latest = dict(safe_tel)
-    monkeypatch.setattr(eng.telemetry, "sample_once", lambda: dict(safe_tel))
+    monkeypatch.setattr(eng.telemetry, "sample_once", lambda: {**safe_tel, "monotonic_s": time.monotonic()})
     calls = {"n": 0}
     def _mock_check(tel, requires_thermal=False):
         calls["n"] += 1

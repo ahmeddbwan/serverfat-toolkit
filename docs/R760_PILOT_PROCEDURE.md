@@ -17,7 +17,7 @@ Use this procedure to qualify the first pilot Dell PowerEdge R760 before rolling
    ```bash
    git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
    cd serverfat-toolkit
-   git checkout v0.9.0
+   git checkout v0.9.1
    sudo ./serverfat.sh
    ```
 3. Open **2. Environment Setup**:

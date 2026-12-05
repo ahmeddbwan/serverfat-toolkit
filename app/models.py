@@ -110,8 +110,37 @@ class EnvironmentReport:
     tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     global_blockers: list[str] = field(default_factory=list)
 
+    # ---- environment classification (SF-004) -------------------------------------------
+    @property
+    def is_physical(self) -> bool:
+        return self.environment_type in ("bare_metal", "live_os") and (self.virtualization or "none") in ("none", "")
+
+    @property
+    def os_supported(self) -> bool:
+        return (self.os_name == "ubuntu" and str(self.os_version).startswith("24.04") and self.arch == "x86_64")
+
+    @property
+    def execution_class(self) -> str:
+        """bare_metal_supported | bare_metal_unsupported | virtual_software_validation | container_unsupported"""
+        if self.environment_type == "container":
+            return "container_unsupported"
+        if self.is_physical:
+            return "bare_metal_supported" if self.os_supported else "bare_metal_unsupported"
+        return "virtual_software_validation"
+
+    @property
+    def qualification_scope(self) -> str:
+        return {
+            "bare_metal_supported": "hardware_qualification_eligible",
+            "bare_metal_unsupported": "unsupported_platform",
+            "virtual_software_validation": "software_validation_only",
+            "container_unsupported": "unsupported_platform",
+        }[self.execution_class]
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            "execution_class": self.execution_class,
+            "qualification_scope": self.qualification_scope,
             "checked_at": self.checked_at,
             "os_name": self.os_name,
             "os_version": self.os_version,
@@ -167,6 +196,12 @@ class CommandPlan:
     # If set, runs an internal Python callable instead of an external command
     internal_fn: Callable[..., dict[str, Any]] | None = None
     internal_kwargs: dict[str, Any] = field(default_factory=dict)
+    # Immediately-before-execution revalidation (target identity, free memory, ...): returns (ok, reason)
+    pre_exec_check: Callable[[], tuple[bool, str]] | None = None
+    # Ownership-checked cleanup (only files this run created); returns list of leftovers
+    cleanup_fn: Callable[[], Any] | None = None
+    # Safety-monitoring components this workload stresses (cpu always): e.g. ("cpu", "dimm")
+    components: tuple[str, ...] = ("cpu",)
 
 
 @dataclass
@@ -271,6 +306,9 @@ class TestSpec:
     parse_result: Callable[..., dict[str, Any]] | None = None
     evaluate_acceptance: Callable[..., tuple[AcceptanceStatus, list[str]]] | None = None
     cleanup: Callable[..., None] | None = None
+    # Completion-based tests: callable(profile, inventory, run_config) -> {"low_s","high_s","basis",...}
+    estimate_fn: Callable[..., dict[str, Any]] | None = None
+    execution_mode: str = "isolated"    # readonly_parallel | isolated | coordinated
 
     def metadata_dict(self) -> dict[str, Any]:
         return {
@@ -291,6 +329,7 @@ class TestSpec:
             "max_duration_s": self.max_duration_s,
             "duration_param_key": self.duration_param_key,
             "native_control_label": self.native_control_label,
+            "execution_mode": self.execution_mode,
         }
 
 

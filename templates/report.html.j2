@@ -41,6 +41,7 @@
     Service Tag: <strong>{{ state.service_tag }}</strong> |
     Run ID: <code>{{ state.run_id }}</code> |
     Profile: <strong>{{ state.profile_name }}</strong>{% if state.profile_modified %} <span>(Modified)</span>{% endif %} |
+    Scope: <strong>{{ summary.qualification_scope }}</strong> |
     Run Status: <strong>{{ state.status | upper }}</strong> |
     Generated: {{ generated_at }}
   </div>
@@ -48,7 +49,8 @@
 
 {% if env.environment_type != "bare_metal" %}
 <div class="banner banner-warn">
-  <strong>Non-Bare-Metal Execution Environment ({{ env.environment_type }}, virt={{ env.virtualization }}):</strong>
+  <strong>Non-Bare-Metal Execution Environment ({{ env.environment_type }}, virt={{ env.virtualization }}, class={{ env.execution_class or "unknown" }}):</strong>
+  <div>Qualification Scope: <strong>{{ summary.qualification_scope }}</strong> — NOT valid for physical bare-metal server qualification.</div>
   {% for lim in env.limitations %}<div>{{ lim }}</div>{% endfor %}
 </div>
 {% endif %}
@@ -104,7 +106,8 @@
     <tbody>
     {% for tid, r in state.results.items() %}
       <tr>
-        <td><strong>{{ r.name }}</strong><br><code>{{ tid }}</code></td>
+        <td><strong>{{ r.name }}</strong><br><code>{{ tid }}</code>
+          {% if summary.verification_types and summary.verification_types.get(tid) %}<div style="font-size:11px;color:#475569">Type: {{ summary.verification_types.get(tid) }}</div>{% endif %}</td>
         <td>{{ r.hardware_target }}</td>
         <td><span class="badge b-{{ r.execution_status.value }}">{{ r.execution_status.value }}</span>
           {% if r.blocker_reason %}<div style="font-size:12px;color:#7c2d12">{{ r.blocker_reason }}</div>{% endif %}
@@ -134,8 +137,8 @@
   <h2>3. Baseline vs Post-Test Health Delta</h2>
   {% if state.health_diff %}
     <table>
-      <tr><th>New ECC CE / UE</th><td>{{ state.health_diff.new_ecc_ce }} / {{ state.health_diff.new_ecc_ue }}</td>
-          <th>New MCE</th><td>{{ state.health_diff.new_mce }}</td></tr>
+      <tr><th>New ECC CE / UE</th><td>{{ state.health_diff.new_ecc_ce if state.health_diff.new_ecc_ce is not none else "Unavailable" }} / {{ state.health_diff.new_ecc_ue if state.health_diff.new_ecc_ue is not none else "Unavailable" }}</td>
+          <th>New MCE</th><td>{{ state.health_diff.new_mce if state.health_diff.new_mce is not none else "Unavailable" }}</td></tr>
       <tr><th>New PCIe AER (Fatal/NonFatal/Corr)</th><td>{{ state.health_diff.new_pcie_aer_fatal }} / {{ state.health_diff.new_pcie_aer_nonfatal }} / {{ state.health_diff.new_pcie_aer_correctable }}</td>
           <th>Thermal Throttle Delta</th><td>{{ state.health_diff.new_thermal_throttle }}</td></tr>
       <tr><th>Unexpected Reboot / HW Change</th><td>{{ state.health_diff.unexpected_reboot }} / {{ state.health_diff.hardware_config_changed }}</td>
@@ -182,6 +185,7 @@
   <div><strong>Human Sign-off Status:</strong> {{ state.human_approval.status }}
     {% if state.human_approval.engineer %} | Engineer: {{ state.human_approval.engineer }}{% endif %}
     {% if state.human_approval.notes %} | Notes: {{ state.human_approval.notes }}{% endif %}</div>
+  <div style="font-size:11px;color:#475569;margin-top:6px">Evidence Integrity: <code>SHA256SUMS</code> provides SHA-256 file integrity checksums (not cryptographic digital signatures).</div>
 </div>
 </div>
 </body>

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import platform
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -117,8 +118,40 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
     os_release = read_text("/etc/os-release")
     pretty_os = next((l.split("=", 1)[1].strip().strip('"') for l in os_release.splitlines() if l.startswith("PRETTY_NAME=")), "Linux")
 
+    # Bounded parallel read-only OS discovery probes (PERCCLI and IPMI/Redfish remain serialized)
+    def _cap_nvme():
+        return capture(["nvme", "list", "-o", "json"], timeout=15) if which("nvme") else None
+
+    def _cap_sensors():
+        return capture(["sensors", "-j"], timeout=10) if which("sensors") else None
+
+    def _cap_lshw():
+        return capture(["lshw", "-json"], timeout=30) if which("lshw") else None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_dmi = pool.submit(capture, ["dmidecode"], 20)
+        f_lscpu = pool.submit(capture, ["lscpu", "-J"], 15)
+        f_lsblk = pool.submit(
+            capture,
+            ["lsblk", "-J", "-b", "-o", "NAME,KNAME,PKNAME,PATH,TYPE,SIZE,MODEL,SERIAL,VENDOR,TRAN,ROTA,FSTYPE,UUID,MOUNTPOINT,MOUNTPOINTS"],
+            15,
+        )
+        f_ip = pool.submit(capture, ["ip", "-j", "addr", "show"], 10)
+        f_lspci = pool.submit(capture, ["lspci", "-vvv", "-D"], 20)
+        f_nvme = pool.submit(_cap_nvme)
+        f_sensors = pool.submit(_cap_sensors)
+        f_lshw = pool.submit(_cap_lshw)
+
+        dmi_res = f_dmi.result()
+        lscpu_res = f_lscpu.result()
+        lsblk_res = f_lsblk.result()
+        ip_res = f_ip.result()
+        lspci_res = f_lspci.result()
+        nv = f_nvme.result()
+        sres = f_sensors.result()
+        lshw_res = f_lshw.result()
+
     # 1. SMBIOS / dmidecode
-    dmi_res = capture(["dmidecode"], timeout=20)
     dmi = parse_dmidecode(dmi_res.stdout) if dmi_res.ok else {
         "system": {}, "bios": {}, "baseboard": {}, "memory_arrays": [], "dimms": [], "pci_slots": [], "psus": []
     }
@@ -151,7 +184,6 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
     })
 
     # 2. CPU via lscpu
-    lscpu_res = capture(["lscpu", "-J"], timeout=15)
     _save_raw(evidence_dir, "lscpu.json", lscpu_res.stdout)
     cpu_info = parse_lscpu(lscpu_res.stdout) if lscpu_res.ok else {}
     if not cpu_info:
@@ -182,14 +214,18 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
     }
 
     # 4. Storage: lsblk + PERCCLI2 + nvme list
-    lsblk_res = capture(["lsblk", "-J", "-b", "-o", "NAME,KNAME,PKNAME,PATH,TYPE,SIZE,MODEL,SERIAL,VENDOR,TRAN,ROTA,FSTYPE,UUID,MOUNTPOINT,MOUNTPOINTS"], timeout=15)
     _save_raw(evidence_dir, "lsblk.json", lsblk_res.stdout)
     blk = parse_lsblk(lsblk_res.stdout) if lsblk_res.ok else {"blockdevices": [], "flat": {}}
     os_disks = [n for n in blk["blockdevices"] if n.get("type") == "disk"]
 
-    # System disk tracing
-    from app.safety.guards import identify_system_disks
-    system_disks = identify_system_disks(blk, read_text("/proc/mounts"))
+    # System disk tracing (kernel-backed topology)
+    from app.safety.guards import _protected_extra_paths, identify_protected_disks
+    prot = identify_protected_disks(
+        read_text("/proc/mounts"),
+        read_text("/proc/swaps"),
+        _protected_extra_paths(),
+    )
+    system_disks = prot.disks
 
     perc = collect_perccli()
     if perc.get("available"):
@@ -197,8 +233,7 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
             _save_raw(evidence_dir, f"perccli_{k}.json", txt)
 
     nvme_list = []
-    if which("nvme"):
-        nv = capture(["nvme", "list", "-o", "json"], timeout=15)
+    if nv is not None:
         _save_raw(evidence_dir, "nvme_list.json", nv.stdout)
         if nv.ok:
             try:
@@ -216,19 +251,17 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
         "os_disks": os_disks,
         "block_tree": blk["blockdevices"],
         "system_disks": sorted(system_disks),
+        "protected_disk_unresolved": list(prot.unresolved),
         "boot_mounts": _discover_boot_devices(),
         "provenance": Provenance.FIRMWARE.value if perc.get("available") else Provenance.OS.value,
     }
 
-    # 5. Network
-    ip_res = capture(["ip", "-j", "addr", "show"], timeout=10)
+    # 5. Network (parallelize ethtool reads per physical NIC)
     _save_raw(evidence_dir, "ip_addr.json", ip_res.stdout)
     ip_ifaces = parse_ip_addr_json(ip_res.stdout) if ip_res.ok else []
-    interfaces: list[dict[str, Any]] = []
-    for iface in ip_ifaces:
+
+    def _inspect_iface(iface: dict[str, Any]) -> dict[str, Any]:
         ifname = iface.get("ifname") or ""
-        if ifname == "lo":
-            continue
         sys_net = _sysfs_nic_details(ifname)
         et = {}
         if sys_net["is_physical"] and which("ethtool"):
@@ -240,7 +273,7 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
             et = parse_ethtool(e_info.stdout, e_drv.stdout, e_perm.stdout, e_stat.stdout, e_mod.stdout)
             _save_raw(evidence_dir, f"ethtool_{safe_name(ifname)}.txt",
                       e_info.stdout + "\n" + e_drv.stdout + "\n" + e_perm.stdout)
-        interfaces.append({
+        return {
             **iface,
             **sys_net,
             "driver": et.get("driver"),
@@ -254,7 +287,11 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
             "transceiver": et.get("transceiver", {}),
             "error_counters": et.get("error_counters") or sys_net["sysfs_stats"],
             "provenance": Provenance.DETECTED.value,
-        })
+        }
+
+    non_lo = [i for i in ip_ifaces if (i.get("ifname") or "") != "lo"]
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(non_lo)))) as pool:
+        interfaces = list(pool.map(_inspect_iface, non_lo))
 
     from app.safety.guards import detect_management_interfaces
     mgmt_ifaces = detect_management_interfaces({"network": {"interfaces": interfaces}})
@@ -268,7 +305,6 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
     }
 
     # 6. PCIe
-    lspci_res = capture(["lspci", "-vvv", "-D"], timeout=20)
     _save_raw(evidence_dir, "lspci_vvv.txt", lspci_res.stdout)
     pci_devs = parse_lspci_vvv(lspci_res.stdout) if lspci_res.ok else []
     pcie_info = {
@@ -279,8 +315,7 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
 
     # 7. Power & Cooling
     sensors_data: dict[str, Any] = {"temperatures": [], "fans": [], "power": []}
-    if which("sensors"):
-        sres = capture(["sensors", "-j"], timeout=10)
+    if sres is not None:
         _save_raw(evidence_dir, "sensors.json", sres.stdout)
         if sres.ok:
             sensors_data = parse_sensors_json(sres.stdout)
@@ -304,8 +339,7 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
     }
 
     # Optional lshw raw capture
-    if which("lshw"):
-        lshw_res = capture(["lshw", "-json"], timeout=30)
+    if lshw_res is not None:
         _save_raw(evidence_dir, "lshw.json", lshw_res.stdout)
 
     inv = {

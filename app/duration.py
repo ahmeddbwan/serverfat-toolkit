@@ -232,36 +232,81 @@ def estimate_inspection_duration(
     run_config: dict[str, Any],
     registry: dict[str, "TestSpec"],
     readiness_map: dict[str, "PreconditionResult"] | None = None,
+    inventory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute per-test and total estimated duration in seconds."""
+    """Per-test and total duration planning that distinguishes KNOWN from UNCERTAIN durations.
+
+    kinds:  ``known``            - operator-controlled runtime (seconds/minutes/hours),
+            ``completion_based`` - ends when the tool finishes (e.g. memtester); range from capacity x passes,
+            ``estimate``         - fixed rough allowance for short checks (not a guarantee).
+    ``total_selected_s`` keeps its historical meaning (sum of the best single figure per test; the HIGH end for
+    completion-based tests) while ``total_low_s``/``total_high_s`` carry the realistic range.
+    """
     per_test_s: dict[str, int] = {}
+    per_range: dict[str, list[int]] = {}
+    kinds: dict[str, str] = {}
+    basis: dict[str, str] = {}
     total_selected = 0
     total_ready = 0
+    total_low = 0
+    total_high = 0
     has_unbounded = False
+    has_completion = False
 
     for tid in test_ids:
         spec = registry.get(tid)
         if not spec:
             continue
+        lo = hi = 0
         if spec.supports_duration:
             try:
                 dspec = resolve_test_duration(spec, profile, run_config)
                 est = dspec.seconds if dspec else int(spec.estimated_duration_s)
             except ValueError:
                 est = int(spec.default_duration_s)
+            lo = hi = est
+            kinds[tid] = "known"
+            basis[tid] = "operator/profile-configured runtime"
+        elif getattr(spec, "estimate_fn", None):
+            try:
+                info = spec.estimate_fn(profile, inventory or {}, run_config)
+            except Exception as exc:  # estimation must never block planning
+                info = {"known": False, "basis": f"estimate unavailable: {exc}"}
+            if info.get("high_s") is not None:
+                lo, hi = int(info["low_s"]), int(info["high_s"])
+                est = hi
+            else:
+                est = int(spec.estimated_duration_s)
+                lo = hi = est
+            kinds[tid] = "completion_based"
+            basis[tid] = str(info.get("basis") or "completion-based; duration depends on hardware")
+            has_completion = True
+            has_unbounded = True
         else:
             est = int(spec.estimated_duration_s)
+            lo = hi = est
+            kinds[tid] = "estimate"
+            basis[tid] = "fixed rough allowance (not a guarantee)"
             if spec.risk_level in ("medium", "high"):
                 has_unbounded = True
         per_test_s[tid] = est
+        per_range[tid] = [lo, hi]
         total_selected += est
+        total_low += lo
+        total_high += hi
         if readiness_map is None or (readiness_map.get(tid) and readiness_map[tid].ready):
             total_ready += est
 
     return {
         "per_test_s": per_test_s,
+        "per_test_range_s": per_range,
+        "per_test_kind": kinds,
+        "per_test_basis": basis,
         "total_selected_s": total_selected,
         "total_ready_s": total_ready,
+        "total_low_s": total_low,
+        "total_high_s": total_high,
         "has_unbounded_tests": has_unbounded,
+        "has_completion_based_tests": has_completion,
+        "uncertain": has_completion or has_unbounded,
     }
-

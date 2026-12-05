@@ -37,10 +37,8 @@ tests:
     - cpu_bench_single
     - cpu_bench_multi
     - cpu_bench_per_socket
-    - cpu_stress
     - mem_inventory_verify
     - mem_integrity
-    - mem_stress
     - mem_bandwidth_stream
     - storage_health_check
     - net_inventory_verify
@@ -50,6 +48,9 @@ tests:
     - power_cooling_load_check
     - system_burnin
   optional:
+    # Combined system_burnin already exercises sustained CPU + memory stress (saves ~2h/server over standalone cpu_stress + mem_stress)
+    - cpu_stress
+    - mem_stress
     - mem_latency_mlc
     - storage_fio_seq_read
     - storage_fio_seq_write
@@ -82,8 +83,13 @@ safety_policies:
   require_thermal_monitoring: true
   allow_reduced_monitoring_override: false
   cpu_temp_margin_below_crit_c: 5.0
-  fallback_cpu_max_temp_c: 95.0
-  fallback_nvme_max_temp_c: 75.0
+  storage_temp_margin_below_crit_c: 5.0
+  dimm_temp_margin_below_crit_c: 5.0
+  # Universal fallback temperatures are disallowed (SF-019); component limits come from hw crit/max or validated policy
+  telemetry_max_failed_samples: 3
+  telemetry_max_gap_s: 20
+  telemetry_max_age_s: 20
+  throttle_sustained_samples: 6
   max_new_uncorrectable_ecc: 0
   max_new_mce: 0
   max_new_aer_fatal: 0

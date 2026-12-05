@@ -44,6 +44,9 @@ jobs:
       - name: Run unit, safety, integration, and TUI test suite
         run: pytest -v
 
+      - name: Validate shell scripts syntax
+        run: bash -n serverfat.sh scripts/build_package.sh
+
       - name: Verify CLI startup and read-only environment check
         run: |
           python -m app.main --help >/dev/null

@@ -18,7 +18,7 @@ from app.models import (
     TestResult,
     TestSpec,
 )
-from app.safety.guards import detect_management_interfaces
+from app.safety.guards import management_interfaces_for_run
 
 
 def _psu_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], *_: Any) -> PreconditionResult:
@@ -84,7 +84,7 @@ def _raid_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_confi
 
 def _nic_failover_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], *_: Any) -> PreconditionResult:
     ports = (inventory.get("network") or {}).get("physical_ports") or []
-    mgmt = detect_management_interfaces(inventory)
+    mgmt = management_interfaces_for_run(inventory, run_config)
     non_mgmt = [p for p in ports if p.get("ifname") not in mgmt]
     if not non_mgmt:
         return PreconditionResult(

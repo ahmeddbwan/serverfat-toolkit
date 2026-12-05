@@ -70,6 +70,15 @@ Screen {
     height: auto;
 }
 
+.crit-banner {
+    background: #7f1d1d;
+    color: #ffffff;
+    text-style: bold;
+    padding: 0 1;
+    margin-bottom: 1;
+    height: auto;
+}
+
 .info-box {
     border: solid $primary;
     padding: 0 1;

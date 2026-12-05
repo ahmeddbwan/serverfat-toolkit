@@ -40,6 +40,7 @@ if [[ $OFFLINE_WHEELS -eq 1 ]]; then
     echo "[build_package] Downloading offline Python wheels..."
     mkdir -p "$STAGE/$NAME/packages/wheels"
     python3 -m pip download -r "$ROOT/requirements.txt" -d "$STAGE/$NAME/packages/wheels"
+    (cd "$STAGE/$NAME/packages/wheels" && sha256sum *.whl > SHA256SUMS)
 fi
 
 if [[ $OFFLINE_APT -eq 1 ]]; then
@@ -55,6 +56,7 @@ if [[ $OFFLINE_APT -eq 1 ]]; then
     if command -v dpkg-scanpackages >/dev/null 2>&1; then
         (cd "$STAGE/$NAME/packages/apt" && dpkg-scanpackages . /dev/null > Packages && gzip -kf Packages)
     fi
+    (cd "$STAGE/$NAME/packages/apt" && sha256sum $(ls -1 | grep -v '^SHA256SUMS') > SHA256SUMS)
 fi
 
 OUT_TAR="$DIST/${NAME}-portable.tar.gz"

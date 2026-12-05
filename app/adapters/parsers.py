@@ -674,11 +674,28 @@ def parse_sysbench_cpu(text: str) -> dict[str, Any]:
     return out
 
 
+def collapse_backspaces(text: str) -> str:
+    """Apply terminal backspaces so progress-spinner output (memtester) can be parsed. Raw logs stay untouched."""
+    out_lines = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        buf: list[str] = []
+        for ch in line:
+            if ch == "\b":
+                if buf:
+                    buf.pop()
+            elif ch == "\r":
+                buf = []
+            else:
+                buf.append(ch)
+        out_lines.append("".join(buf))
+    return "\n".join(out_lines)
+
+
 def parse_stress_ng(text: str) -> dict[str, Any]:
     bogo_ops = None
     bogo_ops_s = None
     for line in text.splitlines():
-        if "stress-ng:" in line and ("cpu " in line or "vm " in line or "matrix" in line):
+        if "stress-ng:" in line and (" cpu " in line or " vm " in line or "matrix" in line):
             nums = re.findall(r"(\d+(?:\.\d+)?)", line.split("]", 1)[-1])
             if len(nums) >= 5:
                 try:
@@ -686,33 +703,73 @@ def parse_stress_ng(text: str) -> dict[str, Any]:
                     bogo_ops_s = float(nums[-2])
                 except ValueError:
                     pass
-    verified_ok = "successful run completed" in text.lower() or "pass" in text.lower()
-    errors = len(re.findall(r"(?i)\b(?:fail|error|mismatch)\b", text))
+    low = text.lower()
+    successful = "successful run completed" in low and "unsuccessful run" not in low
+    fail_lines = re.findall(r"stress-ng:\s*(?:fail|error)\b[^\n]*", text, re.I)
+    m_rt = re.search(r"run completed in ([0-9.]+)s", text)
+    skipped = len(re.findall(r"(?i)\bskipped\b", text))
     return {
         "bogo_ops": bogo_ops,
         "bogo_ops_per_s": bogo_ops_s,
-        "completed_clean": verified_ok and errors == 0,
-        "error_mentions": errors,
+        "successful_run_marker": successful,
+        "completed_clean": successful and not fail_lines,
+        "error_mentions": len(fail_lines),
+        "error_lines": fail_lines[:10],
+        "stressors_skipped": skipped,
+        "run_time_s": float(m_rt.group(1)) if m_rt else None,
     }
 
 
 def parse_memtester(text: str) -> dict[str, Any]:
+    """Parse memtester output (after collapsing the progress-spinner backspaces)."""
+    clean = collapse_backspaces(text)
     results: dict[str, str] = {}
-    tested_mb = None
-    m_mb = re.search(r"got\s+(\d+)MB", text)
-    if m_mb:
-        tested_mb = int(m_mb.group(1))
-    for line in text.splitlines():
-        m = re.match(r"^\s*([A-Za-z0-9 \-]+?)\s*:\s*(ok|FAILURE.*)", line)
+    loop_results: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    got = [int(x) for x in re.findall(r"got\s+(\d+)MB", clean)]
+    got_mb = got[-1] if got else None
+    want = re.search(r"want\s+(\d+)MB", clean)
+    locked = bool(re.search(r"trying mlock \.\.\.locked\.", clean))
+    loops_total = None
+    loops_started = 0
+    for line in clean.splitlines():
+        ml = re.match(r"^\s*Loop\s+(\d+)(?:/(\d+))?:", line)
+        if ml:
+            if cur:
+                loop_results.append(cur)
+            cur = {}
+            loops_started += 1
+            if ml.group(2):
+                loops_total = int(ml.group(2))
+            continue
+        m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9 \-]*?)\s*:\s*(ok|FAILURE.*)\s*$", line)
         if m:
-            results[m.group(1).strip()] = m.group(2).strip()
+            name, val = m.group(1).strip(), m.group(2).strip()
+            results[name] = val
+            cur[name] = val
+    if cur:
+        loop_results.append(cur)
     failures = [k for k, v in results.items() if v != "ok"]
+    done = bool(re.search(r"^\s*Done\.\s*$", clean, re.M))
+    per_loop_expected = max((len(l) for l in loop_results), default=0)
+    loops_completed = sum(1 for l in loop_results if l and len(l) >= max(per_loop_expected, 1) and all(v == "ok" for v in l.values()))
+    complete = done and loops_total is not None and loops_completed >= loops_total and not failures
+    last_subtest = next(reversed(loop_results[-1]), None) if loop_results and loop_results[-1] else None
     return {
-        "tested_mb": tested_mb,
+        "requested_mb": int(want.group(1)) if want else None,
+        "got_mb": got_mb,
+        "tested_mb": got_mb if complete else 0,
+        "locked": locked,
         "subtests": results,
         "subtests_passed": len([v for v in results.values() if v == "ok"]),
         "failures": failures,
-        "passed": bool(results) and not failures,
+        "loops_total": loops_total,
+        "loops_started": loops_started,
+        "loops_completed": loops_completed,
+        "last_subtest": last_subtest,
+        "done_marker": done,
+        "complete": complete,
+        "passed": complete,
     }
 
 
@@ -798,6 +855,9 @@ def parse_fio_json(json_text: str) -> dict[str, Any]:
         "write_lat_p99_ms": _lat_ms("write", "", "99.000000"),
         "io_errors": errors,
         "job_count": len(jobs),
+        "total_io_bytes": sum(int(j.get("read", {}).get("io_bytes", 0)) + int(j.get("write", {}).get("io_bytes", 0)) for j in jobs),
+        "job_runtime_ms": max((int(j.get("job_runtime", 0)) for j in jobs), default=0),
+        "verify_failures": sum(1 for j in jobs if "verify" in str(j.get("error_text", "")).lower()),
     }
 
 

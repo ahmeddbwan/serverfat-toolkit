@@ -49,12 +49,23 @@ def tests_for_category(category: str) -> list[TestSpec]:
     return [s for s in REGISTRY.values() if s.category == category]
 
 
-def _thermal_monitoring_available(env_report: EnvironmentReport, inventory: dict[str, Any]) -> bool:
-    for chk in env_report.checks:
-        if chk.key == "monitoring":
-            return chk.status.value == "ready"
+def _thermal_monitoring_available(env_report: EnvironmentReport, inventory: dict[str, Any], profile: dict[str, Any],
+                                 run_config: dict[str, Any], spec: TestSpec) -> tuple[bool, str]:
+    from app.monitoring.collector import sample_telemetry
+    from app.safety.guards import SafetyMonitor
+
+    exec_class = getattr(env_report, "execution_class", "bare_metal_supported")
+    bare_metal = str(exec_class).startswith("bare_metal")
+    sw_val = bool((run_config or {}).get("software_validation_mode"))
     temps = (inventory.get("power_cooling") or {}).get("temperatures") or []
-    return bool(temps)
+    tel = {"temperatures": temps, "mem_available_mb": 1024.0} if temps else sample_telemetry()[0]
+    mon = SafetyMonitor(profile or {}, bare_metal=bare_metal, software_validation=sw_val)
+    return mon.check_pre_test_monitoring(
+        spec.requires_thermal_monitoring,
+        tel,
+        components=mon.components_for(spec.category),
+        risk_level=spec.risk_level,
+    )
 
 
 def resolve_test_readiness(
@@ -65,6 +76,31 @@ def resolve_test_readiness(
     run_config: dict[str, Any],
 ) -> PreconditionResult:
     """Resolve 5-state test readiness (Ready / Missing Dependency / Requires Configuration / Blocked / Not Applicable)."""
+    # 0. Platform support gating for medium/high/thermal workloads
+    exec_class = getattr(env_report, "execution_class", "bare_metal_supported")
+    if spec.risk_level in ("medium", "high") or spec.requires_thermal_monitoring:
+        if exec_class in ("container_unsupported", "bare_metal_unsupported"):
+            why = ("container" if exec_class == "container_unsupported" else "unsupported OS/architecture (Ubuntu 24.04 x86_64 required)")
+            return PreconditionResult(
+                ready=False,
+                execution_status=ExecutionStatus.BLOCKED,
+                blocker_scope=BlockerScope.TEST,
+                readiness_state=TestReadinessState.BLOCKED,
+                action_target="setup",
+                reason=f"Stress/benchmark workloads blocked on {why}; safe monitoring cannot be validated.",
+                remediation="Boot bare-metal Ubuntu 24.04 LTS x86_64.",
+            )
+        if exec_class == "virtual_software_validation" and not (run_config or {}).get("software_validation_mode"):
+            return PreconditionResult(
+                ready=False,
+                execution_status=ExecutionStatus.BLOCKED,
+                blocker_scope=BlockerScope.TEST,
+                readiness_state=TestReadinessState.BLOCKED,
+                action_target="setup",
+                reason="Virtualized host: enable VM Software Validation Mode (not hardware qualification).",
+                remediation="Enable VM Software Validation Mode in Environment Setup.",
+            )
+
     # 1. Hardware/scope applicability & target preconditions first if N/A
     pre_res: PreconditionResult | None = None
     if spec.precheck:
@@ -102,19 +138,17 @@ def resolve_test_readiness(
                 remediation="Adjust duration to a supported value.",
             )
 
-    # 4. Thermal monitoring gate for stress tests
+    # 4. Thermal monitoring gate for stress tests (component-specific, no universal fallback)
     if spec.requires_thermal_monitoring:
-        pol = (profile or {}).get("safety_policies") or {}
-        require = bool(pol.get("require_thermal_monitoring", True))
-        override = bool(pol.get("allow_reduced_monitoring_override", False))
-        if require and not override and not _thermal_monitoring_available(env_report, inventory):
+        mon_ok, mon_msg = _thermal_monitoring_available(env_report, inventory, profile, run_config, spec)
+        if not mon_ok:
             return PreconditionResult(
                 ready=False,
                 execution_status=ExecutionStatus.BLOCKED,
                 blocker_scope=BlockerScope.SAFETY_ABORT,
                 readiness_state=TestReadinessState.BLOCKED,
                 action_target="setup",
-                reason="Required thermal monitoring unavailable (no hardware temperature sensors readable).",
+                reason=mon_msg,
                 remediation="Enable lm-sensors / hwmon / ipmitool / Redfish monitoring.",
             )
 

@@ -1,6 +1,7 @@
 """Storage testing module: controller/SMART/NVMe health and strictly guarded fio benchmarks."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ from app.adapters.perccli import collect_perccli
 from app.duration import compute_process_timeout, resolve_test_duration
 from app.models import AcceptanceStatus, BlockerScope, CommandPlan, ExecutionStatus, PreconditionResult, TestReadinessState, TestResult, TestSpec
 from app.safety.guards import validate_storage_target
+from app.safety.storage_workdir import StorageWorkdir, WorkdirError
 from app.util import capture, safe_name, which, write_text
 
 _FIO_PRESETS = (("30s", 30, "seconds"), ("1m", 1, "minutes"), ("5m", 5, "minutes"), ("15m", 15, "minutes"))
@@ -73,11 +75,23 @@ def _run_storage_health(profile: dict[str, Any], inventory: dict[str, Any], evid
     }
 
 
-def _eval_storage_health(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
-    issues = res.metrics.get("issues") or []
+def _eval_storage_health(res: TestResult, profile: dict[str, Any] | None = None, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
+    issues = list(res.metrics.get("issues") or [])
+    exp_ctrl = ((profile or {}).get("expected_hardware") or {}).get("storage_controller")
+    ctrls = res.metrics.get("controllers") or []
+    if exp_ctrl and ctrls:
+        models = [str(c.get("model") or "") for c in ctrls]
+        if not any(exp_ctrl.lower() in m.lower() for m in models):
+            issues.append(f"Expected storage controller '{exp_ctrl}', detected {models}")
     if issues:
         return AcceptanceStatus.FAIL, issues
-    lims = res.metrics.get("limitations") or []
+
+    disks = res.metrics.get("os_disks_health") or []
+    if not disks and not ctrls:
+        return AcceptanceStatus.NOT_EVALUATED, ["No OS disks or RAID controllers were available to inspect."]
+    lims = list(res.metrics.get("limitations") or [])
+    if disks and not any(d.get("smart_passed") is not None or d.get("nvme") for d in disks) and not res.metrics.get("perccli_available"):
+        lims.append("No SMART/NVMe/PERCCLI health telemetry readable for inspected disk(s).")
     if lims:
         return AcceptanceStatus.REVIEW_REQUIRED, lims
     return AcceptanceStatus.PASS, ["All inspected controllers, virtual disks, and drives report healthy status."]
@@ -88,7 +102,7 @@ def _storage_target_from_config(profile: dict[str, Any], inventory: dict[str, An
     target = run_config.get("storage_target") or (approved[0] if approved else None)
     params = (profile.get("tests") or {}).get("parameters") or {}
     size_gb = float(run_config.get("fio_size_gb") or params.get("fio_size_gb") or 2)
-    req_bytes = int(size_gb * (1024 ** 3))
+    req_bytes = max(64 * 1024 * 1024, int(size_gb * (1024 ** 3)))
     return target, req_bytes
 
 
@@ -127,19 +141,10 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
         from app.modules import REGISTRY
         target, req_bytes = _storage_target_from_config(profile, inventory, run_config)
         approved = run_config.get("approved_storage_targets") or []
-        ok, reason, meta = validate_storage_target(
-            target, approved, inventory, required_bytes=req_bytes, policy=profile.get("safety_policies")
-        )
+        pol = profile.get("safety_policies")
+        ok, reason, meta = validate_storage_target(target, approved, inventory, required_bytes=req_bytes, policy=pol)
         if not ok:
             raise RuntimeError(reason)
-
-        # Revalidate immediately before creating job file
-        ok2, reason2, _ = validate_storage_target(
-            target, approved, inventory, required_bytes=req_bytes,
-            policy=profile.get("safety_policies"), revalidate_meta=meta
-        )
-        if not ok2:
-            raise RuntimeError(reason2)
 
         spec = REGISTRY[test_id]
         dspec = resolve_test_duration(spec, profile, run_config) if spec.supports_duration else None
@@ -147,8 +152,19 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
         size_mb = max(64, req_bytes // (1024 * 1024))
         fio_direct = int(run_config.get("fio_direct", 1))
         fio_ioengine = str(run_config.get("fio_ioengine", "libaio"))
-        test_file = Path(meta["resolved_path"]) / f".serverfat_{preset_id}.bin"
         job_file = ev_dir / f"{preset_id}.fio"
+
+        # Toolkit-owned directory + exclusively-created test file: never overwrites or adopts existing data.
+        wd = StorageWorkdir(meta["resolved_path"], str(run_config.get("_run_id") or "run"),
+                            expected_dev=os.stat(meta["resolved_path"]).st_dev, label=preset_id)
+        try:
+            wd.create()
+            test_file = wd.new_file(f"{preset_id}.bin")
+        except WorkdirError as exc:
+            wd.cleanup()
+            raise RuntimeError(str(exc)) from exc
+        manifest = ev_dir / f"{preset_id}.workdir.json"
+        wd.write_manifest(manifest)
 
         lines = [
             "[global]",
@@ -159,6 +175,7 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
             f"bs={bs}",
             f"iodepth={iodepth}",
             f"numjobs={numjobs}",
+            "unlink=0",
             "time_based=1" if not verify else "time_based=0",
             f"runtime={runtime_s}" if not verify else "",
             "group_reporting=1",
@@ -174,16 +191,31 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
         job_text = "\n".join(l for l in lines if l != "") + "\n"
         write_text(job_file, job_text)
 
+        def _pre_exec() -> tuple[bool, str]:
+            try:
+                wd.verify()
+            except WorkdirError as exc:
+                return False, f"Storage target substitution detected: {exc}"
+            ok2, reason2, _ = validate_storage_target(target, approved, inventory, required_bytes=req_bytes,
+                                                       policy=pol, revalidate_meta=meta)
+            return (ok2, reason2) if not ok2 else (True, "")
+
+        def _cleanup() -> list[str]:
+            left = wd.cleanup()
+            wd.write_manifest(manifest)
+            return left
+
         cache_policies = [
             f"{v.get('dg_vd')}:{v.get('cache_policy')}"
             for v in (inventory.get("storage") or {}).get("virtual_disks", [])
             if v.get("cache_policy")
         ]
+        backing = meta.get("backing_disks") or ([meta["device"]] if meta.get("device") else [])
         timeout_s = compute_process_timeout(runtime_s if not verify else max(180, size_mb // 2))
         return CommandPlan(
             argv=["fio", "--output-format=json", str(job_file)],
             timeout_s=timeout_s,
-            target=f"{meta['resolved_path']} ({meta['device']})",
+            target=f"{meta['resolved_path']} (backing: {','.join(backing)})",
             configured_duration=dspec.to_dict() if dspec else None,
             parameters={
                 "rw": rw, "bs": bs, "iodepth": iodepth, "numjobs": numjobs,
@@ -192,10 +224,14 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
                 "ioengine": fio_ioengine, "direct": fio_direct,
                 "size_mb": size_mb, "rwmixread": rwmix, "verify": verify,
                 "cache_policies": cache_policies, "job_file": str(job_file),
+                "workdir": str(wd.path), "backing_disks": list(backing),
             },
-            cleanup_paths=[str(test_file)],
+            pre_exec_check=_pre_exec,
+            cleanup_fn=_cleanup,
+            components=("cpu", "storage"),
             limitations=[
-                f"File-based test ({size_mb} MiB) on {meta['fstype']}; controller/OS caching may affect results if dataset <= controller cache."
+                f"File-based test ({size_mb} MiB) on {meta['fstype']} in a toolkit-owned directory; "
+                "controller/OS caching may affect results if dataset <= controller cache."
             ],
         )
     return _builder
@@ -208,16 +244,40 @@ def _parse_fio(stdout: str, stderr: str, plan: CommandPlan, ev_dir: Path) -> dic
     return m
 
 
-def _eval_fio(metric_key: str | None, threshold_key: str | None):
+def _verify_estimate_range(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any]) -> dict[str, Any]:
+    params = (profile.get("tests") or {}).get("parameters") or {}
+    size_gb = max(0.0625, float(run_config.get("fio_size_gb") or params.get("fio_size_gb") or 2))
+    lo = max(2, int(size_gb * 2))
+    hi = max(15, int(size_gb * 15))
+    return {
+        "known": False,
+        "low_s": lo,
+        "high_s": hi,
+        "basis": f"fio CRC32C write+verify is completion-based: {size_gb:g} GiB (est. 2-15 s/GiB, device-dependent)",
+    }
+
+
+def _eval_fio(metric_key: str | None, threshold_key: str | None, kind: str = "benchmark"):
     def _eval(res: TestResult, profile: dict[str, Any], *_: Any) -> tuple[AcceptanceStatus, list[str]]:
-        if res.metrics.get("io_errors", 0) > 0:
-            return AcceptanceStatus.FAIL, [f"fio reported {res.metrics['io_errors']} I/O error(s)."]
+        m = res.metrics
+        if not m or m.get("job_count") is None:
+            return AcceptanceStatus.FAIL, ["fio produced no parseable results; test unsupported by evidence."]
+        if m.get("io_errors", 0) > 0 or m.get("verify_failures", 0) > 0:
+            return AcceptanceStatus.FAIL, [f"fio reported {m.get('io_errors', 0)} I/O error(s) / {m.get('verify_failures', 0)} verify failure(s)."]
+        if not m.get("total_io_bytes"):
+            return AcceptanceStatus.FAIL, ["fio completed but transferred 0 bytes; no workload evidence."]
+        cfg = ((res.configured_duration or {}).get("seconds")) or 0
+        if cfg and (m.get("job_runtime_ms") or 0) < 0.9 * cfg * 1000:
+            return AcceptanceStatus.FAIL, [f"fio ran {(m.get('job_runtime_ms') or 0) / 1000:.0f}s of {cfg}s requested (premature end)."]
         if not metric_key or not threshold_key:
-            return AcceptanceStatus.PASS, ["fio workload & data integrity completed with zero I/O errors."]
-        val = res.metrics.get(metric_key)
+            if kind == "integrity":
+                return AcceptanceStatus.PASS, ["CRC32C data integrity verification passed with zero I/O or verification errors."]
+            return AcceptanceStatus.PASS, ["Functional/stability result only: workload ran its full runtime with zero I/O errors "
+                                            "(no performance acceptance is implied)."]
+        val = m.get(metric_key)
         th = (profile.get("acceptance_thresholds") or {}).get(threshold_key)
         if th is None:
-            return AcceptanceStatus.NOT_EVALUATED, [f"{metric_key}={val} (no threshold configured)."]
+            return AcceptanceStatus.NOT_EVALUATED, [f"{metric_key}={val} measured; no acceptance threshold configured (performance not accepted)."]
         if val is not None and float(val) >= float(th):
             return AcceptanceStatus.PASS, [f"{metric_key}={val} >= threshold {th}."]
         return AcceptanceStatus.FAIL, [f"{metric_key}={val} < threshold {th}."]
@@ -308,7 +368,7 @@ def get_tests() -> list[TestSpec]:
             precheck=_fio_precheck,
             build_plan=_build_fio_plan("storage_fio_rand_write", "rand_write", "randwrite", "4k", 32, 4),
             parse_result=_parse_fio,
-            evaluate_acceptance=_eval_fio(None, None),
+            evaluate_acceptance=_eval_fio("write_iops", "storage_rand_write_min_iops"),
         ),
         TestSpec(
             test_id="storage_fio_mixed_rw",
@@ -326,7 +386,7 @@ def get_tests() -> list[TestSpec]:
             precheck=_fio_precheck,
             build_plan=_build_fio_plan("storage_fio_mixed_rw", "mixed_rw", "randrw", "4k", 32, 4, rwmix=70),
             parse_result=_parse_fio,
-            evaluate_acceptance=_eval_fio(None, None),
+            evaluate_acceptance=_eval_fio("total_iops", "storage_mixed_rw_min_iops"),
         ),
         TestSpec(
             test_id="storage_fio_sustained",
@@ -335,6 +395,7 @@ def get_tests() -> list[TestSpec]:
             description="Sustained random write stability over user-configured runtime.",
             required_tools=("fio",),
             risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=180,
             min_duration_s=10,
@@ -344,7 +405,7 @@ def get_tests() -> list[TestSpec]:
             precheck=_fio_precheck,
             build_plan=_build_fio_plan("storage_fio_sustained", "sustained", "randwrite", "64k", 32, 2),
             parse_result=_parse_fio,
-            evaluate_acceptance=_eval_fio(None, None),
+            evaluate_acceptance=_eval_fio(None, None, kind="stability"),
         ),
         TestSpec(
             test_id="storage_fio_verify",
@@ -355,10 +416,11 @@ def get_tests() -> list[TestSpec]:
             risk_level="medium",
             estimated_duration_s=120,
             native_control_label="Dataset size (GiB)",
+            estimate_fn=_verify_estimate_range,
             precheck=_fio_precheck,
             build_plan=_build_fio_plan("storage_fio_verify", "verify", "write", "128k", 16, 1, verify=True),
             parse_result=_parse_fio,
-            evaluate_acceptance=_eval_fio(None, None),
+            evaluate_acceptance=_eval_fio(None, None, kind="integrity"),
         ),
     ]
 

@@ -87,6 +87,7 @@ async def test_tui_full_inspection_profile_duration_preview_and_export(monkeypat
         sel = app.query_one("#sel-profile", Select)
         sel.value = "quick"
         await pilot.pause()
+        await pilot.pause()
         assert app.selected_profile == "quick"
 
         # Verify structured DataTable exists with readable columns

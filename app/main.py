@@ -11,7 +11,12 @@ from typing import Any
 from app import __version__, config
 from app.discovery.health import attach_external_evidence, collect_health_snapshot
 from app.discovery.inventory import discover_hardware
-from app.duration import parse_duration_token, validate_duration_for_test
+from app.duration import (
+    estimate_inspection_duration,
+    format_duration_human,
+    parse_duration_token,
+    validate_duration_for_test,
+)
 from app.execution.manager import (
     create_run_workspace,
     get_active_run,
@@ -22,9 +27,10 @@ from app.execution.manager import (
     stop_run,
 )
 from app.models import RunState
-from app.modules import REGISTRY
+from app.modules import REGISTRY, resolve_test_readiness
 from app.modules.network import run_peer_server
 from app.preparation.readiness import assess_environment, install_supported_packages
+from app.profiles import load_profile
 from app.reporting.compare import compare_runs
 from app.reporting.generator import export_run_archive, generate_reports
 from app.safety.guards import validate_storage_target
@@ -80,7 +86,16 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--tests", help="Comma-separated test IDs")
     p_run.add_argument("--storage-dir", help="Explicitly approved non-OS storage test directory")
     p_run.add_argument("--net-iface", help="Selected physical network interface")
+    p_run.add_argument("--net-source-ip", help="Explicit source IP address on --net-iface")
     p_run.add_argument("--net-peer", help="Remote iperf3 peer IP")
+    p_run.add_argument("--vm-software-validation", "--software-validation", dest="vm_software_validation", action="store_true",
+                       help="Allow bounded software-validation workloads inside a VM (never hardware qualification)")
+    p_run.add_argument("--mem-mib", type=int, help="Custom memory test size in MiB (clamped to safe budget)")
+    p_run.add_argument("--mem-pct", type=float, help="Percentage of available memory to allocate (e.g. 0.50)")
+    p_run.add_argument("--mem-passes", type=int, help="Number of memtester passes")
+    p_run.add_argument("--mem-numa-node", help="Target NUMA node ID for memory tests")
+    p_run.add_argument("--mem-numa-parallel", action="store_true", help="Run bounded parallel memtester across NUMA nodes")
+    p_run.add_argument("--plan-only", action="store_true", help="Display pre-execution plan and readiness without running tests")
     p_run.add_argument("--duration", help="Apply custom duration (e.g. 30s, 5m, 2h) to all duration-based tests")
     p_run.add_argument("--test-duration", action="append", default=[], help="Per-test duration override TID=VALUE_UNIT (e.g. cpu_stress=10m)")
     p_run.add_argument("--foreground", action="store_true", help="Run synchronously instead of detached worker")
@@ -103,11 +118,14 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--retry-failed", action="store_true")
     p_res.add_argument("--retry-blocked", action="store_true")
     p_res.add_argument("--confirm-after-reboot", action="store_true")
+    p_res.add_argument("--confirm-after-safety-abort", action="store_true")
     p_res.add_argument("--foreground", action="store_true")
 
     p_peer = sub.add_parser("peer", help="Start ServerFAT Network Test Peer (iperf3 server)")
     p_peer.add_argument("--ports", default="5201", help="Comma-separated TCP/UDP ports")
-    p_peer.add_argument("--bind", help="Optional bind IP address")
+    p_peer.add_argument("--bind", help="Explicit bind IP address (must not belong to management interface)")
+    p_peer.add_argument("--iface", help="Explicit dedicated non-management interface to bind")
+    p_peer.add_argument("--timeout", type=int, help="Optional maximum listener duration in seconds")
 
     p_rep = sub.add_parser("report", help="Regenerate HTML/JSON/CSV/SHA256SUMS for a run")
     p_rep.add_argument("--run-dir", required=True)
@@ -139,7 +157,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(rep.to_dict(), indent=2))
         else:
-            print(f"OS: {rep.os_name} {rep.os_version} | Kernel: {rep.kernel} | Env: {rep.environment_type} (virt={rep.virtualization})")
+            print(f"OS: {rep.os_name} {rep.os_version} | Kernel: {rep.kernel} | Env: {rep.environment_type} "
+                  f"(virt={rep.virtualization}, class={rep.execution_class}, scope={rep.qualification_scope})")
             print(f"Evidence Root: {rep.results_root} (fs={rep.results_mount_fstype}, persistent={rep.persistent_storage_ok})")
             for lim in rep.limitations:
                 print(f"LIMITATION: {lim}")
@@ -173,11 +192,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "run":
         bmc = _bmc_from_args(args)
+        prof_name = "standard" if args.profile == "custom" else args.profile
+        prof, _, _ = load_profile(prof_name)
         inv = discover_hardware(bmc_cfg=bmc)
         rcfg: dict[str, Any] = {}
         if args.storage_dir:
             approved = [str(Path(args.storage_dir).resolve())]
-            ok, why, _ = validate_storage_target(args.storage_dir, approved, inv)
+            ok, why, _ = validate_storage_target(args.storage_dir, approved, inv, policy=prof.get("safety_policies"))
             if not ok:
                 print(f"ERROR: Unsafe storage target rejected: {why}", file=sys.stderr)
                 return 2
@@ -185,8 +206,22 @@ def main(argv: list[str] | None = None) -> int:
             rcfg["storage_target"] = approved[0]
         if args.net_iface:
             rcfg["network_interface"] = args.net_iface
+        if args.net_source_ip:
+            rcfg["network_source_ip"] = args.net_source_ip
         if args.net_peer:
             rcfg["network_peer"] = args.net_peer
+        if args.vm_software_validation:
+            rcfg["software_validation_mode"] = True
+        if args.mem_mib:
+            rcfg["mem_custom_mib"] = int(args.mem_mib)
+        if args.mem_pct:
+            rcfg["mem_alloc_pct"] = float(args.mem_pct)
+        if args.mem_passes:
+            rcfg["memtester_passes"] = int(args.mem_passes)
+        if args.mem_numa_node:
+            rcfg["mem_numa_node"] = str(args.mem_numa_node)
+        if args.mem_numa_parallel:
+            rcfg["mem_numa_parallel"] = True
 
         tids = [t.strip() for t in args.tests.split(",") if t.strip()] if args.tests else None
         test_durations: dict[str, Any] = {}
@@ -226,7 +261,40 @@ def main(argv: list[str] | None = None) -> int:
         if test_durations:
             rcfg["test_durations"] = test_durations
 
-        run_dir, state, _, _ = create_run_workspace(args.profile, selected_tests=tids, run_config=rcfg, bmc_cfg=bmc, inventory=inv)
+        env_rep = assess_environment(run_config=rcfg, bmc_cfg=bmc)
+        plan_ids = tids if tids is not None else (
+            list((prof.get("tests") or {}).get("mandatory") or [])
+            + [o for o in ((prof.get("tests") or {}).get("optional") or []) if o not in ((prof.get("tests") or {}).get("mandatory") or [])]
+        )
+        rmap = {tid: resolve_test_readiness(REGISTRY[tid], env_rep, inv, prof, rcfg) for tid in plan_ids if tid in REGISTRY}
+        est = estimate_inspection_duration(plan_ids, prof, rcfg, REGISTRY, readiness_map=rmap, inventory=inv)
+        mon_chk = next((c for c in env_rep.checks if c.key == "monitoring"), None)
+        print(f"Plan Summary | Profile={args.profile} | Env={env_rep.execution_class} ({env_rep.qualification_scope})")
+        print(f"  Targets: CPU={rcfg.get('cpu_scope', 'all')} | Storage={rcfg.get('storage_target') or 'None'} | "
+              f"Net={rcfg.get('network_interface') or 'None'} -> {rcfg.get('network_peer') or 'None'}")
+        print(f"  Monitoring: {mon_chk.status.value if mon_chk else 'unknown'} ({mon_chk.detail if mon_chk else '-'})")
+        if est.get("uncertain"):
+            print(f"  Estimated Duration: {format_duration_human(est['total_low_s'])} .. {format_duration_human(est['total_high_s'])} "
+                  "(includes completion-based/uncertain tests)")
+        else:
+            print(f"  Estimated Duration: {format_duration_human(est['total_ready_s'])} known ready "
+                  f"(all selected: {format_duration_human(est['total_selected_s'])})")
+        for tid in plan_ids:
+            if tid not in REGISTRY:
+                continue
+            pre = rmap[tid]
+            kind = est["per_test_kind"].get(tid, "estimate")
+            rng = est["per_test_range_s"].get(tid, [0, 0])
+            dtxt = format_duration_human(rng[0]) if rng[0] == rng[1] else f"{format_duration_human(rng[0])}..{format_duration_human(rng[1])}"
+            st_lbl = "READY" if pre.ready else pre.effective_readiness().value.upper()
+            print(f"  - {tid:26s} [{st_lbl:16s}] ({kind}: {dtxt}) {'' if pre.ready else '— ' + pre.reason}")
+
+        if args.plan_only:
+            return 0
+
+        run_dir, state, _, _ = create_run_workspace(
+            args.profile, selected_tests=tids, run_config=rcfg, bmc_cfg=bmc, inventory=inv, env_report=env_rep
+        )
         if args.foreground:
             st = run_worker_sync(run_dir, bmc_cfg=bmc)
             print(f"Run {st.run_id} finished: status={st.status} dir={run_dir}")
@@ -258,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
             retry_failed=args.retry_failed,
             retry_blocked=args.retry_blocked,
             confirm_after_reboot=args.confirm_after_reboot,
+            confirm_after_safety_abort=args.confirm_after_safety_abort,
         )
         for n in notes:
             print(f"NOTE: {n}")
@@ -270,7 +339,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "peer":
         ports = [int(p.strip()) for p in args.ports.split(",") if p.strip()]
-        run_peer_server(ports=ports, bind_ip=args.bind)
+        try:
+            run_peer_server(ports=ports, bind_ip=args.bind, bind_iface=args.iface, max_duration_s=args.timeout)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         return 0
 
     if cmd == "report":

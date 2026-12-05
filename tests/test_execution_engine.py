@@ -10,9 +10,11 @@ from app.execution.engine import ExecutionEngine
 from app.models import AcceptanceStatus, CommandPlan, ExecutionStatus, RunState, TestResult, TestSpec
 from app.preparation.readiness import assess_environment
 from app.profiles import load_profile
+from app.util import boot_id
 
 
 def _make_state(tests: list[str]) -> RunState:
+    cur_boot = boot_id()
     return RunState(
         run_id="TAG1_test",
         service_tag="TAG1",
@@ -22,10 +24,10 @@ def _make_state(tests: list[str]) -> RunState:
         profile_sha256="0" * 64,
         created_at="2026-12-04T10:00:00+00:00",
         updated_at="2026-12-04T10:00:00+00:00",
-        boot_id="boot-1",
+        boot_id=cur_boot,
         selected_tests=tests,
         results={t: TestResult(test_id=t, name=t, category="cpu") for t in tests},
-        baseline_health={"label": "baseline", "collected_at": "2026-12-04T10:00:00+00:00", "boot_id": "boot-1",
+        baseline_health={"label": "baseline", "collected_at": "2026-12-04T10:00:00+00:00", "boot_id": cur_boot,
                          "hardware_fingerprint": "fp-1", "ecc_ue_total": 0, "mce_count": 0},
     )
 

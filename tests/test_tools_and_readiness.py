@@ -30,6 +30,7 @@ def test_turbostat_wrapper_detected_as_missing(monkeypatch):
 
 
 def test_vendor_tar_rejects_path_traversal(tmp_path, monkeypatch):
+    import hashlib
     monkeypatch.setenv("SERVERFAT_HOME", str(tmp_path))
     vdir = tmp_path / "packages" / "vendor"
     vdir.mkdir(parents=True)
@@ -39,6 +40,7 @@ def test_vendor_tar_rejects_path_traversal(tmp_path, monkeypatch):
         data = b"bad"
         info.size = len(data)
         tf.addfile(info, io.BytesIO(data))
+    (vdir / "SHA256SUMS").write_text(f"{hashlib.sha256(evil.read_bytes()).hexdigest()}  perccli2_evil.tar.gz\n")
 
     res = tools.extract_vendor_packages()
     assert res["errors"]
@@ -46,6 +48,7 @@ def test_vendor_tar_rejects_path_traversal(tmp_path, monkeypatch):
 
 
 def test_vendor_binary_extraction_and_discovery(tmp_path, monkeypatch):
+    import hashlib
     monkeypatch.setenv("SERVERFAT_HOME", str(tmp_path))
     vdir = tmp_path / "packages" / "vendor"
     vdir.mkdir(parents=True)
@@ -55,6 +58,7 @@ def test_vendor_binary_extraction_and_discovery(tmp_path, monkeypatch):
         script = b"#!/bin/sh\necho 'Intel(R) Memory Latency Checker - Linux v3.11a'\n"
         info.size = len(script)
         tf.addfile(info, io.BytesIO(script))
+    (vdir / "SHA256SUMS").write_text(f"{hashlib.sha256(arc.read_bytes()).hexdigest()}  mlc_v3.11.tgz\n")
 
     res = tools.extract_vendor_packages()
     assert not res["errors"]
@@ -62,6 +66,27 @@ def test_vendor_binary_extraction_and_discovery(tmp_path, monkeypatch):
     st = tools.probe(tools.TOOLS["mlc"])
     assert st.status == "ready"
     assert st.version == "3.11a"
+
+
+def test_vendor_rejects_missing_or_tampered_sha256sums(tmp_path, monkeypatch):
+    monkeypatch.setenv("SERVERFAT_HOME", str(tmp_path))
+    vdir = tmp_path / "packages" / "vendor"
+    vdir.mkdir(parents=True)
+    arc = vdir / "mlc_v3.11.tgz"
+    with tarfile.open(arc, "w:gz") as tf:
+        info = tarfile.TarInfo("Linux/mlc")
+        script = b"#!/bin/sh\necho ok\n"
+        info.size = len(script)
+        tf.addfile(info, io.BytesIO(script))
+
+    # Missing manifest must fail closed
+    res_missing = tools.extract_vendor_packages()
+    assert res_missing["errors"] and not res_missing["extracted"]
+
+    # Wrong hash must fail closed
+    (vdir / "SHA256SUMS").write_text(f"{'0' * 64}  mlc_v3.11.tgz\n")
+    res_bad = tools.extract_vendor_packages()
+    assert res_bad["errors"] and not res_bad["extracted"]
 
 
 def test_live_os_and_volatile_storage_detection(tmp_path, monkeypatch):

@@ -70,8 +70,13 @@ safety_policies:
   require_thermal_monitoring: true
   allow_reduced_monitoring_override: false
   cpu_temp_margin_below_crit_c: 5.0
-  fallback_cpu_max_temp_c: 95.0
-  fallback_nvme_max_temp_c: 75.0
+  storage_temp_margin_below_crit_c: 5.0
+  dimm_temp_margin_below_crit_c: 5.0
+  # Universal fallback temperatures are disallowed (SF-019); component limits come from hw crit/max or validated policy
+  telemetry_max_failed_samples: 3
+  telemetry_max_gap_s: 20
+  telemetry_max_age_s: 20
+  throttle_sustained_samples: 6
   max_new_uncorrectable_ecc: 0
   max_new_mce: 0
   max_new_aer_fatal: 0
