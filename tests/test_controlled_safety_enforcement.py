@@ -301,11 +301,12 @@ def test_cumulative_storage_write_budget_enforcement_and_dual_limit(tmp_path, mo
     assert snap1["actual_logical_write_bytes"] == 512 * 1024**2
     assert snap1["remaining_budget_bytes"] == 1024 * 1024**2  # 1024 MiB remaining
 
-    # Seq Write enforces time_based=0, runtime=60, AND io_size=1024M (stops on whichever reaches first!)
+    # Seq Write (numjobs=2) enforces time_based=0, runtime=60, AND io_size=512M per job (2x512M = 1024M total cap!)
     p_write = REGISTRY["storage_fio_seq_write"].build_plan(prof, inv, rcfg, ev_dir)
     job_txt = Path(p_write.parameters["job_file"]).read_text()
     assert "time_based=0" in job_txt
-    assert "io_size=1024M" in job_txt
+    assert "io_size=512M" in job_txt
+    assert "numjobs=2" in job_txt
     assert "runtime=60" in job_txt
 
     # Simulate reaching io_size=1024M in 20s (<60s): _eval_fio sees stopped_by_write_budget=True -> PASS (not premature fail)

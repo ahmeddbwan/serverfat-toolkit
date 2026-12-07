@@ -215,7 +215,7 @@ def _check_existing_hw_errors() -> ReadinessCheck:
 def _check_drivers() -> ReadinessCheck:
     mods_txt = read_text("/proc/modules")
     loaded = {line.split()[0] for line in mods_txt.splitlines() if line.strip()}
-    interesting = [m for m in ("megaraid_sas", "mpt3sas", "nvme", "mlx5_core", "ixgbe", "ice", "bnxt_en",
+    interesting = [m for m in ("megaraid_sas", "mpi3mr", "mpt3sas", "nvme", "mlx5_core", "ixgbe", "ice", "bnxt_en",
                                "tg3", "ipmi_si", "ipmi_devintf", "igen6_edac", "i10nm_edac", "skx_edac") if m in loaded]
     if interesting:
         return ReadinessCheck("drivers", "Hardware Kernel Drivers", "system", ReadinessStatus.READY,

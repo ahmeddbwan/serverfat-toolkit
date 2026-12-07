@@ -14,10 +14,10 @@ STORAGE_WORKLOAD_PROFILES: dict[str, dict[str, Any]] = {
     "storage_fio_rand_read": {"write_fraction": 0.0, "is_write_intensive": False, "dataset_prep_writes": True, "verify": False, "kind": "rand_read"},
     "storage_fio_seq_write": {"write_fraction": 1.0, "is_write_intensive": True, "dataset_prep_writes": False, "verify": False, "kind": "seq_write"},
     "storage_fio_rand_write": {"write_fraction": 1.0, "is_write_intensive": True, "dataset_prep_writes": False, "verify": False, "kind": "rand_write"},
-    "storage_fio_mixed_rw": {"write_fraction": 0.30, "is_write_intensive": True, "dataset_prep_writes": False, "verify": False, "kind": "mixed_rw"},
+    "storage_fio_mixed_rw": {"write_fraction": 0.30, "is_write_intensive": True, "dataset_prep_writes": True, "verify": False, "kind": "mixed_rw"},
     "storage_fio_sustained": {"write_fraction": 1.0, "is_write_intensive": True, "dataset_prep_writes": False, "verify": False, "kind": "sustained"},
     "storage_fio_verify": {"write_fraction": 1.0, "is_write_intensive": True, "dataset_prep_writes": False, "verify": True, "kind": "verify"},
-    "system_burnin_storage": {"write_fraction": 0.30, "is_write_intensive": True, "dataset_prep_writes": False, "verify": False, "kind": "burnin_randrw"},
+    "system_burnin_storage": {"write_fraction": 0.30, "is_write_intensive": True, "dataset_prep_writes": True, "verify": False, "kind": "burnin_randrw"},
 }
 
 
@@ -181,13 +181,17 @@ class StorageWriteBudgetTracker:
         dataset_bytes: int,
         runtime_s: int = 0,
         target_path: str | Path | None = None,
+        numjobs: int = 1,
+        warmup_bytes: int = 0,
     ) -> tuple[bool, str, dict[str, Any]]:
-        """Validate write approval and compute remaining write-budget caps for fio."""
+        """Validate write approval and compute remaining write-budget caps across all fio jobs, prep, and warmup."""
         wprof = STORAGE_WORKLOAD_PROFILES.get(
             test_id,
             {"write_fraction": 1.0, "is_write_intensive": True, "dataset_prep_writes": False, "verify": False, "kind": test_id},
         )
         tkey, rec = self.ensure_target(target_meta, target_path)
+        req_jobs = max(1, int(numjobs))
+        warmup_b = max(0, int(warmup_bytes))
 
         if (wprof["is_write_intensive"] or wprof.get("dataset_prep_writes")) and rec["approval_required"] and not rec["approved"]:
             return False, (
@@ -199,65 +203,105 @@ class StorageWriteBudgetTracker:
         if budget_total is None or budget_total <= 0:
             if wprof["is_write_intensive"]:
                 return False, "No positive approved storage write budget configured.", {"target_path": tkey, "remaining_budget_bytes": 0}
-            return True, "", {"target_path": tkey, "dataset_prep_bytes": dataset_bytes, "capped_io_size_bytes": None, "remaining_budget_bytes": 0}
+            return True, "", {
+                "target_path": tkey,
+                "dataset_prep_bytes": dataset_bytes,
+                "warmup_bytes": warmup_b,
+                "effective_numjobs": req_jobs,
+                "per_job_io_size_mb": None,
+                "per_job_io_size_bytes": None,
+                "capped_dataset_mb": max(1, dataset_bytes // _MIB),
+                "capped_io_size_bytes": None,
+                "capped_io_size_mb": None,
+                "remaining_budget_bytes": 0,
+            }
 
         remaining = max(0, int(budget_total) - int(rec.get("actual_logical_write_bytes") or 0))
         rec["remaining_budget_bytes"] = remaining
         wf = float(wprof["write_fraction"])
 
         if wf == 0.0:
-            # Read benchmark still allocates/writes dataset_bytes on initial file creation
-            if remaining < dataset_bytes:
+            # Read benchmark still allocates/writes dataset_bytes on initial file creation (plus any warmup writes)
+            needed = dataset_bytes + warmup_b
+            if remaining < needed:
                 return False, (
                     f"Cumulative storage write budget exhausted for {tkey}: remaining {remaining // _MIB} MiB "
-                    f"< dataset initialization size {dataset_bytes // _MIB} MiB."
+                    f"< dataset initialization + warmup size {needed // _MIB} MiB."
                 ), {"target_path": tkey, "remaining_budget_bytes": remaining}
-            planned_writes = dataset_bytes
+            planned_writes = needed
             rec["planned_logical_write_bytes"] = int(rec.get("planned_logical_write_bytes") or 0) + planned_writes
             self._persist()
             return True, "", {
                 "target_path": tkey,
                 "dataset_prep_bytes": dataset_bytes,
+                "warmup_bytes": warmup_b,
+                "effective_numjobs": req_jobs,
+                "per_job_io_size_mb": None,
+                "per_job_io_size_bytes": None,
+                "capped_dataset_mb": max(1, dataset_bytes // _MIB),
                 "planned_write_bytes": planned_writes,
                 "capped_io_size_bytes": None,
+                "capped_io_size_mb": None,
                 "write_fraction": 0.0,
                 "time_based": 1,
                 "remaining_budget_bytes": remaining,
                 "raid_limitation": rec["raid_info"]["physical_write_attribution_limitation"],
             }
 
-        # Write / Mixed / Verify workload: total logical writes bounded strictly by remaining budget.
+        avail_for_fio = max(0, remaining - warmup_b)
+        # Write / Mixed / Verify workload: total logical writes across ALL jobs bounded strictly by remaining budget.
         min_needed = dataset_bytes if wprof["verify"] else min(dataset_bytes, max(16 * _MIB, int(dataset_bytes * wf)))
-        if remaining < min_needed:
+        if avail_for_fio < min_needed:
             return False, (
-                f"Cumulative storage write budget exhausted on {tkey}: remaining {remaining // _MIB} MiB "
-                f"< minimum required {min_needed // _MIB} MiB (consumed {int(rec['actual_logical_write_bytes']) // _MIB} / "
-                f"{int(budget_total) // _MIB} MiB)."
+                f"Cumulative storage write budget exhausted on {tkey}: remaining {avail_for_fio // _MIB} MiB "
+                f"(after {warmup_b // _MIB} MiB warmup) < minimum required {min_needed // _MIB} MiB "
+                f"(consumed {int(rec['actual_logical_write_bytes']) // _MIB} / {int(budget_total) // _MIB} MiB)."
             ), {"target_path": tkey, "remaining_budget_bytes": remaining}
 
+        prep_b = 0
+        dataset_mib = max(1, dataset_bytes // _MIB)
+        avail_mib = max(1, avail_for_fio // _MIB)
         if wprof["verify"]:
-            io_cap = min(dataset_bytes, remaining)
-            planned_writes = io_cap
+            total_io_cap = min(dataset_bytes, avail_for_fio)
+            planned_writes = total_io_cap + warmup_b
+            capped_dataset_mib = min(dataset_mib, avail_mib)
         elif wf >= 1.0:
-            io_cap = remaining
-            planned_writes = remaining
+            total_io_cap = avail_for_fio
+            planned_writes = avail_for_fio + warmup_b
+            capped_dataset_mib = min(dataset_mib, avail_mib)
         else:
-            # Mixed R/W (e.g. 70/30): cap total R+W io_size so write fraction stays <= remaining budget.
-            io_cap = max(min(dataset_bytes, remaining), int(remaining / wf))
-            planned_writes = min(remaining, int(io_cap * wf))
+            # Mixed R/W (e.g. 70/30): reserve file-layout preparation writes plus I/O write fraction inside avail_for_fio.
+            prep_b = min(dataset_bytes, max(16 * _MIB, avail_for_fio // 2))
+            io_write_budget = max(0, avail_for_fio - prep_b)
+            if io_write_budget < _MIB:
+                prep_b = min(dataset_bytes, max(_MIB, avail_for_fio // 2))
+                io_write_budget = max(0, avail_for_fio - prep_b)
+            capped_dataset_mib = max(1, prep_b // _MIB)
+            total_io_cap = max(_MIB, int(io_write_budget / wf)) if io_write_budget >= _MIB else _MIB
+            planned_writes = min(remaining, warmup_b + prep_b + int(total_io_cap * wf))
 
-        # Round down to MiB cleanly (minimum 1 MiB) so fio enforces exact io_size alongside runtime.
-        io_cap_mib = max(1, io_cap // _MIB)
+        # Distribute io_size evenly across jobs so per_job_io_cap * effective_numjobs NEVER exceeds total_io_cap!
+        total_cap_mib = max(1, total_io_cap // _MIB)
+        effective_numjobs = min(req_jobs, total_cap_mib)
+        per_job_mib = max(1, total_cap_mib // effective_numjobs)
+        actual_total_io_mib = per_job_mib * effective_numjobs
+
         rec["planned_logical_write_bytes"] = int(rec.get("planned_logical_write_bytes") or 0) + planned_writes
         self._persist()
         return True, "", {
             "target_path": tkey,
-            "dataset_prep_bytes": 0,
+            "dataset_prep_bytes": prep_b,
+            "warmup_bytes": warmup_b,
             "planned_write_bytes": planned_writes,
-            "capped_io_size_bytes": io_cap_mib * _MIB,
-            "capped_io_size_mb": io_cap_mib,
+            "requested_numjobs": req_jobs,
+            "effective_numjobs": effective_numjobs,
+            "per_job_io_size_mb": per_job_mib,
+            "per_job_io_size_bytes": per_job_mib * _MIB,
+            "capped_dataset_mb": capped_dataset_mib,
+            "capped_io_size_bytes": actual_total_io_mib * _MIB,
+            "capped_io_size_mb": actual_total_io_mib,
             "write_fraction": wf,
-            "time_based": 0,  # Enforces whichever finishes first: runtime or io_size
+            "time_based": 0,  # Enforces whichever finishes first: runtime or per-job io_size
             "runtime_limit_s": runtime_s,
             "remaining_budget_bytes": remaining,
             "raid_limitation": rec["raid_info"]["physical_write_attribution_limitation"],

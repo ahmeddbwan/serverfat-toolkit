@@ -13,8 +13,10 @@ from app.discovery.health import (
     _read_edac_totals,
     _read_mce_count,
     _read_pcie_aer_counts,
+    _read_storage_io_errors_total,
     _read_thermal_throttle_count,
 )
+from app.contracts import read_workload_entries
 from app.util import capture, meminfo, now_iso, read_text, which, write_json
 
 
@@ -167,12 +169,8 @@ def collect_swap_process_attribution(workload_registry: Path | None = None, proc
     reg_pids: set[int] = set()
     if workload_registry and Path(workload_registry).is_file():
         try:
-            raw = json.loads(Path(workload_registry).read_text(encoding="utf-8", errors="replace"))
-            for ent in (raw.get("pids") or []):
-                if isinstance(ent, dict) and isinstance(ent.get("pid"), int):
-                    reg_pids.add(int(ent["pid"]))
-                elif isinstance(ent, int):
-                    reg_pids.add(int(ent))
+            for ent in read_workload_entries(Path(workload_registry)):
+                reg_pids.add(int(ent["pid"]))
         except Exception:
             pass
 
@@ -284,6 +282,7 @@ def sample_telemetry(prev_cpu: tuple[int, int] | None = None) -> tuple[dict[str,
         "ecc_ue_total": ecc_ue,
         "mce_count": _read_mce_count(),
         "pcie_aer_fatal_total": aer_fatal,
+        "storage_io_errors_total": _read_storage_io_errors_total(),
         "swap_out_pages": _read_vmstat_counter("pswpout"),
         "swap_in_pages": _read_vmstat_counter("pswpin"),
         "oom_kill_total": _read_vmstat_counter("oom_kill"),
@@ -311,17 +310,19 @@ class TelemetryCollector:
         self.jsonl_path = self.tel_dir / "metrics.jsonl"
         self.latest_path = self.tel_dir / "latest.json"
         self._stop = threading.Event()
+        self._sample_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._prev_cpu: tuple[int, int] | None = None
         self.latest: dict[str, Any] = {}
 
     def start(self) -> None:
         self.tel_dir.mkdir(parents=True, exist_ok=True)
+        if self.bmc_poll is not None:
+            self._poll_bmc_once()
         self.sample_once()
         self._thread = threading.Thread(target=self._loop, name="serverfat-telemetry", daemon=True)
         self._thread.start()
         if self.bmc_poll is not None:
-            self._poll_bmc_once()
             self._bmc_thread = threading.Thread(target=self._bmc_loop, name="serverfat-bmc", daemon=True)
             self._bmc_thread.start()
 
@@ -339,34 +340,44 @@ class TelemetryCollector:
         return bool(self._thread and self._thread.is_alive())
 
     def sample_once(self) -> dict[str, Any]:
-        sample, self._prev_cpu = sample_telemetry(self._prev_cpu)
-        bs = self.bmc_status
-        if bs.get("available"):
-            sample["failed_psus"] = list(bs.get("failed_psus") or [])
-            sample["failed_fans"] = list(bs.get("failed_fans") or [])
-            sample["bmc_critical_events"] = list(bs.get("bmc_critical_events") or [])
-            bmc_temps = bs.get("temperatures") or []
-            if bmc_temps:
-                from app.safety.guards import classify_sensor
-                seen_ids = {t.get("id") for t in sample["temperatures"] if t.get("id")}
-                for bt in bmc_temps:
-                    bt_copy = dict(bt)
-                    if "category" not in bt_copy:
-                        bt_copy["category"] = classify_sensor(bt_copy.get("chip"), bt_copy.get("label"))
-                    if bt_copy.get("id") not in seen_ids:
-                        sample["temperatures"].append(bt_copy)
-                        seen_ids.add(bt_copy.get("id"))
-                sample["max_temp_c"] = max(
-                    (t["temp_c"] for t in sample["temperatures"] if t.get("temp_c") is not None),
-                    default=sample.get("max_temp_c"),
-                )
-        sample["bmc_monitoring"] = bool(bs.get("available"))
-        self.latest = sample
-        self.tel_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.jsonl_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(sample) + "\n")
-        write_json(self.latest_path, sample)
-        return sample
+        with self._sample_lock:
+            sample, self._prev_cpu = sample_telemetry(self._prev_cpu)
+            bs = self.bmc_status
+            if bs.get("available"):
+                sample["failed_psus"] = list(bs.get("failed_psus") or [])
+                sample["failed_fans"] = list(bs.get("failed_fans") or [])
+                sample["bmc_critical_events"] = list(bs.get("bmc_critical_events") or [])
+                if bs.get("power"):
+                    sample["power"] = list(bs["power"])
+                elif bs.get("power_watts") is not None:
+                    sample["power"] = [{
+                        "label": "System Power",
+                        "watts": float(bs["power_watts"]),
+                        "scope": "total_system_power",
+                        "source": bs.get("source") or "bmc",
+                    }]
+                bmc_temps = bs.get("temperatures") or []
+                if bmc_temps:
+                    from app.safety.guards import classify_sensor
+                    seen_ids = {t.get("id") for t in sample["temperatures"] if t.get("id")}
+                    for bt in bmc_temps:
+                        bt_copy = dict(bt)
+                        if "category" not in bt_copy:
+                            bt_copy["category"] = classify_sensor(bt_copy.get("chip"), bt_copy.get("label"))
+                        if bt_copy.get("id") not in seen_ids:
+                            sample["temperatures"].append(bt_copy)
+                            seen_ids.add(bt_copy.get("id"))
+                    sample["max_temp_c"] = max(
+                        (t["temp_c"] for t in sample["temperatures"] if t.get("temp_c") is not None),
+                        default=sample.get("max_temp_c"),
+                    )
+            sample["bmc_monitoring"] = bool(bs.get("available"))
+            self.latest = sample
+            self.tel_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.jsonl_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(sample) + "\n")
+            write_json(self.latest_path, sample)
+            return sample
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval_s):
@@ -379,4 +390,6 @@ class TelemetryCollector:
         self._stop.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
+        if self._bmc_thread and self._bmc_thread.is_alive():
+            self._bmc_thread.join(timeout=3.0)
 

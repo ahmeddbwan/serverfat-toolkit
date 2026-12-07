@@ -119,7 +119,7 @@ def _build_sysbench_plan(mode: str, test_id: str):
             if "0" in numa and which("numactl"):
                 prefix = ["numactl", "--cpunodebind=0"]
                 threads = _count_cpu_list(numa["0"])
-                tgt = "socket_0"
+                tgt = f"all_sockets_seq ({len(numa)} nodes)"
             else:
                 tgt = scope_lbl
         else:
@@ -151,6 +151,108 @@ def _parse_sysbench(stdout: str, stderr: str, plan: CommandPlan, ev_dir: Path) -
         if ts.ok:
             m.update(parse_turbostat(ts.stdout))
     return m
+
+
+def _run_cpu_per_socket(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any],
+                        guard: Any = None, **_: Any) -> dict[str, Any]:
+    """Run sysbench sequentially across every discovered NUMA/socket node with live safety supervision."""
+    from app.modules import REGISTRY
+    spec = REGISTRY["cpu_bench_per_socket"]
+    dspec = resolve_test_duration(spec, profile, run_config)
+    assert dspec is not None
+    dur_total = int(dspec.seconds)
+    numa = (inventory.get("cpu") or {}).get("numa_nodes") or {}
+    nodes = list(numa.keys())
+    if not nodes:
+        raise RuntimeError("No NUMA/socket topology available for per-socket CPU benchmark")
+    sysbench_exe = which("sysbench") or "sysbench"
+    numactl_exe = which("numactl")
+    dur_each = max(1, dur_total // len(nodes))
+    per_sock: dict[str, Any] = {}
+    logs: list[str] = []
+    for n in nodes:
+        threads = _count_cpu_list(str(numa[n]))
+        argv = ([numactl_exe, f"--cpunodebind={n}"] if numactl_exe else []) + [
+            sysbench_exe, "cpu", f"--threads={threads}", "--cpu-max-prime=20000", f"--time={dur_each}", "run"
+        ]
+        if guard is not None:
+            with tempfile.TemporaryFile("w+") as out_f, tempfile.TemporaryFile("w+") as err_f:
+                gr = guard.run(argv, compute_process_timeout(dur_each), out_f, err_f, name=f"cpu_socket_{n}")
+                out_f.seek(0)
+                err_f.seek(0)
+                stdout = out_f.read()
+                stderr = err_f.read()
+            if gr.status == "aborted":
+                raise SafetyAbortError(gr.reason)
+            if gr.status == "interrupted":
+                raise RunInterruptedError(gr.reason)
+            if gr.status == "timeout":
+                raise RuntimeError(gr.reason)
+            if gr.rc != 0:
+                raise RuntimeError(f"sysbench failed on socket {n} (rc={gr.rc}): {stderr}")
+        else:
+            r = capture(argv, timeout=compute_process_timeout(dur_each))
+            if not r.ok:
+                raise RuntimeError(f"sysbench failed on socket {n}: {r.stderr or r.error}")
+            stdout = r.stdout
+        parsed = parse_sysbench_cpu(stdout)
+        per_sock[f"socket_{n}"] = {"threads": threads, **parsed}
+        logs.append(f"=== socket_{n} (threads={threads}) ===\n{stdout}\n")
+
+    eps_vals = [float(v["events_per_second"]) for v in per_sock.values() if v.get("events_per_second") is not None]
+    min_eps = min(eps_vals) if eps_vals else None
+    max_eps = max(eps_vals) if eps_vals else None
+    imb_pct = round(((max_eps - min_eps) / max_eps) * 100.0, 2) if (min_eps is not None and max_eps and max_eps > 0) else None
+    return {
+        "sockets_tested": len(nodes),
+        "per_socket_results": per_sock,
+        "per_socket_eps": {k: v.get("events_per_second") for k, v in per_sock.items()},
+        "min_socket_eps": min_eps,
+        "max_socket_eps": max_eps,
+        "socket_imbalance_pct": imb_pct,
+        "events_per_second": min_eps,
+        "_stdout_log": "".join(logs),
+    }
+
+
+def _build_per_socket_plan(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], ev_dir: Path) -> CommandPlan:
+    from app.modules import REGISTRY
+    spec = REGISTRY["cpu_bench_per_socket"]
+    dspec = resolve_test_duration(spec, profile, run_config)
+    assert dspec is not None
+    numa = (inventory.get("cpu") or {}).get("numa_nodes") or {}
+    return CommandPlan(
+        internal_fn=_run_cpu_per_socket,
+        timeout_s=compute_process_timeout(dspec.seconds),
+        target=f"all_sockets ({len(numa)} nodes)" if numa else "all_sockets",
+        configured_duration=dspec.to_dict(),
+        parameters={
+            "sockets": len(numa) or 1,
+            "duration_s": dspec.seconds,
+            "configured_duration": dspec.to_dict(),
+            "scope": "all_sockets_sequential",
+            "utilization_class": "benchmark_per_socket",
+        },
+        limitations=["Runs sysbench sequentially per NUMA/socket node to isolate per-socket throughput and detect inter-socket imbalance."],
+    )
+
+
+def _eval_cpu_per_socket(res: TestResult, profile: dict[str, Any], *_: Any) -> tuple[AcceptanceStatus, list[str]]:
+    eps = res.metrics.get("min_socket_eps")
+    if eps is None:
+        eps = res.metrics.get("events_per_second")
+    if eps is None:
+        return AcceptanceStatus.FAIL, ["Unable to parse per-socket sysbench events_per_second."]
+    th = (profile.get("acceptance_thresholds") or {}).get("cpu_per_socket_min_eps")
+    imb = res.metrics.get("socket_imbalance_pct")
+    if th is None:
+        return AcceptanceStatus.NOT_EVALUATED, [
+            f"Per-socket min={eps} events/s across {res.metrics.get('sockets_tested', '?')} socket(s) "
+            f"(imbalance={imb}%; no cpu_per_socket_min_eps threshold configured)."
+        ]
+    if float(eps) >= float(th):
+        return AcceptanceStatus.PASS, [f"Per-socket min={eps} events/s >= threshold {th} (imbalance={imb}%)."]
+    return AcceptanceStatus.FAIL, [f"Per-socket min={eps} events/s < threshold {th} (imbalance={imb}%)."]
 
 
 def _eval_cpu_bench(key: str):
@@ -481,7 +583,7 @@ def get_tests() -> list[TestSpec]:
             test_id="cpu_bench_per_socket",
             name="CPU Per-Socket Benchmark (sysbench + numactl)",
             category="cpu",
-            description="Benchmark socket 0 isolated via NUMA affinity.",
+            description="Benchmark every discovered CPU socket/NUMA node sequentially via NUMA affinity.",
             required_tools=("sysbench", "numactl"),
             optional_tools=("turbostat",),
             risk_level="medium",
@@ -494,9 +596,8 @@ def get_tests() -> list[TestSpec]:
             duration_presets=_CPU_BENCH_PRESETS,
             estimated_duration_s=60,
             precheck=_per_socket_precheck,
-            build_plan=_build_sysbench_plan("per_socket", "cpu_bench_per_socket"),
-            parse_result=_parse_sysbench,
-            evaluate_acceptance=_eval_cpu_bench("cpu_multi_core_min_eps"),
+            build_plan=_build_per_socket_plan,
+            evaluate_acceptance=_eval_cpu_per_socket,
         ),
         TestSpec(
             test_id="cpu_stress",

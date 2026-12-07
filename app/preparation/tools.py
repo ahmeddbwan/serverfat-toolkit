@@ -216,7 +216,7 @@ def extract_vendor_packages() -> dict[str, list[str]]:
     return summary
 
 
-def compile_stream() -> tuple[bool, str]:
+def compile_stream(*, allow_non_openmp: bool = False) -> tuple[bool, str]:
     """Compile bundled OpenMP STREAM benchmark atomically into state tools_bin_dir."""
     src = config.third_party_dir() / "stream" / "stream_bench.c"
     if not src.is_file():
@@ -229,11 +229,14 @@ def compile_stream() -> tuple[bool, str]:
     out_bin = out_dir / "stream"
     tmp_bin = out_dir / f".stream.tmp.{os.getpid()}"
     res = capture([gcc, "-O3", "-fopenmp", str(src), "-o", str(tmp_bin), "-lm"], timeout=60)
-    if not res.ok:
+    if not res.ok and allow_non_openmp:
         res = capture([gcc, "-O3", str(src), "-o", str(tmp_bin), "-lm"], timeout=60)
     if not res.ok:
         tmp_bin.unlink(missing_ok=True)
-        return False, res.stderr.strip() or res.error or "gcc failed"
+        err = res.stderr.strip() or res.error or "gcc failed"
+        if not allow_non_openmp:
+            return False, f"OpenMP STREAM compilation failed ({err}); install gcc OpenMP support (libgomp)."
+        return False, err
     tmp_bin.chmod(0o755)
     os.replace(tmp_bin, out_bin)
     return True, str(out_bin)

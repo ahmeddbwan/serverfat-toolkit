@@ -610,7 +610,7 @@ def test_sf040_power_measurement_during_active_load_only(monkeypatch):
 
 def test_sf041_aer_coverage_partial_vs_full_and_unavailable(tmp_path, monkeypatch):
     pci_dir = tmp_path / "sys_pci"
-    # 3 PCIe devices in inventory, but ONLY 1 exposes readable sysfs AER counters -> must be PARTIAL + REVIEW_REQUIRED
+    # 3 AER-capable PCIe devices in inventory, but ONLY 1 exposes readable sysfs AER counters -> PARTIAL + REVIEW_REQUIRED
     d1 = pci_dir / "0000:17:00.0"
     d2 = pci_dir / "0000:18:00.0"
     d1.mkdir(parents=True)
@@ -620,8 +620,8 @@ def test_sf041_aer_coverage_partial_vs_full_and_unavailable(tmp_path, monkeypatc
 
     inv = {"pcie": {"pcie_devices": [
         {"bdf": "0000:17:00.0", "aer_cesta": "RxErr-", "aer_uesta": "DLP-"},
-        {"bdf": "0000:18:00.0", "aer_cesta": None, "aer_uesta": None},
-        {"bdf": "0000:19:00.0", "aer_cesta": None, "aer_uesta": None},
+        {"bdf": "0000:18:00.0", "aer_cesta": "RxErr-", "aer_uesta": "DLP-"},
+        {"bdf": "0000:19:00.0", "aer_cesta": "RxErr-", "aer_uesta": "DLP-"},
     ]}}
     from app.discovery import health as health_mod
     monkeypatch.setattr(pcie_mod, "_inspect_pcie_aer_evidence", lambda inv_arg=None: health_mod._inspect_pcie_aer_evidence(inv_arg, pci_root=str(pci_dir)))
@@ -636,8 +636,11 @@ def test_sf041_aer_coverage_partial_vs_full_and_unavailable(tmp_path, monkeypatc
     assert acc_part == AcceptanceStatus.REVIEW_REQUIRED
     assert "1/3" in notes_part[0]
 
-    # When all 1/1 devices are readable -> PASS with verified 1/1 count
-    inv_full = {"pcie": {"pcie_devices": [{"bdf": "0000:17:00.0", "aer_cesta": "RxErr-", "aer_uesta": "DLP-"}]}}
+    # When all AER-capable devices are readable (even if uncore/RCiEP functions lack AER) -> PASS with verified 1/1 count
+    inv_full = {"pcie": {"pcie_devices": [
+        {"bdf": "0000:17:00.0", "aer_cesta": "RxErr-", "aer_uesta": "DLP-"},
+        {"bdf": "0000:00:00.0", "aer_cesta": None, "aer_uesta": None},
+    ]}}
     m_full = pcie_mod._run_pcie_aer(inv_full)
     assert m_full["aer_coverage_status"] == "full"
     acc_full, _ = pcie_mod._eval_pcie_aer(TestResult(test_id="pcie_aer_check", name="AER", category="pcie", metrics=m_full))

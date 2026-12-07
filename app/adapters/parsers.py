@@ -1137,6 +1137,9 @@ def parse_stream(text: str) -> dict[str, Any]:
     m_th = re.search(r"Number of Threads requested\s*=\s*(\d+)", text)
     if m_th:
         out["threads"] = int(m_th.group(1))
+    m_omp = re.search(r"OpenMP enabled\s*=\s*(yes|no)", text, re.I)
+    if m_omp:
+        out["openmp_enabled"] = m_omp.group(1).lower() == "yes"
     m_mem = re.search(r"Total memory required\s*=\s*([0-9.]+)\s*MiB", text)
     if m_mem:
         out["total_mib"] = float(m_mem.group(1))
@@ -1144,11 +1147,59 @@ def parse_stream(text: str) -> dict[str, Any]:
     return out
 
 
+def _parse_mlc_matrix_block(block: str) -> dict[str, dict[str, float]]:
+    matrix: dict[str, dict[str, float]] = {}
+    col_nodes: list[str] = []
+    for raw in block.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("Numa node", "Measuring", "Command line", "Using ")):
+            continue
+        if line.lower().startswith("numa node"):
+            parts = line.split()
+            col_nodes = [p for p in parts if p.isdigit()]
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        if all(re.match(r"^\d+$", p) for p in parts) and not col_nodes:
+            col_nodes = parts
+            continue
+        if re.match(r"^\d+$", parts[0]) and len(parts) >= 2:
+            row_id = parts[0]
+            vals: list[float] = []
+            ok_row = True
+            for tok in parts[1:]:
+                try:
+                    vals.append(float(tok))
+                except ValueError:
+                    ok_row = False
+                    break
+            if ok_row and vals:
+                c_keys = col_nodes if len(col_nodes) == len(vals) else [str(i) for i in range(len(vals))]
+                matrix[row_id] = {c_keys[i]: vals[i] for i in range(len(vals))}
+    return matrix
+
+
 def parse_mlc(text: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    m_lat = re.search(r"(?is)(?:each iteration took|idle latencies).*?\n\s*0\s+([0-9.]+)", text)
+    m_lat = re.search(r"(?is)(?:each iteration took|idle latencies|latency_matrix).*?\n\s*0\s+([0-9.]+)", text)
     if m_lat:
         out["idle_latency_ns"] = float(m_lat.group(1))
+    lat_blk = re.search(r"(?is)(?:Measuring idle latencies|latency_matrix[^\n]*).*?\n(.*?)(?:=== MLC|\Z)", text)
+    if lat_blk:
+        lm = _parse_mlc_matrix_block(lat_blk.group(1))
+        if lm:
+            out["latency_matrix"] = lm
+            if "0" in lm and "0" in lm["0"] and "idle_latency_ns" not in out:
+                out["idle_latency_ns"] = lm["0"]["0"]
+    bw_blk = re.search(r"(?is)(?:Measuring Memory Bandwidths|bandwidth_matrix[^\n]*).*?\n(.*?)(?:=== MLC|\Z)", text)
+    if bw_blk:
+        bm = _parse_mlc_matrix_block(bw_blk.group(1))
+        if bm:
+            out["bandwidth_matrix"] = bm
+            flat = [v for row in bm.values() for v in row.values()]
+            if flat:
+                out["peak_bandwidth_mb_s"] = max(flat)
     m_bw = re.search(r"ALL Reads\s*:\s*([0-9.]+)", text)
     if m_bw:
         out["all_reads_mb_s"] = float(m_bw.group(1))

@@ -218,6 +218,9 @@ def compute_run_summary(
     all_mandatory_completed = bool(mandatory_present) and all(
         results[m].execution_status == ExecutionStatus.COMPLETED for m in mandatory_ids if m in results
     ) and all(m in results for m in mandatory_ids)
+    all_mandatory_passed = all_mandatory_completed and all(
+        results[m].acceptance_status == AcceptanceStatus.PASS for m in mandatory_ids if m in results
+    )
 
     infra_missing = [
         tid for tid in infra_req_ids
@@ -277,13 +280,17 @@ def compute_run_summary(
         is_project_qual_eligible
         and not safety_aborted
         and acc_counts.get(AcceptanceStatus.FAIL.value, 0) == 0
+        and acc_counts.get(AcceptanceStatus.REVIEW_REQUIRED.value, 0) == 0
         and not hdiff.get("critical_findings")
+        and not hdiff.get("error")
         and not safety_incidents
         and not tool_exec_failures
         and not not_executed_after_abort
+        and not incomplete_tests
+        and not missing_evidence_tests
         and not infra_missing
         and acc_counts.get(AcceptanceStatus.PASS.value, 0) > 0
-        and all_mandatory_completed
+        and all_mandatory_passed
     )
 
     if safety_aborted:

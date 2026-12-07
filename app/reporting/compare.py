@@ -66,16 +66,33 @@ def load_run_bundle(path: str | Path) -> dict[str, Any]:
     raise ValueError(f"Unsupported run package: {p}")
 
 
+_PER_RUN_COMPARE_KEYS = (
+    "job_file",
+    "workdir",
+    "test_file_path",
+    "write_budget_plan",
+    "target_meta",
+    "backing_disks",
+    "cache_policies",
+    "bind_ip",
+    "peer",
+    "expected_source_ip",
+    "interface",
+    "client_iface",
+    "target",
+    "configured_duration",
+)
+
+
 def _cohort_key(bundle: dict[str, Any], tid: str, test_rec: dict[str, Any]) -> tuple[tuple[Any, ...], str]:
     inv = bundle.get("inventory") or {}
     res = bundle.get("results") or {}
     cpu = inv.get("cpu") or {}
     mem_gb = round(((inv.get("memory") or {}).get("total_installed_bytes") or 0) / (1024 ** 3), 1)
     params = dict(test_rec.get("parameters") or {})
-    # Strip host-specific file/IP paths from compatibility parameters while keeping workload geometry
-    params.pop("job_file", None)
-    params.pop("bind_ip", None)
-    params.pop("peer", None)
+    # Strip host-specific paths, IPs, and per-run budget objects while preserving workload geometry
+    for k in _PER_RUN_COMPARE_KEYS:
+        params.pop(k, None)
     params_sig = json.dumps(params, sort_keys=True)
     tool_ver = json.dumps(test_rec.get("tool_versions") or {}, sort_keys=True)
     target_class = "storage" if tid.startswith("storage_") else ("net" if tid.startswith("net_") else "compute")

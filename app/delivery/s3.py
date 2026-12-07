@@ -11,16 +11,13 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
 
 from app import __version__, config
-from app.delivery.auth import load_and_validate_upload_auth, parse_presigned_expiry, parse_signed_headers
+from app.delivery.auth import parse_presigned_expiry
 from app.delivery.models import (
     EVIDENCE_CONTENT_TYPES,
     UPLOAD_STATUS_LABELS,
-    AuthorizedObject,
     ObjectUploadState,
-    UploadAuthConfig,
     UploadAuthExpiredError,
     UploadBlockedError,
     UploadConfigError,
@@ -32,7 +29,7 @@ from app.delivery.models import (
 from app.execution.acceptance import determine_qualification_scope
 from app.models import RunState
 from app.reporting.generator import export_run_archive, generate_reports, verify_sha256sums
-from app.util import now_iso, parse_iso, read_json, redact, safe_name, sha256_file_hex_and_b64, write_json
+from app.util import now_iso, read_json, redact, register_secret, safe_name, sha256_file_hex_and_b64, write_json
 
 _CHUNK_BYTES = 262144  # 256 KiB streaming chunks
 
@@ -150,68 +147,17 @@ def _artifact_paths_for_run(run_dir: Path, state: RunState) -> tuple[dict[str, P
         raise UploadIntegrityError("Local SHA256SUMS verification failed: " + "; ".join(sums_errs[:4]))
 
     zip_name = f"ServerFAT_{safe_name(state.service_tag, 'UNKNOWN')}_{state.run_id}.zip"
-    zip_path = export_run_archive(
-        run_dir,
-        out_dir=run_dir.parent,
-        regenerate_reports=False,
-        zip_filename=zip_name,
-    )
+    candidate_zip = run_dir.parent / zip_name
+    if candidate_zip.is_file() and candidate_zip.stat().st_mtime >= required["SHA256SUMS"].stat().st_mtime:
+        zip_path = candidate_zip
+    else:
+        zip_path = export_run_archive(
+            run_dir,
+            out_dir=run_dir.parent,
+            regenerate_reports=False,
+            zip_filename=zip_name,
+        )
     return {**required, "evidence.zip": zip_path}, zip_path
-
-
-def _write_upload_manifest(
-    run_dir: Path,
-    state: RunState,
-    auth: UploadAuthConfig,
-    artifacts_meta: dict[str, dict[str, Any]],
-) -> Path:
-    results_data = read_json(run_dir / "results.json", {}) or {}
-    env_data = read_json(run_dir / "environment.json", {}) or {}
-    inv_data = read_json(run_dir / "inventory.json", {}) or {}
-    mpath = upload_manifest_path(run_dir)
-    artifacts_dict = {
-        name: {
-            "key": auth.objects[name].key if name in auth.objects else f"{auth.key_prefix}{name}",
-            "size_bytes": meta["size_bytes"],
-            "sha256_hex": meta["sha256_hex"],
-            "sha256_base64": meta["sha256_base64"],
-        }
-        for name, meta in sorted(artifacts_meta.items())
-    }
-    existing = read_json(mpath)
-    if (
-        isinstance(existing, dict)
-        and existing.get("project_id") == auth.project_id
-        and existing.get("service_tag") == state.service_tag
-        and existing.get("run_id") == state.run_id
-        and existing.get("bucket") == auth.bucket
-        and existing.get("key_prefix") == auth.key_prefix
-        and existing.get("inspection_status") == state.status
-        and existing.get("artifacts") == artifacts_dict
-    ):
-        return mpath
-    payload = {
-        "schema_version": "1.0",
-        "generated_at": now_iso(),
-        "toolkit_version": __version__,
-        "project_id": auth.project_id,
-        "service_tag": state.service_tag,
-        "system_uuid": state.system_uuid,
-        "hardware_fingerprint": state.hardware_fingerprint,
-        "run_id": state.run_id,
-        "profile_name": state.profile_name,
-        "inspection_status": state.status,
-        "qualification_scope": results_data.get("qualification_scope") or determine_qualification_scope(env_data, inv_data),
-        "global_safety_abort": state.global_safety_abort,
-        "global_safety_reason": redact(state.global_safety_reason),
-        "bucket": auth.bucket,
-        "region": auth.region,
-        "key_prefix": auth.key_prefix,
-        "artifacts": artifacts_dict,
-        "note": "Delivery manifest only; hardware inspection & acceptance remain governed by results.json.",
-    }
-    write_json(mpath, payload)
-    return mpath
 
 
 def _parse_s3_error_xml(body: bytes) -> tuple[str, str]:
@@ -277,217 +223,6 @@ def _classify_failure(
     return "unknown", False, redact(str(exc) if exc else "Unknown upload failure")
 
 
-def _open_http_connection(
-    url: str,
-    *,
-    connect_timeout_s: float,
-    read_timeout_s: float,
-    allow_insecure_loopback_for_tests: bool = False,
-) -> tuple[http.client.HTTPConnection, str]:
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    port = parts.port
-    target = parts.path or "/"
-    if parts.query:
-        target = f"{target}?{parts.query}"
-    scheme = parts.scheme.lower()
-    if scheme == "https":
-        ctx = ssl.create_default_context()
-        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-            host, port=port or 443, timeout=connect_timeout_s, context=ctx
-        )
-    elif allow_insecure_loopback_for_tests and scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
-        conn = http.client.HTTPConnection(host, port=port or 80, timeout=connect_timeout_s)
-    else:
-        raise UploadConfigError(f"Refusing insecure non-HTTPS upload endpoint: {scheme}")
-    return conn, target
-
-
-def _put_object_stream(
-    put_url: str,
-    file_path: Path,
-    headers: dict[str, str],
-    size_bytes: int,
-    *,
-    connect_timeout_s: float,
-    read_timeout_s: float,
-    bandwidth_limit_kbps: int | None = None,
-    progress_cb: Callable[[int], None] | None = None,
-    allow_insecure_loopback_for_tests: bool = False,
-) -> dict[str, Any]:
-    conn, request_target = _open_http_connection(
-        put_url,
-        connect_timeout_s=connect_timeout_s,
-        read_timeout_s=read_timeout_s,
-        allow_insecure_loopback_for_tests=allow_insecure_loopback_for_tests,
-    )
-    rate_bps = (bandwidth_limit_kbps * 1024 / 8.0) if (bandwidth_limit_kbps and bandwidth_limit_kbps > 0) else None
-    try:
-        conn.connect()
-        if conn.sock is not None:
-            conn.sock.settimeout(read_timeout_s)
-        conn.putrequest("PUT", request_target)
-        for hk, hv in headers.items():
-            conn.putheader(hk, str(hv))
-        conn.putheader("Content-Length", str(size_bytes))
-        conn.endheaders()
-
-        sent = 0
-        start_t = time.monotonic()
-        with open(file_path, "rb") as fh:
-            while True:
-                chunk = fh.read(_CHUNK_BYTES)
-                if not chunk:
-                    break
-                conn.send(chunk)
-                sent += len(chunk)
-                if progress_cb:
-                    progress_cb(sent)
-                if rate_bps:
-                    expected_elapsed = sent / rate_bps
-                    actual_elapsed = time.monotonic() - start_t
-                    if expected_elapsed > actual_elapsed:
-                        time.sleep(min(2.0, expected_elapsed - actual_elapsed))
-
-        resp = conn.getresponse()
-        resp_body = resp.read()
-        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-        return {
-            "status": resp.status,
-            "headers": resp_headers,
-            "body": resp_body,
-        }
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-
-def _head_object(
-    head_url: str,
-    *,
-    connect_timeout_s: float,
-    read_timeout_s: float,
-    allow_insecure_loopback_for_tests: bool = False,
-) -> dict[str, Any]:
-    conn, request_target = _open_http_connection(
-        head_url,
-        connect_timeout_s=connect_timeout_s,
-        read_timeout_s=read_timeout_s,
-        allow_insecure_loopback_for_tests=allow_insecure_loopback_for_tests,
-    )
-    try:
-        conn.connect()
-        if conn.sock is not None:
-            conn.sock.settimeout(read_timeout_s)
-        conn.request("HEAD", request_target)
-        resp = conn.getresponse()
-        resp.read()
-        return {
-            "status": resp.status,
-            "headers": {k.lower(): v for k, v in resp.getheaders()},
-        }
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-
-def _build_put_headers(
-    auth: UploadAuthConfig,
-    auth_obj: AuthorizedObject,
-    sha256_b64: str,
-) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    signed = parse_signed_headers(auth_obj.put_url)
-    # Apply explicit required_headers first (SSE, KMS, custom signed headers).
-    for hk, hv in auth_obj.required_headers.items():
-        headers[hk] = str(hv)
-    lower_keys = {k.lower(): k for k in headers}
-
-    # Content-Type: honor exact signed/configured content-type if required or safe.
-    ct = auth_obj.content_type or EVIDENCE_CONTENT_TYPES.get(auth_obj.name)
-    if ct and ("content-type" in signed or "content-type" in lower_keys or auth_obj.content_type):
-        if "content-type" not in lower_keys:
-            headers["Content-Type"] = ct
-
-    # SSE header when configured in auth doc and compatible with signed headers.
-    if auth.sse_algorithm in ("AES256", "aws:kms") and "x-amz-server-side-encryption" not in lower_keys:
-        if not signed or "x-amz-server-side-encryption" in signed:
-            headers["x-amz-server-side-encryption"] = auth.sse_algorithm
-    if auth.sse_algorithm == "aws:kms" and auth.kms_key_id and "x-amz-server-side-encryption-aws-kms-key-id" not in lower_keys:
-        if not signed or "x-amz-server-side-encryption-aws-kms-key-id" in signed:
-            headers["x-amz-server-side-encryption-aws-kms-key-id"] = auth.kms_key_id
-
-    # SHA-256 integrity header alignment.
-    if auth.checksum_mode != "none":
-        if "x-amz-checksum-sha256" in lower_keys:
-            existing_val = headers[lower_keys["x-amz-checksum-sha256"]]
-            if existing_val != sha256_b64:
-                raise UploadIntegrityError(
-                    f"Local SHA-256 ({sha256_b64}) disagrees with authorization required header checksum for {auth_obj.name}."
-                )
-        elif "x-amz-checksum-sha256" in signed or auth.checksum_mode == "sha256":
-            headers["x-amz-sdk-checksum-algorithm"] = "SHA256"
-            headers["x-amz-checksum-sha256"] = sha256_b64
-    return headers
-
-
-def _verify_remote_object(
-    auth_obj: AuthorizedObject,
-    size_bytes: int,
-    expected_sha256_b64: str,
-    put_headers: dict[str, str],
-    *,
-    connect_timeout_s: float,
-    read_timeout_s: float,
-    allow_insecure_loopback_for_tests: bool = False,
-) -> tuple[str, str | None, str | None]:
-    """Return (verification_status, remote_checksum_sha256, etag)."""
-    etag_raw = put_headers.get("etag")
-    etag = etag_raw.strip('"') if etag_raw else None
-    remote_sha = put_headers.get("x-amz-checksum-sha256")
-    if remote_sha is not None:
-        if remote_sha.strip() == expected_sha256_b64:
-            return "verified_put_response_sha256", remote_sha.strip(), etag
-        raise UploadIntegrityError(
-            f"Remote S3 PUT response SHA-256 mismatch for {auth_obj.name}: "
-            f"expected {expected_sha256_b64}, got {remote_sha.strip()}"
-        )
-
-    if auth_obj.head_url:
-        hres = _head_object(
-            auth_obj.head_url,
-            connect_timeout_s=connect_timeout_s,
-            read_timeout_s=read_timeout_s,
-            allow_insecure_loopback_for_tests=allow_insecure_loopback_for_tests,
-        )
-        if 200 <= hres["status"] < 300:
-            hh = hres["headers"]
-            head_etag = hh.get("etag", etag_raw or "").strip('"') or etag
-            cl = hh.get("content-length")
-            if cl is not None:
-                try:
-                    if int(cl) != size_bytes:
-                        raise UploadIntegrityError(
-                            f"Remote HEAD Content-Length mismatch for {auth_obj.name}: expected {size_bytes}, got {cl}"
-                        )
-                except ValueError:
-                    pass
-            h_sha = hh.get("x-amz-checksum-sha256")
-            if h_sha is not None:
-                if h_sha.strip() == expected_sha256_b64:
-                    return "verified_head_sha256", h_sha.strip(), head_etag
-                raise UploadIntegrityError(
-                    f"Remote HEAD SHA-256 mismatch for {auth_obj.name}: expected {expected_sha256_b64}, got {h_sha.strip()}"
-                )
-            return "acknowledged_unverified", None, head_etag
-
-    return "acknowledged_unverified", None, etag
-
-
 def _build_receipt(ustate: UploadState) -> UploadReceipt:
     return UploadReceipt(
         generated_at=now_iso(),
@@ -510,6 +245,10 @@ def _build_receipt(ustate: UploadState) -> UploadReceipt:
         last_error=ustate.last_error,
         local_evidence_preserved=True,
         inspection_status_independent=True,
+        installation_id=ustate.installation_id,
+        session_id=ustate.session_id,
+        delivery_mode=ustate.delivery_mode,
+        server_receipt=dict(ustate.server_receipt or {}),
         objects={k: v.to_dict() for k, v in ustate.objects.items()},
     )
 
@@ -525,25 +264,137 @@ def _persist_state_and_receipt(run_dir: Path, ustate: UploadState) -> tuple[Path
     return spath, rpath, receipt
 
 
-def upload_run_evidence(
+def _compute_file_parts(fpath: Path, part_size_bytes: int) -> tuple[list[dict[str, Any]], str]:
+    """Slice file into part digests for S3 multipart SHA-256 composite verification."""
+    import hashlib
+
+    parts: list[dict[str, Any]] = []
+    raw_digests: list[bytes] = []
+    offset = 0
+    part_num = 1
+    with open(fpath, "rb") as fh:
+        while True:
+            chunk = fh.read(part_size_bytes)
+            if not chunk:
+                break
+            digest = hashlib.sha256(chunk).digest()
+            raw_digests.append(digest)
+            parts.append({
+                "part_number": part_num,
+                "offset": offset,
+                "size_bytes": len(chunk),
+                "sha256_base64": base64.b64encode(digest).decode("ascii"),
+            })
+            offset += len(chunk)
+            part_num += 1
+    from app.delivery.signing import compute_multipart_composite_sha256
+    return parts, compute_multipart_composite_sha256(raw_digests)
+
+
+def _write_enrolled_upload_manifest(
+    run_dir: Path,
+    state: RunState,
+    *,
+    project_id: str,
+    installation_id: str,
+    key_prefix: str,
+    artifacts_meta: dict[str, dict[str, Any]],
+) -> Path:
+    results_data = read_json(run_dir / "results.json", {}) or {}
+    env_data = read_json(run_dir / "environment.json", {}) or {}
+    inv_data = read_json(run_dir / "inventory.json", {}) or {}
+    qual_scope = results_data.get("qualification_scope")
+    if not qual_scope:
+        prof_path = run_dir / "profile.yaml"
+        prof_data: dict[str, Any] = {}
+        if prof_path.is_file():
+            try:
+                from app.profiles import load_profile
+                prof_data, _, _ = load_profile(prof_path)
+            except Exception:
+                prof_data = {}
+        else:
+            prof_data = {"name": state.profile_name}
+        qual_scope, _ = determine_qualification_scope(state, prof_data, inventory=inv_data, env_dict=env_data)
+
+    mpath = upload_manifest_path(run_dir)
+    artifacts_dict: dict[str, Any] = {}
+    for name, meta in sorted(artifacts_meta.items()):
+        entry: dict[str, Any] = {
+            "key": f"{key_prefix}{name}",
+            "size_bytes": meta["size_bytes"],
+            "sha256_hex": meta["sha256_hex"],
+            "sha256_base64": meta["sha256_base64"],
+            "multipart": bool(meta.get("multipart")),
+        }
+        if meta.get("composite_checksum_sha256"):
+            entry["composite_checksum_sha256"] = meta["composite_checksum_sha256"]
+            entry["part_count"] = len(meta.get("parts") or [])
+        artifacts_dict[name] = entry
+
+    existing = read_json(mpath)
+    if (
+        isinstance(existing, dict)
+        and existing.get("project_id") == project_id
+        and existing.get("installation_id") == installation_id
+        and existing.get("service_tag") == state.service_tag
+        and existing.get("run_id") == state.run_id
+        and existing.get("key_prefix") == key_prefix
+        and existing.get("inspection_status") == state.status
+        and existing.get("artifacts") == artifacts_dict
+    ):
+        return mpath
+
+    payload = {
+        "schema_version": "2.0",
+        "generated_at": now_iso(),
+        "toolkit_version": __version__,
+        "installation_id": installation_id,
+        "installation_identity": dict(state.installation_identity or {}),
+        "project_id": project_id,
+        "service_tag": state.service_tag,
+        "system_uuid": state.system_uuid,
+        "hardware_fingerprint": state.hardware_fingerprint,
+        "run_id": state.run_id,
+        "profile_name": state.profile_name,
+        "inspection_status": state.status,
+        "qualification_scope": qual_scope,
+        "global_safety_abort": state.global_safety_abort,
+        "global_safety_reason": redact(state.global_safety_reason),
+        "key_prefix": key_prefix,
+        "artifacts": artifacts_dict,
+        "note": "Delivery manifest only; hardware inspection & acceptance remain governed by results.json.",
+    }
+    write_json(mpath, payload)
+    return mpath
+
+
+def upload_run_via_enrollment(
     run_dir: Path,
     *,
-    auth_path: str | Path | None = None,
     project_id: str | None = None,
     force: bool = False,
     max_retries: int | None = None,
-    base_delay_s: float = 1.0,
-    max_delay_s: float = 30.0,
+    base_delay_s: float = 0.5,
+    max_delay_s: float = 15.0,
     connect_timeout_s: float | None = None,
     read_timeout_s: float | None = None,
     bandwidth_limit_kbps: int | None = None,
+    multipart_threshold_bytes: int | None = None,
+    multipart_part_size_bytes: int | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     sleep_fn: Callable[[float], Any] = time.sleep,
     is_post_run_hook: bool = False,
     check_permissions: bool = True,
     allow_insecure_loopback_for_tests: bool = False,
 ) -> dict[str, Any]:
-    """Finalized evidence -> presigned S3 upload -> receipt + persistent state (never deletes local evidence)."""
+    """Sealed evidence -> signed session request -> single/multipart S3 upload -> server HeadObject receipt."""
+    import json as _json
+    from app.delivery.auth import build_object_prefix, validate_project_id
+    from app.delivery.enrollment import load_installation_identity
+    from app.delivery.http_client import request_json, stream_put_file
+    from app.delivery.signing import load_private_key, sign_request
+
     run_dir = Path(run_dir).resolve()
     raw_state = read_json(run_dir / "run-state.json")
     if not raw_state:
@@ -556,20 +407,16 @@ def upload_run_evidence(
     try:
         settings = config.get_delivery_settings()
         prior_raw = read_upload_state(run_dir)
-        eff_auth = str(
-            auth_path
-            or (state.run_config or {}).get("upload_auth_path")
-            or (prior_raw or {}).get("auth_path")
-            or settings.get("upload_auth_path")
-            or ""
-        ).strip()
-        eff_project = (
+        ident = load_installation_identity()
+        eff_project = str(
             project_id
             or (state.run_config or {}).get("project_id")
             or (prior_raw or {}).get("project_id")
             or settings.get("project_id")
+            or ((ident.get("allowed_projects") or [""])[0] if ident and len(ident.get("allowed_projects") or []) == 1 else "")
             or ""
-        ).strip() or None
+        ).strip()
+
         eff_retries = settings["max_retries"] if max_retries is None else max(0, int(max_retries))
         eff_conn_to = float(settings["connect_timeout_s"] if connect_timeout_s is None else connect_timeout_s)
         eff_read_to = float(settings["read_timeout_s"] if read_timeout_s is None else read_timeout_s)
@@ -578,25 +425,37 @@ def upload_run_evidence(
             if bandwidth_limit_kbps is not None
             else ((state.run_config or {}).get("upload_bandwidth_kbps") or settings.get("bandwidth_limit_kbps"))
         )
+        eff_mp_thresh = int(
+            multipart_threshold_bytes
+            if multipart_threshold_bytes is not None
+            else int(settings.get("multipart_threshold_mb", 64)) * 1024 * 1024
+        )
+        eff_mp_part = int(
+            multipart_part_size_bytes
+            if multipart_part_size_bytes is not None
+            else int(settings.get("multipart_part_size_mb", 16)) * 1024 * 1024
+        )
 
         ustate = UploadState.from_dict(prior_raw) if prior_raw else UploadState(
-            project_id=eff_project or "",
+            project_id=eff_project,
             service_tag=state.service_tag,
             run_id=state.run_id,
             destination="local_and_s3",
+            delivery_mode="enrolled",
             created_at=now_iso(),
         )
+        ustate.project_id = eff_project
         ustate.service_tag = state.service_tag
         ustate.run_id = state.run_id
         ustate.destination = "local_and_s3"
-        ustate.auth_path = eff_auth
+        ustate.delivery_mode = "enrolled"
         if not ustate.created_at:
             ustate.created_at = now_iso()
 
-        if not eff_auth:
+        if not ident:
             ustate.status = UploadStatus.AUTH_REQUIRED.value
-            ustate.last_error = "Upload authorization file is missing or not configured."
-            ustate.error_category = "auth_missing"
+            ustate.error_category = "not_enrolled"
+            ustate.last_error = "Workstation is not enrolled for automatic S3 delivery."
             ustate.retryable = False
             spath, rpath, receipt = _persist_state_and_receipt(run_dir, ustate)
             return {
@@ -610,32 +469,19 @@ def upload_run_evidence(
                 "receipt": receipt.to_dict(),
             }
 
-        val = load_and_validate_upload_auth(
-            eff_auth,
-            expected_project_id=eff_project,
-            expected_service_tag=state.service_tag,
-            expected_run_id=state.run_id,
-            check_permissions=check_permissions,
-            allow_insecure_loopback_for_tests=allow_insecure_loopback_for_tests,
-        )
-        if not val.valid or val.config is None:
-            if val.expired:
-                ustate.status = UploadStatus.AUTH_EXPIRED.value
-                ustate.error_category = "auth_expired"
-            elif val.auth_missing or val.permission_error:
-                ustate.status = UploadStatus.AUTH_REQUIRED.value
-                ustate.error_category = "auth_missing" if val.auth_missing else "permission_error"
-            else:
-                ustate.status = UploadStatus.UPLOAD_FAILED.value
-                ustate.error_category = "invalid_config"
-            ustate.last_error = redact("; ".join(val.errors))
+        inst_id = str(ident["installation_id"])
+        key_id = str(ident["key_id"])
+        api_base = str(ident.get("api_base_url") or settings.get("api_base_url") or "").strip().rstrip("/")
+        ca_bundle = str(ident.get("ca_bundle") or settings.get("ca_bundle") or "").strip() or None
+        ustate.installation_id = inst_id
+
+        try:
+            priv_key = load_private_key(config.workstation_key_file(), check_permissions=check_permissions)
+        except Exception as exc:
+            ustate.status = UploadStatus.AUTH_REQUIRED.value
+            ustate.error_category = "key_error"
+            ustate.last_error = redact(str(exc))
             ustate.retryable = False
-            if val.config:
-                ustate.project_id = val.config.project_id
-                ustate.bucket = val.config.bucket
-                ustate.region = val.config.region
-                ustate.key_prefix = val.config.key_prefix
-                ustate.auth_expires_at = val.effective_expires_at
             spath, rpath, receipt = _persist_state_and_receipt(run_dir, ustate)
             return {
                 "ok": False,
@@ -648,17 +494,44 @@ def upload_run_evidence(
                 "receipt": receipt.to_dict(),
             }
 
-        auth = val.config
-        if ustate.key_prefix and ustate.key_prefix != auth.key_prefix and ustate.attempt_count > 0:
-            raise UploadConfigError(
-                f"Existing upload state prefix '{ustate.key_prefix}' disagrees with authorization prefix '{auth.key_prefix}'."
-            )
+        if not eff_project:
+            ustate.status = UploadStatus.UPLOAD_FAILED.value
+            ustate.error_category = "invalid_config"
+            ustate.last_error = "project_id is required for automatic S3 delivery."
+            ustate.retryable = False
+            spath, rpath, receipt = _persist_state_and_receipt(run_dir, ustate)
+            return {
+                "ok": False,
+                "status": ustate.status,
+                "status_label": UPLOAD_STATUS_LABELS[ustate.status],
+                "error": ustate.last_error,
+                "state_path": str(spath),
+                "receipt_path": str(rpath),
+                "state": ustate.to_dict(),
+                "receipt": receipt.to_dict(),
+            }
 
-        ustate.project_id = auth.project_id
-        ustate.bucket = auth.bucket
-        ustate.region = auth.region
-        ustate.key_prefix = auth.key_prefix
-        ustate.auth_expires_at = val.effective_expires_at
+        try:
+            validate_project_id(eff_project)
+            key_prefix = build_object_prefix(eff_project, state.service_tag, state.run_id)
+        except Exception as exc:
+            ustate.status = UploadStatus.UPLOAD_FAILED.value
+            ustate.error_category = "invalid_config"
+            ustate.last_error = redact(str(exc))
+            ustate.retryable = False
+            spath, rpath, receipt = _persist_state_and_receipt(run_dir, ustate)
+            return {
+                "ok": False,
+                "status": ustate.status,
+                "status_label": UPLOAD_STATUS_LABELS[ustate.status],
+                "error": ustate.last_error,
+                "state_path": str(spath),
+                "receipt_path": str(rpath),
+                "state": ustate.to_dict(),
+                "receipt": receipt.to_dict(),
+            }
+
+        ustate.key_prefix = key_prefix
         ustate.started_at = now_iso()
         ustate.completed_at = None
         ustate.attempt_count += 1
@@ -669,10 +542,10 @@ def upload_run_evidence(
         try:
             artifact_paths, zip_path = _artifact_paths_for_run(run_dir, state)
         except Exception as exc:
-            cat, retryable, msg = _classify_failure(exc=exc)
+            cat, _, msg = _classify_failure(exc=exc)
             ustate.status = UploadStatus.UPLOAD_FAILED.value
-            ustate.last_error = msg
             ustate.error_category = cat if isinstance(exc, UploadIntegrityError) else "prepare_failed"
+            ustate.last_error = msg
             ustate.retryable = False
             spath, rpath, receipt = _persist_state_and_receipt(run_dir, ustate)
             return {
@@ -686,251 +559,495 @@ def upload_run_evidence(
                 "receipt": receipt.to_dict(),
             }
 
-        # Prepare metadata & hashes for non-manifest authorized objects first.
-        non_manifest_names = [n for n in auth.objects if n != "upload-manifest.json"]
         obj_meta: dict[str, dict[str, Any]] = {}
-        for name in non_manifest_names:
-            fpath = artifact_paths.get(name)
-            if fpath is None or not fpath.is_file():
-                ustate.status = UploadStatus.UPLOAD_FAILED.value
-                ustate.last_error = f"Authorized evidence file '{name}' does not exist in {run_dir}."
-                ustate.error_category = "missing_artifact"
-                spath, rpath, receipt = _persist_state_and_receipt(run_dir, ustate)
-                return {
-                    "ok": False,
-                    "status": ustate.status,
-                    "status_label": UPLOAD_STATUS_LABELS[ustate.status],
-                    "error": ustate.last_error,
-                    "state_path": str(spath),
-                    "receipt_path": str(rpath),
-                    "state": ustate.to_dict(),
-                    "receipt": receipt.to_dict(),
-                }
+        for name, fpath in artifact_paths.items():
             h_hex, h_b64, sz = sha256_file_hex_and_b64(fpath)
-            obj_meta[name] = {"path": fpath, "sha256_hex": h_hex, "sha256_base64": h_b64, "size_bytes": sz}
-
-        # Generate upload-manifest.json last so its checksums describe the exact payload.
-        if "upload-manifest.json" in auth.objects:
-            mpath = _write_upload_manifest(run_dir, state, auth, obj_meta)
-            mh_hex, mh_b64, msz = sha256_file_hex_and_b64(mpath)
-            obj_meta["upload-manifest.json"] = {
-                "path": mpath,
-                "sha256_hex": mh_hex,
-                "sha256_base64": mh_b64,
-                "size_bytes": msz,
+            meta: dict[str, Any] = {
+                "path": fpath,
+                "sha256_hex": h_hex,
+                "sha256_base64": h_b64,
+                "size_bytes": sz,
+                "content_type": EVIDENCE_CONTENT_TYPES.get(name, "application/octet-stream"),
+                "multipart": False,
             }
+            if sz > eff_mp_thresh:
+                parts, comp_b64 = _compute_file_parts(fpath, eff_mp_part)
+                if len(parts) > 1:
+                    meta["multipart"] = True
+                    meta["part_size_bytes"] = eff_mp_part
+                    meta["parts"] = parts
+                    meta["composite_checksum_sha256"] = comp_b64
+            obj_meta[name] = meta
 
-        ordered_names = non_manifest_names + (["upload-manifest.json"] if "upload-manifest.json" in auth.objects else [])
+        mpath = _write_enrolled_upload_manifest(
+            run_dir,
+            state,
+            project_id=eff_project,
+            installation_id=inst_id,
+            key_prefix=key_prefix,
+            artifacts_meta=obj_meta,
+        )
+        mh_hex, mh_b64, msz = sha256_file_hex_and_b64(mpath)
+        obj_meta["upload-manifest.json"] = {
+            "path": mpath,
+            "sha256_hex": mh_hex,
+            "sha256_base64": mh_b64,
+            "size_bytes": msz,
+            "content_type": EVIDENCE_CONTENT_TYPES.get("upload-manifest.json", "application/json"),
+            "multipart": False,
+        }
+
+        ordered_names = [n for n in obj_meta if n != "upload-manifest.json"] + ["upload-manifest.json"]
         total_bytes = sum(int(obj_meta[n]["size_bytes"]) for n in ordered_names)
         ustate.total_bytes = total_bytes
 
-        # Pre-populate object states while keeping prior uploaded status when hash matches.
         for name in ordered_names:
-            auth_obj = auth.objects[name]
             meta = obj_meta[name]
+            expected_key = f"{key_prefix}{name}"
             prev_obj = ustate.objects.get(name)
             if (
                 not force
                 and prev_obj is not None
-                and prev_obj.key == auth_obj.key
+                and prev_obj.key == expected_key
                 and prev_obj.sha256_hex == meta["sha256_hex"]
-                and prev_obj.status in (UploadStatus.UPLOADED_VERIFIED.value, UploadStatus.UPLOADED_UNVERIFIED.value)
+                and prev_obj.status == UploadStatus.UPLOADED_VERIFIED.value
             ):
                 continue
+            keep_parts = (
+                dict(prev_obj.completed_parts)
+                if (
+                    not force
+                    and prev_obj is not None
+                    and prev_obj.key == expected_key
+                    and prev_obj.sha256_hex == meta["sha256_hex"]
+                    and prev_obj.multipart == bool(meta.get("multipart"))
+                )
+                else {}
+            )
             ustate.objects[name] = ObjectUploadState(
                 name=name,
-                key=auth_obj.key,
+                key=expected_key,
                 size_bytes=meta["size_bytes"],
                 sha256_hex=meta["sha256_hex"],
                 sha256_base64=meta["sha256_base64"],
                 status=UploadStatus.PENDING_UPLOAD.value,
                 attempts=prev_obj.attempts if prev_obj else 0,
+                multipart=bool(meta.get("multipart")),
+                upload_id=prev_obj.upload_id if (prev_obj and not force) else None,
+                part_size_bytes=meta.get("part_size_bytes"),
+                part_count=len(meta.get("parts") or []) if meta.get("multipart") else 1,
+                completed_parts=keep_parts,
+                composite_checksum_sha256=meta.get("composite_checksum_sha256"),
             )
 
         def _recalc_transferred(active_name: str | None = None, active_sent: int = 0) -> int:
-            done_bytes = sum(
-                ustate.objects[n].size_bytes
-                for n in ordered_names
-                if ustate.objects[n].status in (UploadStatus.UPLOADED_VERIFIED.value, UploadStatus.UPLOADED_UNVERIFIED.value)
-            )
+            done_bytes = 0
+            for n in ordered_names:
+                ost = ustate.objects[n]
+                if ost.status == UploadStatus.UPLOADED_VERIFIED.value:
+                    done_bytes += ost.size_bytes
+                elif ost.multipart and ost.completed_parts:
+                    done_bytes += sum(int(p.get("size_bytes") or 0) for p in ost.completed_parts.values())
             return min(total_bytes, done_bytes + max(0, active_sent))
+
+        def _signed_api(method: str, path_q: str, payload_obj: Any) -> dict[str, Any]:
+            body_bytes = _json.dumps(payload_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            hdrs = sign_request(
+                priv_key,
+                installation_id=inst_id,
+                key_id=key_id,
+                method=method,
+                path_and_query=path_q,
+                body=body_bytes,
+            )
+            hdrs["Content-Type"] = "application/json"
+            return request_json(
+                method,
+                f"{api_base}{path_q}",
+                headers=hdrs,
+                body_bytes=body_bytes,
+                connect_timeout_s=eff_conn_to,
+                read_timeout_s=eff_read_to,
+                ca_bundle=ca_bundle,
+                allow_insecure_loopback_for_tests=allow_insecure_loopback_for_tests,
+            )
+
+        session_req_objects = []
+        for name in ordered_names:
+            meta = obj_meta[name]
+            item: dict[str, Any] = {
+                "name": name,
+                "size_bytes": meta["size_bytes"],
+                "sha256_hex": meta["sha256_hex"],
+                "sha256_base64": meta["sha256_base64"],
+                "content_type": meta["content_type"],
+                "multipart": bool(meta.get("multipart")),
+            }
+            if meta.get("multipart"):
+                item["part_size_bytes"] = meta["part_size_bytes"]
+                item["composite_checksum_sha256"] = meta["composite_checksum_sha256"]
+                item["parts"] = [
+                    {
+                        "part_number": p["part_number"],
+                        "size_bytes": p["size_bytes"],
+                        "sha256_base64": p["sha256_base64"],
+                    }
+                    for p in meta["parts"]
+                ]
+            session_req_objects.append(item)
+
+        session_req_payload = {
+            "project_id": eff_project,
+            "service_tag": state.service_tag,
+            "run_id": state.run_id,
+            "hardware_fingerprint": state.hardware_fingerprint,
+            "objects": session_req_objects,
+        }
+
+        def _obtain_session() -> tuple[dict[str, Any] | None, str | None, str | None, bool]:
+            try:
+                sresp = _signed_api("POST", "/v1/uploads/sessions", session_req_payload)
+            except Exception as exc:
+                cat, retryable, msg = _classify_failure(exc=exc)
+                return None, cat, msg, retryable
+
+            status_code = sresp["status"]
+            j = sresp.get("json") if isinstance(sresp.get("json"), dict) else {}
+            err_msg = redact(str(j.get("error") or j.get("message") or f"HTTP {status_code}"))
+            if status_code in (200, 201):
+                for _on, _ov in (j.get("objects") or {}).items():
+                    if isinstance(_ov, dict):
+                        for _u in (_ov.get("put_url"),):
+                            if _u:
+                                register_secret(_u)
+                        for _pv in _ov.get("part_urls") or []:
+                            if isinstance(_pv, dict) and _pv.get("put_url"):
+                                register_secret(_pv["put_url"])
+                return j, None, None, False
+            if status_code == 409:
+                return None, "conflict", err_msg, False
+            if status_code in (401, 403):
+                return None, "unauthorized", err_msg, False
+            if status_code >= 500 or status_code == 429:
+                return None, "transient", err_msg, True
+            return None, "invalid_config", err_msg, False
 
         ustate.status = UploadStatus.UPLOADING.value
         ustate.transferred_bytes = _recalc_transferred()
         _persist_state_and_receipt(run_dir, ustate)
 
+        session_data: dict[str, Any] | None = None
+        last_cat, last_err, last_retryable = "", "", False
+        for s_try in range(1, eff_retries + 2):
+            session_data, last_cat, last_err, last_retryable = _obtain_session()
+            if session_data is not None or not last_retryable or s_try > eff_retries:
+                break
+            sleep_fn(min(max_delay_s, base_delay_s * (2 ** (s_try - 1))))
+
+        if session_data is None:
+            ustate.status = UploadStatus.AUTH_REQUIRED.value if last_cat == "unauthorized" else UploadStatus.UPLOAD_FAILED.value
+            ustate.error_category = last_cat or "session_failed"
+            ustate.last_error = redact(last_err or "Failed to obtain upload session.")
+            ustate.retryable = last_retryable
+            spath, rpath, receipt = _persist_state_and_receipt(run_dir, ustate)
+            return {
+                "ok": False,
+                "status": ustate.status,
+                "status_label": UPLOAD_STATUS_LABELS[ustate.status],
+                "error": ustate.last_error,
+                "zip_path": str(zip_path),
+                "state_path": str(spath),
+                "receipt_path": str(rpath),
+                "state": ustate.to_dict(),
+                "receipt": receipt.to_dict(),
+            }
+
+        ustate.session_id = str(session_data.get("session_id") or "")
+        ustate.bucket = str(session_data.get("bucket") or "")
+        ustate.region = str(session_data.get("region") or "")
+        ustate.auth_expires_at = session_data.get("expires_at")
+
+        # Execute uploads (with bounded session refresh if a presigned URL expires mid-flight).
+        max_refreshes = 2
+        refreshes_used = 0
+        upload_aborted = False
+
         for name in ordered_names:
-            auth_obj = auth.objects[name]
+            if upload_aborted:
+                break
             ost = ustate.objects[name]
-            if (
-                not force
-                and ost.status in (UploadStatus.UPLOADED_VERIFIED.value, UploadStatus.UPLOADED_UNVERIFIED.value)
-            ):
+            meta = obj_meta[name]
+            fpath = meta["path"]
+
+            if ost.status == UploadStatus.UPLOADED_VERIFIED.value and not force:
                 continue
 
-            if auth_obj.expected_sha256_base64 and auth_obj.expected_sha256_base64 != ost.sha256_base64:
-                ost.status = UploadStatus.UPLOAD_FAILED.value
-                ost.error_category = "checksum_mismatch"
-                ost.last_error = (
-                    f"Local file SHA-256 ({ost.sha256_base64}) does not match expected_sha256_base64 "
-                    f"({auth_obj.expected_sha256_base64}) in upload authorization."
-                )
-                ustate.status = UploadStatus.UPLOAD_FAILED.value
-                ustate.error_category = "checksum_mismatch"
-                ustate.last_error = ost.last_error
-                ustate.retryable = False
-                break
+            obj_finished = False
+            obj_err_cat = ""
+            obj_err_msg = ""
+            obj_retryable = False
 
-            fpath = obj_meta[name]["path"]
-            obj_done = False
-            last_cat = ""
-            last_err = ""
-            last_retryable = False
+            attempt = 0
+            while attempt <= eff_retries:
+                attempt += 1
+                obj_sess = (session_data.get("objects") or {}).get(name) or {}
+                if not obj_sess:
+                    obj_err_cat, obj_retryable, obj_err_msg = "invalid_config", False, f"Server session omitted object '{name}'."
+                    break
 
-            for attempt in range(1, eff_retries + 2):
-                # Enforce bounded pre-attempt expiry check.
-                now_utc = _dt.datetime.now(_dt.timezone.utc)
-                url_exp = parse_presigned_expiry(auth_obj.put_url)
-                cfg_exp = parse_iso(auth_obj.expires_at or auth.expires_at)
-                if cfg_exp and cfg_exp.tzinfo is None:
-                    cfg_exp = cfg_exp.replace(tzinfo=_dt.timezone.utc)
-                if (url_exp and now_utc >= url_exp) or (cfg_exp and now_utc >= cfg_exp):
-                    last_cat, last_retryable, last_err = (
-                        "auth_expired",
-                        False,
-                        f"Presigned upload authorization expired before uploading {name}.",
-                    )
+                if obj_sess.get("already_verified"):
+                    ost.status = UploadStatus.UPLOADED_VERIFIED.value
+                    ost.remote_verification_status = "verified_existing"
+                    ost.uploaded_at = now_iso()
+                    obj_finished = True
                     break
 
                 ost.attempts += 1
                 ost.status = UploadStatus.UPLOADING.value
+
                 try:
-                    put_headers = _build_put_headers(auth, auth_obj, ost.sha256_base64)
+                    if not meta.get("multipart"):
+                        put_url = str(obj_sess.get("put_url") or "")
+                        url_exp = parse_presigned_expiry(put_url)
+                        if url_exp and _dt.datetime.now(_dt.timezone.utc) >= url_exp:
+                            raise UploadAuthExpiredError(f"Presigned URL expired before uploading {name}.")
+                        headers = dict(obj_sess.get("required_headers") or {})
+                        headers.setdefault("Content-Type", meta["content_type"])
+                        headers["If-None-Match"] = "*"
+                        headers["x-amz-sdk-checksum-algorithm"] = "SHA256"
+                        headers["x-amz-checksum-sha256"] = ost.sha256_base64
 
-                    def _on_chunk(sent: int) -> None:
-                        cur_total = _recalc_transferred(name, sent)
-                        ustate.transferred_bytes = cur_total
-                        if progress_cb:
-                            progress_cb({
-                                "object": name,
-                                "object_sent": sent,
-                                "object_size": ost.size_bytes,
-                                "transferred_bytes": cur_total,
-                                "total_bytes": total_bytes,
-                                "attempt": attempt,
-                            })
+                        def _on_single(sent: int) -> None:
+                            ustate.transferred_bytes = _recalc_transferred(name, sent)
+                            if progress_cb:
+                                progress_cb({
+                                    "object": name,
+                                    "object_sent": sent,
+                                    "object_size": ost.size_bytes,
+                                    "transferred_bytes": ustate.transferred_bytes,
+                                    "total_bytes": total_bytes,
+                                })
 
-                    resp = _put_object_stream(
-                        auth_obj.put_url,
-                        fpath,
-                        put_headers,
-                        ost.size_bytes,
-                        connect_timeout_s=eff_conn_to,
-                        read_timeout_s=eff_read_to,
-                        bandwidth_limit_kbps=eff_bw,
-                        progress_cb=_on_chunk,
-                        allow_insecure_loopback_for_tests=allow_insecure_loopback_for_tests,
-                    )
-                    ost.http_status = int(resp["status"])
-                    if 200 <= resp["status"] < 300:
-                        ver_status, remote_sha, etag = _verify_remote_object(
-                            auth_obj,
-                            ost.size_bytes,
-                            ost.sha256_base64,
-                            resp["headers"],
+                        resp = stream_put_file(
+                            put_url,
+                            fpath,
+                            headers=headers,
+                            size_bytes=ost.size_bytes,
                             connect_timeout_s=eff_conn_to,
                             read_timeout_s=eff_read_to,
+                            bandwidth_limit_kbps=eff_bw,
+                            progress_cb=_on_single,
+                            ca_bundle=ca_bundle,
                             allow_insecure_loopback_for_tests=allow_insecure_loopback_for_tests,
                         )
-                        ost.etag = etag
-                        ost.version_id = resp["headers"].get("x-amz-version-id")
-                        ost.remote_checksum_sha256 = remote_sha
-                        ost.remote_verification_status = ver_status
-                        ost.uploaded_at = now_iso()
-                        ost.last_error = None
-                        ost.error_category = None
-                        ost.status = (
-                            UploadStatus.UPLOADED_VERIFIED.value
-                            if ver_status.startswith("verified_")
-                            else UploadStatus.UPLOADED_UNVERIFIED.value
-                        )
-                        obj_done = True
+                        ost.http_status = int(resp["status"])
+                        if 200 <= resp["status"] < 300:
+                            ost.etag = (resp["headers"].get("etag") or "").strip('"') or None
+                            ost.version_id = resp["headers"].get("x-amz-version-id")
+                            ost.uploaded_at = now_iso()
+                            ost.last_error = None
+                            ost.error_category = None
+                            ost.status = UploadStatus.UPLOADED_UNVERIFIED.value
+                            obj_finished = True
+                            break
+                        s3_code, s3_msg = _parse_s3_error_xml(resp.get("body") or b"")
+                        if resp["status"] == 412 or "preconditionfailed" in s3_code.lower():
+                            obj_err_cat, obj_retryable, obj_err_msg = (
+                                "conflict",
+                                False,
+                                f"Remote object {ost.key} already exists (If-None-Match: * blocked overwrite).",
+                            )
+                            break
+                        cat, retr, msg = _classify_failure(http_status=resp["status"], s3_code=s3_code, s3_message=s3_msg)
+                        if cat == "auth_expired" and refreshes_used < max_refreshes:
+                            raise UploadAuthExpiredError(msg)
+                        obj_err_cat, obj_retryable, obj_err_msg = cat, retr, msg
+                    else:
+                        srv_uid = str(obj_sess.get("upload_id") or "")
+                        if ost.upload_id != srv_uid:
+                            ost.completed_parts = {}
+                            ost.upload_id = srv_uid
+                        part_urls_map = {
+                            int(pu["part_number"]): pu
+                            for pu in (obj_sess.get("part_urls") or [])
+                        }
+                        all_parts_ok = True
+                        for part_spec in meta["parts"]:
+                            pno = int(part_spec["part_number"])
+                            p_key = str(pno)
+                            if p_key in ost.completed_parts and ost.completed_parts[p_key].get("etag"):
+                                continue
+                            pu = part_urls_map.get(pno)
+                            if not pu or not pu.get("put_url"):
+                                raise UploadConfigError(f"Server omitted presigned URL for {name} part {pno}.")
+                            put_url = str(pu["put_url"])
+                            url_exp = parse_presigned_expiry(put_url)
+                            if url_exp and _dt.datetime.now(_dt.timezone.utc) >= url_exp:
+                                raise UploadAuthExpiredError(f"Part {pno} URL expired for {name}.")
+                            p_headers = dict(pu.get("required_headers") or {})
+                            p_headers["x-amz-sdk-checksum-algorithm"] = "SHA256"
+                            p_headers["x-amz-checksum-sha256"] = part_spec["sha256_base64"]
+
+                            def _on_part(sent: int, _n: str = name) -> None:
+                                ustate.transferred_bytes = _recalc_transferred(_n, sent)
+                                if progress_cb:
+                                    progress_cb({
+                                        "object": _n,
+                                        "object_sent": sent,
+                                        "object_size": ost.size_bytes,
+                                        "transferred_bytes": ustate.transferred_bytes,
+                                        "total_bytes": total_bytes,
+                                    })
+
+                            presp = stream_put_file(
+                                put_url,
+                                fpath,
+                                headers=p_headers,
+                                size_bytes=int(part_spec["size_bytes"]),
+                                offset=int(part_spec["offset"]),
+                                length=int(part_spec["size_bytes"]),
+                                connect_timeout_s=eff_conn_to,
+                                read_timeout_s=eff_read_to,
+                                bandwidth_limit_kbps=eff_bw,
+                                progress_cb=_on_part,
+                                ca_bundle=ca_bundle,
+                                allow_insecure_loopback_for_tests=allow_insecure_loopback_for_tests,
+                            )
+                            ost.http_status = int(presp["status"])
+                            if 200 <= presp["status"] < 300:
+                                p_etag = (presp["headers"].get("etag") or "").strip('"')
+                                p_sha = presp["headers"].get("x-amz-checksum-sha256") or part_spec["sha256_base64"]
+                                ost.completed_parts[p_key] = {
+                                    "part_number": pno,
+                                    "etag": p_etag,
+                                    "checksum_sha256": p_sha,
+                                    "size_bytes": int(part_spec["size_bytes"]),
+                                }
+                                ustate.transferred_bytes = _recalc_transferred()
+                                _persist_state_and_receipt(run_dir, ustate)
+                                continue
+                            all_parts_ok = False
+                            s3_code, s3_msg = _parse_s3_error_xml(presp.get("body") or b"")
+                            cat, retr, msg = _classify_failure(http_status=presp["status"], s3_code=s3_code, s3_message=s3_msg)
+                            if cat == "auth_expired" and refreshes_used < max_refreshes:
+                                raise UploadAuthExpiredError(msg)
+                            obj_err_cat, obj_retryable, obj_err_msg = cat, retr, msg
+                            break
+
+                        if all_parts_ok:
+                            ost.uploaded_at = now_iso()
+                            ost.last_error = None
+                            ost.error_category = None
+                            ost.status = UploadStatus.UPLOADED_UNVERIFIED.value
+                            obj_finished = True
+                            break
+
+                except UploadAuthExpiredError as exc:
+                    if refreshes_used < max_refreshes:
+                        refreshes_used += 1
+                        new_sess, r_cat, r_err, r_retr = _obtain_session()
+                        if new_sess is not None:
+                            session_data = new_sess
+                            ustate.session_id = str(session_data.get("session_id") or ustate.session_id)
+                            ustate.auth_expires_at = session_data.get("expires_at")
+                            attempt -= 1  # refreshed session does not burn transport retry
+                            continue
+                        obj_err_cat, obj_retryable, obj_err_msg = (r_cat or "auth_expired"), r_retr, (r_err or str(exc))
                         break
-
-                    s3_code, s3_msg = _parse_s3_error_xml(resp.get("body") or b"")
-                    last_cat, last_retryable, last_err = _classify_failure(
-                        http_status=resp["status"],
-                        s3_code=s3_code,
-                        s3_message=s3_msg,
-                    )
-                except KeyboardInterrupt:
-                    ost.status = UploadStatus.UPLOAD_FAILED.value
-                    ost.error_category = "interrupted"
-                    ost.last_error = f"Upload interrupted by operator during {name}."
-                    ustate.status = UploadStatus.UPLOAD_FAILED.value
-                    ustate.error_category = "interrupted"
-                    ustate.last_error = ost.last_error
-                    ustate.interrupted = True
-                    ustate.retryable = True
-                    ustate.transferred_bytes = _recalc_transferred()
-                    _persist_state_and_receipt(run_dir, ustate)
-                    raise
-                except Exception as exc:
-                    last_cat, last_retryable, last_err = _classify_failure(exc=exc)
-
-                ost.last_error = redact(last_err)
-                ost.error_category = last_cat
-                if not last_retryable or attempt > eff_retries:
-                    ost.status = (
-                        UploadStatus.AUTH_EXPIRED.value
-                        if last_cat == "auth_expired"
-                        else UploadStatus.UPLOAD_FAILED.value
-                    )
+                    obj_err_cat, obj_retryable, obj_err_msg = "auth_expired", True, redact(str(exc))
                     break
+                except Exception as exc:
+                    obj_err_cat, obj_retryable, obj_err_msg = _classify_failure(exc=exc)
 
-                delay = min(max_delay_s, base_delay_s * (2 ** (attempt - 1)))
-                sleep_fn(delay)
+                if not obj_retryable or attempt > eff_retries:
+                    break
+                sleep_fn(min(max_delay_s, base_delay_s * (2 ** (attempt - 1))))
 
             ustate.transferred_bytes = _recalc_transferred()
             _persist_state_and_receipt(run_dir, ustate)
-            if not obj_done:
-                ustate.error_category = last_cat or "upload_failed"
-                ustate.last_error = redact(last_err or f"Failed uploading {name}")
-                ustate.retryable = last_retryable
-                ustate.status = (
-                    UploadStatus.AUTH_EXPIRED.value
-                    if last_cat == "auth_expired"
-                    else UploadStatus.UPLOAD_FAILED.value
-                )
-                break
+            if not obj_finished:
+                ost.last_error = redact(obj_err_msg)
+                ost.error_category = obj_err_cat
+                ost.status = UploadStatus.AUTH_EXPIRED.value if obj_err_cat == "auth_expired" else UploadStatus.UPLOAD_FAILED.value
+                ustate.error_category = obj_err_cat or "upload_failed"
+                ustate.last_error = redact(obj_err_msg or f"Failed uploading {name}")
+                ustate.retryable = obj_retryable
+                ustate.status = ost.status
+                upload_aborted = True
 
-        # Determine final state & verification summary across all authorized objects.
-        obj_statuses = [ustate.objects[n].status for n in ordered_names]
-        if all(s == UploadStatus.UPLOADED_VERIFIED.value for s in obj_statuses):
-            ustate.status = UploadStatus.UPLOADED_VERIFIED.value
-            ustate.remote_verification_status = "verified_sha256"
-            ustate.remote_verification_note = (
-                "All uploaded evidence objects verified against SHA-256 remote checksum headers."
-            )
-            ustate.completed_at = now_iso()
-            ustate.retryable = False
-        elif all(s in (UploadStatus.UPLOADED_VERIFIED.value, UploadStatus.UPLOADED_UNVERIFIED.value) for s in obj_statuses):
-            ustate.status = UploadStatus.UPLOADED_UNVERIFIED.value
-            ustate.remote_verification_status = "acknowledged_unverified"
-            ustate.remote_verification_note = (
-                "S3 acknowledged upload HTTP 200 OK, but at least one object lacked remote "
-                "x-amz-checksum-sha256 confirmation (ETag is never assumed to be MD5)."
-            )
-            ustate.completed_at = now_iso()
-            ustate.retryable = False
-        else:
-            ustate.remote_verification_status = "incomplete"
-            ustate.remote_verification_note = ustate.last_error or "Not all evidence objects were uploaded."
+        if not upload_aborted:
+            # Finalize & verify checksums server-side via /complete
+            completed_parts_payload = {
+                name: sorted(
+                    list(ost.completed_parts.values()),
+                    key=lambda p: int(p["part_number"]),
+                )
+                for name, ost in ustate.objects.items()
+                if ost.multipart and ost.completed_parts
+            }
+            comp_resp = None
+            comp_err = ""
+            comp_cat = ""
+            comp_retr = False
+            for c_try in range(1, eff_retries + 2):
+                try:
+                    comp_resp = _signed_api(
+                        "POST",
+                        f"/v1/uploads/sessions/{ustate.session_id}/complete",
+                        {"completed_parts": completed_parts_payload},
+                    )
+                    if comp_resp["status"] == 200 and isinstance(comp_resp.get("json"), dict):
+                        break
+                    j = comp_resp.get("json") if isinstance(comp_resp.get("json"), dict) else {}
+                    comp_err = redact(str(j.get("error") or j.get("message") or f"HTTP {comp_resp['status']}"))
+                    if comp_resp["status"] == 409:
+                        comp_cat, comp_retr = "conflict", False
+                        break
+                    if comp_resp["status"] == 422:
+                        comp_cat, comp_retr = "server_verification_failed", False
+                        break
+                    if comp_resp["status"] in (401, 403):
+                        comp_cat, comp_retr = "unauthorized", False
+                        break
+                    comp_cat, comp_retr = "transient", comp_resp["status"] >= 500
+                    comp_resp = None
+                except Exception as exc:
+                    comp_cat, comp_retr, comp_err = _classify_failure(exc=exc)
+                    comp_resp = None
+                if not comp_retr or c_try > eff_retries:
+                    break
+                sleep_fn(min(max_delay_s, base_delay_s * (2 ** (c_try - 1))))
+
+            if comp_resp and isinstance(comp_resp.get("json"), dict) and comp_resp["json"].get("verified") is True:
+                srv_rcpt = comp_resp["json"].get("receipt") or {}
+                srv_objs = srv_rcpt.get("objects") or {}
+                for name, ost in ustate.objects.items():
+                    so = srv_objs.get(name) or {}
+                    ost.etag = so.get("etag") or ost.etag
+                    ost.version_id = so.get("version_id") or ost.version_id
+                    ost.remote_checksum_sha256 = so.get("checksum_sha256") or ost.remote_checksum_sha256
+                    ost.remote_verification_status = so.get("verification_status") or "verified_server_head_sha256"
+                    ost.status = UploadStatus.UPLOADED_VERIFIED.value
+                ustate.server_receipt = srv_rcpt
+                ustate.status = UploadStatus.UPLOADED_VERIFIED.value
+                ustate.remote_verification_status = "verified_sha256"
+                ustate.remote_verification_note = (
+                    "All uploaded objects verified server-side via S3 HeadObject ChecksumMode=ENABLED."
+                )
+                ustate.completed_at = srv_rcpt.get("verified_at") or now_iso()
+                ustate.retryable = False
+            else:
+                ustate.status = UploadStatus.UPLOAD_FAILED.value
+                ustate.error_category = comp_cat or "server_verification_failed"
+                ustate.last_error = comp_err or "Server verification did not succeed."
+                ustate.remote_verification_status = "verification_failed"
+                ustate.remote_verification_note = ustate.last_error
+                ustate.retryable = comp_retr
 
         ustate.transferred_bytes = _recalc_transferred()
         spath, rpath, receipt = _persist_state_and_receipt(run_dir, ustate)
         return {
-            "ok": ustate.status in (UploadStatus.UPLOADED_VERIFIED.value, UploadStatus.UPLOADED_UNVERIFIED.value),
+            "ok": ustate.status == UploadStatus.UPLOADED_VERIFIED.value,
             "status": ustate.status,
             "status_label": UPLOAD_STATUS_LABELS.get(ustate.status, ustate.status),
             "error": ustate.last_error,
@@ -945,30 +1062,44 @@ def upload_run_evidence(
 
 
 def run_automatic_upload_if_configured(run_dir: Path, state: RunState) -> dict[str, Any] | None:
-    """Invoke finalized evidence upload strictly post-run if automatic upload is enabled."""
+    """Enqueue & invoke finalized evidence upload strictly post-run if configured."""
     rcfg = dict(state.run_config or {})
     settings = config.get_delivery_settings()
     dest = rcfg.get("evidence_destination") or settings.get("destination") or "local_only"
     auto = rcfg.get("auto_upload") if "auto_upload" in rcfg else settings.get("auto_upload", False)
-    if dest != "local_and_s3" or not auto:
+    if dest != "local_and_s3":
+        return None
+
+    from app.delivery.queue import enqueue_run, mark_queue_entry
+
+    eff_pid = rcfg.get("project_id") or settings.get("project_id")
+    enqueue_run(run_dir, project_id=eff_pid)
+    if not auto:
         return None
     try:
-        return upload_run_evidence(
+        res = upload_run_via_enrollment(
             run_dir,
-            auth_path=rcfg.get("upload_auth_path") or settings.get("upload_auth_path"),
-            project_id=rcfg.get("project_id") or settings.get("project_id"),
+            project_id=eff_pid,
             bandwidth_limit_kbps=rcfg.get("upload_bandwidth_kbps") or settings.get("bandwidth_limit_kbps"),
             is_post_run_hook=True,
+            allow_insecure_loopback_for_tests=bool(rcfg.get("allow_insecure_loopback_for_tests")),
         )
+        if res.get("ok") and res.get("status") == UploadStatus.UPLOADED_VERIFIED.value:
+            mark_queue_entry(state.run_id, status="completed", error="", increment_attempt=True)
+        else:
+            q_stat = "pending_retry" if (res.get("state") or {}).get("retryable", True) else "non_retryable"
+            mark_queue_entry(state.run_id, status=q_stat, error=str(res.get("error") or ""), increment_attempt=True)
+        return res
     except Exception as exc:
         err = redact(str(exc))
+        mark_queue_entry(state.run_id, status="pending_retry", error=err, increment_attempt=True)
         ustate = UploadState(
-            project_id=str(rcfg.get("project_id") or settings.get("project_id") or ""),
+            project_id=str(eff_pid or ""),
             service_tag=state.service_tag,
             run_id=state.run_id,
             destination="local_and_s3",
+            delivery_mode="enrolled",
             status=UploadStatus.UPLOAD_FAILED.value,
-            auth_path=str(rcfg.get("upload_auth_path") or settings.get("upload_auth_path") or ""),
             created_at=now_iso(),
             started_at=now_iso(),
             last_error=err,

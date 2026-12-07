@@ -735,10 +735,27 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
     with ThreadPoolExecutor(max_workers=min(4, max(1, len(non_lo)))) as pool:
         interfaces = list(pool.map(_inspect_iface, non_lo))
 
+    pci_by_bdf: dict[str, dict[str, Any]] = {}
+    for pd_item in pci_devs:
+        bdf = str(pd_item.get("bdf") or "").lower()
+        if bdf:
+            pci_by_bdf[bdf] = pd_item
+            if bdf.startswith("0000:"):
+                pci_by_bdf[bdf[5:]] = pd_item
+
     from app.safety.guards import detect_management_interfaces
     mgmt_ifaces = detect_management_interfaces({"network": {"interfaces": interfaces}})
     for iface in interfaces:
         iface["is_management"] = iface["ifname"] in mgmt_ifaces
+        pbdf = str(iface.get("pci_address") or "").lower()
+        pdev = pci_by_bdf.get(pbdf)
+        if pdev:
+            pname = str(pdev.get("name") or "")
+            iface.setdefault("pci_name", pname)
+            if pname and not iface.get("model"):
+                iface["model"] = pname
+            iface.setdefault("pcie_link_speed", pdev.get("cur_link_speed"))
+            iface.setdefault("pcie_link_width", pdev.get("cur_link_width"))
 
     network_info = {
         "interfaces": interfaces,
@@ -794,6 +811,7 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
 
     inv = {
         "discovered_at": now_iso(),
+        "live_discovered": True,
         "system_identity": sys_id,
         "cpu": cpu_info,
         "memory": memory_info,

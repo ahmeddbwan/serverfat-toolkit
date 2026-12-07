@@ -8,12 +8,13 @@ from pathlib import Path
 import pytest
 from textual.widgets import DataTable, Input, ListView, Select, Static
 
+from app.delivery.enrollment import enroll_installation
 from app.models import AcceptanceStatus, ExecutionStatus, RunState, TestResult
 from app.profiles import load_profile
 from app.reporting.generator import generate_reports
 from app.ui.app import NAV_ITEMS, ServerFATApp, UploadReceiptModal
 from app.util import write_json
-from tests.test_s3_upload import _MockS3Server, _write_server_auth
+from tests.test_automatic_s3_delivery import _InMemoryDDB, _RealisticS3AndBackendServer, serverfat_admin
 
 
 def _fast_inv(*a, **kw):
@@ -180,7 +181,7 @@ async def test_tui_reports_s3_delivery_upload_and_receipt_modal(tmp_path, monkey
     monkeypatch.setenv("SERVERFAT_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("SERVERFAT_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setattr("app.ui.app.discover_hardware", _fast_inv)
-    monkeypatch.setattr("app.ui.app.check_s3_endpoint_connectivity", lambda *a, **k: (True, "Mock TLS ok"))
+    monkeypatch.setattr("app.ui.app.check_control_plane_connectivity", lambda *a, **k: (True, "Mock TLS ok"))
 
     run_dir = tmp_path / "results" / "TUI001" / "TUI001_20261205_120000"
     (run_dir / "evidence" / "tests").mkdir(parents=True)
@@ -215,13 +216,22 @@ async def test_tui_reports_s3_delivery_upload_and_receipt_modal(tmp_path, monkey
     write_json(run_dir / "environment.json", env)
     generate_reports(run_dir, state=state, profile=prof, inventory=inv, env_dict=env)
 
-    with _MockS3Server() as srv:
-        auth_p = _write_server_auth(
-            tmp_path / "tui-auth.json",
-            srv,
-            project_id="dell-r760-batch1",
-            service_tag="TUI001",
-            run_id="TUI001_20261205_120000",
+    ddb = _InMemoryDDB()
+    srv = _RealisticS3AndBackendServer(ddb)
+    try:
+        minted = serverfat_admin.cmd_mint_token(
+            ddb,
+            table_prefix="serverfat-staging",
+            projects=["dell-r760-batch1"],
+            service_tags=["TUI001"],
+            label="tui-bench",
+        )
+        enroll_installation(
+            srv.base_url,
+            minted["enrollment_token"],
+            label="tui-bench",
+            default_project_id="dell-r760-batch1",
+            allow_insecure_loopback_for_tests=True,
         )
         app = ServerFATApp(sync_execution=True)
         app._allow_loopback_s3_for_tests = True
@@ -235,7 +245,7 @@ async def test_tui_reports_s3_delivery_upload_and_receipt_modal(tmp_path, monkey
             assert app.current_section == "reports"
             app.query_one("#sel-s3-dest", Select).value = "local_and_s3"
             app.query_one("#in-s3-project", Input).value = "dell-r760-batch1"
-            app.query_one("#in-s3-auth-path", Input).value = str(auth_p)
+            app.query_one("#in-s3-api-url", Input).value = srv.base_url
             app.query_one("#sel-s3-auto", Select).value = "on"
             await pilot.pause()
 
@@ -244,8 +254,8 @@ async def test_tui_reports_s3_delivery_upload_and_receipt_modal(tmp_path, monkey
             await pilot.click("#btn-s3-validate")
             await pilot.pause()
             status_txt = str(app.query_one("#s3-status-box", Static).render())
-            assert "deadbeefcafebabe" not in status_txt
-            assert "Valid (" in status_txt
+            assert minted["enrollment_token"] not in status_txt
+            assert "Enrolled (" in status_txt
 
             app.query_one("#btn-s3-upload").scroll_visible(animate=False)
             await pilot.pause()
@@ -253,7 +263,7 @@ async def test_tui_reports_s3_delivery_upload_and_receipt_modal(tmp_path, monkey
             await pilot.pause()
             status_txt2 = str(app.query_one("#s3-status-box", Static).render())
             assert "Uploaded — Verified" in status_txt2
-            assert "deadbeefcafebabe" not in status_txt2
+            assert "BEGIN PRIVATE KEY" not in status_txt2
 
             app.query_one("#btn-s3-receipt").scroll_visible(animate=False)
             await pilot.pause()
@@ -262,6 +272,8 @@ async def test_tui_reports_s3_delivery_upload_and_receipt_modal(tmp_path, monkey
             assert isinstance(app.screen, UploadReceiptModal)
             body_txt = str(app.screen.query_one("#receipt-body", Static).render())
             assert "Uploaded — Verified" in body_txt
-            assert "X-Amz-Signature" not in body_txt
+            assert "X-ServerFAT-Signature" not in body_txt
             await pilot.click("#receipt-close")
             await pilot.pause()
+    finally:
+        srv.close()

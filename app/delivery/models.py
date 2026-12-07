@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
-from app.util import redact, redact_obj, sanitize_url_for_display
+from app.util import redact_obj
 
 ALLOWED_EVIDENCE_OBJECTS: tuple[str, ...] = (
     "evidence.zip",
@@ -68,93 +68,6 @@ class UploadIntegrityError(RuntimeError):
 
 
 @dataclass
-class AuthorizedObject:
-    name: str
-    key: str
-    put_url: str
-    head_url: str | None = None
-    content_type: str | None = None
-    expires_at: str | None = None
-    expected_sha256_base64: str | None = None
-    required_headers: dict[str, str] = field(default_factory=dict)
-
-    def safe_summary(self) -> dict[str, Any]:
-        """Return sanitized metadata safe for UI, logs, and reports (zero URL tokens)."""
-        return {
-            "name": self.name,
-            "key": self.key,
-            "put_url_redacted": sanitize_url_for_display(self.put_url),
-            "has_head_url": bool(self.head_url),
-            "content_type": self.content_type or EVIDENCE_CONTENT_TYPES.get(self.name),
-            "expires_at": self.expires_at,
-            "checksum_pinned": bool(self.expected_sha256_base64),
-            "required_header_names": sorted(self.required_headers.keys()),
-        }
-
-
-@dataclass
-class UploadAuthConfig:
-    schema_version: str
-    auth_type: str
-    generated_at: str
-    expires_at: str
-    region: str
-    bucket: str
-    project_id: str
-    service_tag: str
-    run_id: str
-    key_prefix: str
-    checksum_mode: str = "sha256"
-    sse_algorithm: str | None = "AES256"
-    kms_key_id: str | None = None
-    notes: str | None = None
-    objects: dict[str, AuthorizedObject] = field(default_factory=dict)
-    source_path: str = ""
-
-    def safe_summary(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "auth_type": self.auth_type,
-            "generated_at": self.generated_at,
-            "expires_at": self.expires_at,
-            "region": self.region,
-            "bucket": self.bucket,
-            "project_id": self.project_id,
-            "service_tag": self.service_tag,
-            "run_id": self.run_id,
-            "key_prefix": self.key_prefix,
-            "checksum_mode": self.checksum_mode,
-            "sse_algorithm": self.sse_algorithm,
-            "object_names": list(self.objects.keys()),
-            "objects": {k: v.safe_summary() for k, v in self.objects.items()},
-        }
-
-
-@dataclass
-class UploadValidationResult:
-    valid: bool
-    expired: bool = False
-    auth_missing: bool = False
-    permission_error: bool = False
-    errors: list[str] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
-    config: UploadAuthConfig | None = None
-    effective_expires_at: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return redact_obj({
-            "valid": self.valid,
-            "expired": self.expired,
-            "auth_missing": self.auth_missing,
-            "permission_error": self.permission_error,
-            "errors": [redact(e) for e in self.errors],
-            "warnings": [redact(w) for w in self.warnings],
-            "effective_expires_at": self.effective_expires_at,
-            "config": self.config.safe_summary() if self.config else None,
-        })
-
-
-@dataclass
 class ObjectUploadState:
     name: str
     key: str
@@ -171,6 +84,12 @@ class ObjectUploadState:
     uploaded_at: str | None = None
     last_error: str | None = None
     error_category: str | None = None
+    multipart: bool = False
+    upload_id: str | None = None
+    part_size_bytes: int | None = None
+    part_count: int = 1
+    completed_parts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    composite_checksum_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return redact_obj(asdict(self))
@@ -193,7 +112,6 @@ class UploadState:
     destination: str = "local_and_s3"
     status: str = UploadStatus.LOCAL_ONLY.value
     status_label: str = UPLOAD_STATUS_LABELS[UploadStatus.LOCAL_ONLY.value]
-    auth_path: str = ""
     auth_expires_at: str | None = None
     created_at: str = ""
     updated_at: str = ""
@@ -208,6 +126,10 @@ class UploadState:
     error_category: str = ""
     retryable: bool = False
     interrupted: bool = False
+    installation_id: str = ""
+    session_id: str = ""
+    delivery_mode: str = "enrolled"
+    server_receipt: dict[str, Any] = field(default_factory=dict)
     objects: dict[str, ObjectUploadState] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -249,6 +171,10 @@ class UploadReceipt:
     last_error: str = ""
     local_evidence_preserved: bool = True
     inspection_status_independent: bool = True
+    installation_id: str = ""
+    session_id: str = ""
+    delivery_mode: str = "enrolled"
+    server_receipt: dict[str, Any] = field(default_factory=dict)
     objects: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:

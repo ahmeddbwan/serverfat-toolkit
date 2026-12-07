@@ -48,8 +48,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int openmp_enabled = 0;
     int threads = 1;
 #ifdef _OPENMP
+    openmp_enabled = 1;
     #pragma omp parallel
     {
         #pragma omp master
@@ -124,6 +126,7 @@ int main(int argc, char **argv) {
     printf("Total memory required = %.1f MiB\n", 3.0 * (double)n * sizeof(double) / (1024.0 * 1024.0));
     printf("Each kernel executed %d times.\n", ntimes);
     printf("Number of Threads requested = %d\n", threads);
+    printf("OpenMP enabled = %s\n", openmp_enabled ? "yes" : "no");
     printf("Function    Best Rate MB/s  Avg time     Min time     Max time\n");
     for (int j = 0; j < 4; j++) {
         double avg = avgtime[j] / (double)(ntimes - 1);
@@ -132,7 +135,7 @@ int main(int argc, char **argv) {
                label[j], rate_mb, avg, mintime[j], maxtime[j]);
     }
 
-    /* Simple validation check on sample elements after (ntimes) iterations */
+    /* Full-array validation across all elements after ntimes iterations */
     double aj = 1.0, bj = 2.0, cj = 0.0;
     for (int k = 0; k < ntimes; k++) {
         cj = aj;
@@ -140,13 +143,21 @@ int main(int argc, char **argv) {
         cj = aj + bj;
         aj = bj + scalar * cj;
     }
-    double err = fabs(a[n / 2] - aj) + fabs(b[n / 2] - bj) + fabs(c[n / 2] - cj);
+    double max_err = 0.0;
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(max:max_err) schedule(static)
+#endif
+    for (size_t i = 0; i < n; i++) {
+        double e = fabs(a[i] - aj) + fabs(b[i] - bj) + fabs(c[i] - cj);
+        if (e > max_err) max_err = e;
+    }
+    double scale = fabs(aj) > 1.0 ? fabs(aj) : 1.0;
     int rc = 0;
-    if (err > 1e-6 * fabs(aj)) {
-        fprintf(stderr, "Solution Validates: FAILED (err=%.6g)\n", err);
+    if (max_err > 1e-6 * scale) {
+        fprintf(stderr, "Solution Validates: FAILED (max_err=%.6g)\n", max_err);
         rc = 2;
     } else {
-        printf("Solution Validates: avg error less than 1e-6\n");
+        printf("Solution Validates: max error %.6g across %zu elements\n", max_err, n);
     }
 
     free(a);

@@ -45,28 +45,46 @@ jobs:
         run: pytest -v
 
       - name: Validate shell scripts syntax
-        run: bash -n serverfat.sh scripts/build_package.sh
+        run: bash -n serverfat.sh scripts/build_package.sh aws/terraform/scripts/package_lambda.sh
 
-      - name: Verify CLI startup and read-only environment check
+      - name: Verify CLI startup, enrolled delivery backend, and read-only environment check
         run: |
           python -m app.main --help >/dev/null
-          python -m app.main run --help | grep -E "(--duration|--test-duration|--evidence-destination)"
-          python -m app.main upload --help | grep -E "(--run-dir|--validate-config|--retry)"
-          python scripts/generate_s3_upload_auth.py --help >/dev/null
+          python -m app.main run --help | grep -E "(--duration|--test-duration|--evidence-destination|--bom-override)"
+          python -m app.main workstation --help | grep -E "(enroll|status|rotate-key)"
+          python -m app.main upload --help | grep -E "(--run-dir|--sync|--validate-config|--retry)"
+          python aws/admin/serverfat_admin.py --help >/dev/null
           python - << 'PY'
-          import datetime as dt, json, jsonschema
-          from pathlib import Path
-          from app.delivery.auth import load_and_validate_upload_auth
-          schema = json.loads(Path("schemas/upload-auth.schema.json").read_text())
-          ex = json.loads(Path("docs/examples/upload-auth.example.json").read_text())
-          jsonschema.validate(instance=ex, schema=schema)
-          res = load_and_validate_upload_auth(
-              "docs/examples/upload-auth.example.json",
-              now=dt.datetime(2026, 12, 5, 13, 0, tzinfo=dt.timezone.utc),
-              check_permissions=False,
+          import sys
+          sys.path.insert(0, "aws/lambda")
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          from cryptography.hazmat.primitives import serialization
+          import base64, hashlib, datetime as dt
+          from serverfat_delivery.common import build_canonical_request, verify_signed_request
+          import serverfat_delivery.handler  # verify standalone lambda import without app/
+          priv = Ed25519PrivateKey.generate()
+          pub_b64 = base64.b64encode(
+              priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+          ).decode("ascii")
+          now = dt.datetime.now(dt.timezone.utc)
+          ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+          body = b'{"ok":true}'
+          bsha = hashlib.sha256(body).hexdigest()
+          sig = base64.b64encode(priv.sign(build_canonical_request("POST", "/v1/health", ts, "n1", bsha))).decode("ascii")
+          ok, msg = verify_signed_request(
+              pub_b64,
+              method="POST",
+              path_and_query="/v1/health",
+              body=body,
+              headers={
+                  "X-ServerFAT-Timestamp": ts,
+                  "X-ServerFAT-Nonce": "n1",
+                  "X-ServerFAT-Content-SHA256": bsha,
+                  "X-ServerFAT-Signature": sig,
+              },
+              now=now,
           )
-          assert res.valid, res.errors
-          assert "0000000000000000" not in json.dumps(res.to_dict())
+          assert ok, msg
           PY
           python -m app.main check --json | python -c "import sys, json; d=json.load(sys.stdin); assert 'checks' in d; print('check_env=', d.get('environment_type'), 'checks=', len(d['checks']))"
 
@@ -74,6 +92,20 @@ jobs:
         run: |
           gcc -O3 -fopenmp third_party/stream/stream_bench.c -o /tmp/stream -lm
           /tmp/stream -n 4096 -t 2
+
+      - name: Setup OpenTofu and validate AWS IaC configuration
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.9.0
+
+      - name: Validate Lambda package and OpenTofu IaC (read-only)
+        run: |
+          bash aws/terraform/scripts/package_lambda.sh
+          cd aws/terraform
+          tofu fmt -check -diff
+          tofu init -backend=false
+          tofu validate
+          rm -rf .terraform .terraform.lock.hcl build
 
       - name: Build and verify portable distribution tarball
         run: |
@@ -90,7 +122,7 @@ jobs:
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" << 'EOF'
           ### ServerFAT Software Verification Summary
-          - **Scope Verified:** Python dependency resolution, YAML/JSON-schema profile validation, unit/safety/engine/duration/TUI automated tests (`pytest`), CLI startup, clean-room `stream_bench.c` compilation, and portable tarball build/checksum integrity.
+          - **Scope Verified:** Python dependency resolution, YAML/JSON-schema profile validation, unit/safety/engine/duration/TUI automated tests (`pytest`), CLI startup, Lambda packaging + OpenTofu IaC validation (`tofu fmt -check`, `tofu init -backend=false`, `tofu validate`), clean-room `stream_bench.c` compilation, and portable tarball build/checksum integrity.
           - **Scope NOT Verified Here:** Physical Dell PowerEdge R760 bare-metal hardware discovery, long-duration stress under hardware thermal/ECC monitoring, multi-port high-speed NIC line rate, and technician redundancy failovers. No hardware stress or destructive storage operations are executed in GitHub Actions.
           EOF
 

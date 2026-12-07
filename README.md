@@ -4,7 +4,7 @@
 
 > **Design Principle:** *Simple to operate, powerful and reliable internally.*
 >
-> **Release & Qualification Status:** `v0.9.6` (**Pre-Release**). Fixes the `v0.9.5` Full Inspection TUI crash under clamped percentage memory allocation, hardens nullable memory/readiness consumers (`calculate_safe_memory_bytes`, `memory.py`, `burnin.py`, `app.py`, `report.html.j2`), and isolates unexpected preflight errors fail-closed — while preserving `SF-001`–`SF-041` and `v0.9.3` presigned AWS S3 delivery. **Physical bare-metal Dell PowerEdge R760 qualification is PENDING** (`v1.0.0` is reserved until pilot hardware qualification completes; stress testing is never risk-free).
+> **Release & Qualification Status:** `v0.10.0` (**Pre-Release**). Delivers **Track A** inspection engine hardening (`MEM-01`–`MEM-04`, `DEF-01`–`DEF-22`, `REV-01`–`REV-06` covering typed telemetry/workload contracts, `fio` total write-budget enforcement, global abort propagation, Redfish/PERC H965i/ConnectX-6 Dx adapters, OpenMP STREAM & MLC calibration, and TUI/CLI lifecycle fixes), **Track B** automatic AWS S3 evidence delivery (one-time Ed25519 workstation enrollment, replay-protected API Gateway + Lambda + DynamoDB + private SSE-S3 storage managed via **OpenTofu**, persistent offline upload queue, and server-side SHA-256 receipts, removing the legacy manual `upload-auth.json` workflow), and clean Ubuntu 24.04 container end-to-end validation. **Physical bare-metal Dell PowerEdge R760 qualification and live AWS stack deployment remain PENDING** (`v1.0.0` is reserved until physical pilot qualification completes; stress testing is never risk-free).
 
 ---
 
@@ -57,7 +57,7 @@ On a clean Ubuntu 24.04 Server with internet access (or an offline bundle placed
 git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
 cd serverfat-toolkit
 # Recommended: check out a specific verified tag across all servers under test
-git checkout v0.9.6
+git checkout v0.10.0
 sudo ./serverfat.sh
 ```
 
@@ -70,7 +70,7 @@ What `sudo ./serverfat.sh` handles automatically:
 
 `serverfat.sh` **never** installs tools without approval and **never** auto-starts performance or stress tests on launch.
 
-For non-interactive CLI subcommands (`check`, `install-deps`, `discover`, `health`, `run`, `status`, `stop`, `resume`, `peer`, `report`, `export`, `upload`, `compare`, `attach`), run:
+For non-interactive CLI subcommands (`check`, `install-deps`, `discover`, `health`, `run`, `status`, `stop`, `resume`, `peer`, `report`, `export`, `workstation`, `upload`, `compare`, `attach`, `signoff`), run:
 
 ```bash
 sudo ./serverfat.sh --help

@@ -101,16 +101,19 @@ def _inspect_pcie_aer_evidence(
     inv_pcie = ((inventory or {}).get("pcie") or {}).get("pcie_devices") or []
     total_pcie = len(inv_pcie)
     aer_lspci_capable = sum(1 for d in inv_pcie if d.get("aer_cesta") or d.get("aer_uesta"))
+    # Exclude non-AER RCiEP / uncore functions from the expected sysfs denominator when lspci identifies AER-capable devices
+    aer_expected = aer_lspci_capable if aer_lspci_capable > 0 else total_pcie
     if readable_devs == 0 and aer_lspci_capable == 0:
         cov_status = "unavailable"
-    elif readable_devs > 0 and unreadable_devs == 0 and (total_pcie == 0 or readable_devs >= total_pcie):
+    elif readable_devs > 0 and unreadable_devs == 0 and (aer_expected == 0 or readable_devs >= aer_expected):
         cov_status = "full"
     else:
         cov_status = "partial"
 
     meta = {
         "total_pci_devices": total_pci,
-        "total_pcie_devices": total_pcie or readable_devs,
+        "total_pcie_devices": aer_expected or readable_devs,
+        "all_pcie_functions": total_pcie or readable_devs,
         "aer_sysfs_readable_devices": readable_devs,
         "aer_sysfs_unreadable_devices": unreadable_devs,
         "unreadable_bdfs": unreadable_bdfs[:20],
@@ -123,6 +126,86 @@ def _inspect_pcie_aer_evidence(
 def _read_pcie_aer_counts(pci_root: str = "/sys/bus/pci/devices") -> dict[str, dict[str, int]]:
     out, _ = _inspect_pcie_aer_evidence(pci_root=pci_root)
     return out
+
+
+def _read_storage_io_errors_total(block_root: str = "/sys/block") -> int | None:
+    """Sum kernel block-device ioerr_cnt across physical block devices; return None if unreadable."""
+    root = Path(block_root)
+    if not root.is_dir():
+        return None
+    total = 0
+    found = False
+    for dev in sorted(root.iterdir()):
+        if dev.name.startswith(("loop", "ram", "dm-", "md", "zram", "sr", "fd")):
+            continue
+        p = dev / "device" / "ioerr_cnt"
+        if not p.is_file():
+            continue
+        raw = read_text(p, "").strip()
+        if not raw:
+            continue
+        try:
+            total += int(raw, 0)
+            found = True
+        except ValueError:
+            pass
+    return total if found else None
+
+
+def _collect_live_hardware_fingerprint(inventory: dict[str, Any]) -> str:
+    """Re-probe core hardware identifiers from OS/sysfs so post-run fingerprint diffs detect hardware loss."""
+    from app.discovery.inventory import compute_hardware_fingerprint
+    from app.adapters.parsers import parse_lsblk
+    from app.util import meminfo
+
+    sys_id = dict(inventory.get("system_identity") or {})
+    sn = read_text("/sys/class/dmi/id/product_serial", "").strip()
+    if sn:
+        sys_id["service_tag"] = sn
+    uuid_val = read_text("/sys/class/dmi/id/product_uuid", "").strip()
+    if uuid_val:
+        sys_id["uuid"] = uuid_val
+
+    cpu = dict(inventory.get("cpu") or {})
+    import os
+    cpu["logical_cpus"] = os.cpu_count() or cpu.get("logical_cpus")
+
+    mi = meminfo()
+    mem = dict(inventory.get("memory") or {})
+    if mi.get("MemTotal") and not mem.get("total_installed_bytes"):
+        mem["total_installed_bytes"] = mi["MemTotal"]
+
+    # Refresh physical NIC MACs from /sys/class/net
+    net = dict(inventory.get("network") or {})
+    net_root = Path("/sys/class/net")
+    if net_root.is_dir():
+        ifaces = []
+        for iface in sorted(net_root.iterdir()):
+            if iface.name == "lo" or not (iface / "device").exists():
+                continue
+            mac = read_text(iface / "address", "").strip()
+            ifaces.append({"ifname": iface.name, "is_physical": True, "mac": mac})
+        if ifaces:
+            net["interfaces"] = ifaces
+
+    # Refresh disk list from lsblk if available
+    storage = dict(inventory.get("storage") or {})
+    if which("lsblk"):
+        lb = capture(["lsblk", "-J", "-b", "-o", "NAME,TYPE,SIZE,SERIAL"], timeout=10)
+        if lb.ok:
+            parsed_lb = parse_lsblk(lb.stdout)
+            disks = [n for n in (parsed_lb.get("blockdevices") or []) if n.get("type") == "disk"]
+            if disks:
+                storage["os_disks"] = disks
+
+    live_inv = {
+        "system_identity": sys_id,
+        "cpu": cpu,
+        "memory": mem,
+        "network": net,
+        "storage": storage,
+    }
+    return compute_hardware_fingerprint(live_inv)
 
 
 def _read_thermal_throttle_count() -> int | None:
@@ -222,7 +305,8 @@ def _read_sensors_snapshot() -> dict[str, Any]:
 
 
 def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None = None,
-                            label: str = "baseline", bmc_cfg: dict[str, Any] | None = None) -> HealthSnapshot:
+                            label: str = "baseline", bmc_cfg: dict[str, Any] | None = None,
+                            *, refresh_fingerprint: bool | str = False) -> HealthSnapshot:
     """Collect a read-only hardware health snapshot (never resets logs/counters)."""
     limitations: list[str] = []
     ecc_ce, ecc_ue = _read_edac_totals()
@@ -293,9 +377,20 @@ def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None
             sensors["ipmi"] = parse_ipmitool_sdr(sdr_r.stdout)
 
     from app.discovery.inventory import compute_hardware_fingerprint
-    fp = str(inventory.get("hardware_fingerprint") or "")
+    from app.contracts import compute_pcie_aer_fatal_total
+    fp = ""
+    if refresh_fingerprint == "force" or (refresh_fingerprint and inventory.get("live_discovered")):
+        try:
+            fp = _collect_live_hardware_fingerprint(inventory)
+        except Exception:
+            fp = ""
+    if not fp:
+        fp = str(inventory.get("hardware_fingerprint") or "")
     if not fp and any(inventory.get(k) for k in ("system_identity", "cpu", "memory")):
         fp = compute_hardware_fingerprint(inventory)
+
+    aer_fatal_total = compute_pcie_aer_fatal_total(aer)
+    storage_io_err_total = _read_storage_io_errors_total()
 
     return HealthSnapshot(
         label=label,
@@ -306,6 +401,8 @@ def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None
         ecc_ue_total=ecc_ue,
         mce_count=mce,
         pcie_aer_counts=aer,
+        pcie_aer_fatal_total=aer_fatal_total,
+        storage_io_errors_total=storage_io_err_total,
         thermal_throttle_events=throttle,
         storage_health=storage_health,
         raid_state=raid_state,
@@ -479,12 +576,15 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
     b_ipmi = (baseline.sensors or {}).get("ipmi") or {}
     p_ipmi = (post.sensors or {}).get("ipmi") or {}
     for sec in ("fans", "psus"):
-        b_map = {str(x.get("label") or ""): str(x.get("status") or "").lower() for x in b_ipmi.get(sec) or [] if isinstance(x, dict)}
+        b_map = {
+            str(x.get("label") or x.get("name") or ""): str(x.get("status") or x.get("health") or x.get("state") or "").lower()
+            for x in b_ipmi.get(sec) or [] if isinstance(x, dict)
+        }
         for x in p_ipmi.get(sec) or []:
             if not isinstance(x, dict):
                 continue
-            lbl = str(x.get("label") or "")
-            pst = str(x.get("status") or "").lower()
+            lbl = str(x.get("label") or x.get("name") or "")
+            pst = str(x.get("status") or x.get("health") or x.get("state") or "").lower()
             bst = b_map.get(lbl)
             if pst in ("critical", "failed", "nr", "nc", "absent", "lost") and pst != bst:
                 fan_psu_changes.append(f"{sec[:-1].upper()} '{lbl}' status changed {bst or 'unknown'} -> {pst}")

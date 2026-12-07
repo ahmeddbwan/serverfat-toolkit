@@ -244,15 +244,21 @@ class ExecutionEngine:
                             batch.append((bspec, bres))
                         j += 1
                     if len(batch) > 1:
+                        def _run_parallel_item(bsp: TestSpec, brs: TestResult) -> None:
+                            with self._state_lock:
+                                if last_category and last_category != bsp.category:
+                                    pass
+                            self._run_single(bsp, brs, parallel_ro=True)
                         with ThreadPoolExecutor(max_workers=min(3, len(batch))) as pool:
-                            futs = [pool.submit(self._run_single, bsp, brs) for bsp, brs in batch]
+                            futs = [pool.submit(_run_parallel_item, bsp, brs) for bsp, brs in batch]
                             for f in futs:
                                 f.result()
+                        last_category = batch[-1][0].category
                         self.save_state()
                         idx = j
                         continue
 
-                if self.state.global_safety_abort and spec.risk_level in ("medium", "high"):
+                if self.state.global_safety_abort and (spec.risk_level in ("medium", "high") or spec.requires_thermal_monitoring):
                     who = self.state.global_safety_abort_test_id or "an earlier test"
                     reason = (
                         f"Not executed due to prior safety abort ({who}): "
@@ -279,9 +285,15 @@ class ExecutionEngine:
                 self._record_category_diff(last_category)
         finally:
             self.telemetry.stop()
-            # Post-test health verification
+            # Post-test health verification (never silently swallow verification failures)
             try:
-                post_snap = collect_health_snapshot(self.inventory, self.evidence_dir, label="post", bmc_cfg=self.bmc_cfg)
+                post_snap = collect_health_snapshot(
+                    self.inventory,
+                    self.evidence_dir,
+                    label="post",
+                    bmc_cfg=self.bmc_cfg,
+                    refresh_fingerprint=True,
+                )
                 self.state.post_health = post_snap.to_dict()
                 if self.state.baseline_health:
                     base_snap = HealthSnapshot.from_dict(self.state.baseline_health)
@@ -294,8 +306,23 @@ class ExecutionEngine:
                             acc, notes = evaluate_test_acceptance(sp, res, self.profile, self.inventory, self.state.health_diff)
                             res.acceptance_status = acc
                             res.acceptance_notes = notes
-            except Exception:
-                pass
+            except Exception as exc:
+                err_msg = redact(f"Post-test health verification failed ({type(exc).__name__}): {exc}")
+                self.state.health_diff = {
+                    "error": err_msg,
+                    "critical_findings": [err_msg],
+                    "has_critical_errors": True,
+                    "metric_status": {"post_health_snapshot": "unavailable"},
+                    "unavailable_metrics": ["post_health_snapshot"],
+                }
+                if hasattr(self.safety, "record_incident"):
+                    self.safety.record_incident("critical_abort", err_msg, metric="post_health_snapshot")
+                for tid, res in self.state.results.items():
+                    if res.execution_status == ExecutionStatus.COMPLETED and res.acceptance_status == AcceptanceStatus.PASS:
+                        sp = self.registry.get(tid)
+                        if sp and (sp.risk_level in ("medium", "high") or sp.requires_thermal_monitoring):
+                            res.acceptance_status = AcceptanceStatus.REVIEW_REQUIRED
+                            res.acceptance_notes = list(dict.fromkeys([*res.acceptance_notes, err_msg]))
 
             if self._stop_requested():
                 self.state.status = "stopped"
@@ -381,15 +408,20 @@ class ExecutionEngine:
         if not self.state.baseline_health:
             return
         try:
-            snap = collect_health_snapshot(self.inventory, self.evidence_dir, label=f"post_{category}", bmc_cfg=self.bmc_cfg)
+            snap = collect_health_snapshot(
+                self.inventory, self.evidence_dir, label=f"post_{category}", bmc_cfg=self.bmc_cfg, refresh_fingerprint=True
+            )
             base = HealthSnapshot.from_dict(self.state.baseline_health)
             diff = diff_health(base, snap)
             self.state.category_diffs[category] = diff.to_dict()
             if diff.has_critical_errors and not self.state.global_safety_abort:
                 self.state.global_safety_abort = True
                 self.state.global_safety_reason = "; ".join(diff.critical_findings)
-        except Exception:
-            pass
+        except Exception as exc:
+            err_msg = redact(f"Post-category '{category}' health verification failed ({type(exc).__name__}): {exc}")
+            self.state.category_diffs[category] = {"error": err_msg, "critical_findings": [err_msg], "has_critical_errors": True}
+            if hasattr(self.safety, "record_incident"):
+                self.safety.record_incident("warning", err_msg, metric=f"category_health:{category}")
 
     # ------------------------------------------------------------------ gating
     def _platform_gate(self, spec: TestSpec) -> PreconditionResult | None:
@@ -420,7 +452,7 @@ class ExecutionEngine:
         rc["_is_live_os"] = bool(self.env_report.is_live_os)
         rc["_current_precheck_test_id"] = spec.test_id
         rc["_write_budget_tracker"] = self.write_budget
-        if self.exec_class == "virtual_software_validation" and spec.risk_level in ("medium", "high"):
+        if self.exec_class == "virtual_software_validation" and (spec.risk_level in ("medium", "high") or spec.requires_thermal_monitoring):
             rc["mem_alloc_pct"] = min(float(rc.get("mem_alloc_pct") or 0.25), 0.25)
             rc.pop("mem_custom_mib", None)
             if rc.get("memtester_mb"):
@@ -433,10 +465,20 @@ class ExecutionEngine:
                 if isinstance(cur, (int, float)) and cur > cap:
                     rc[spec.duration_param_key] = cap
                     res.warnings.append(f"Software-validation mode caps duration at {cap}s.")
+            td_map = dict(rc.get("test_durations") or {})
+            if spec.test_id in td_map and isinstance(td_map[spec.test_id], dict):
+                td_entry = dict(td_map[spec.test_id])
+                if isinstance(td_entry.get("seconds"), (int, float)) and td_entry["seconds"] > cap:
+                    td_entry["seconds"] = cap
+                    td_entry["value"] = cap
+                    td_entry["unit"] = "seconds"
+                    td_map[spec.test_id] = td_entry
+                    rc["test_durations"] = td_map
+                    res.warnings.append(f"Software-validation mode caps per-test duration at {cap}s.")
             res.warnings.append("SOFTWARE VALIDATION ONLY (virtualized host): result is NOT hardware qualification.")
         return rc
 
-    def _run_single(self, spec: TestSpec, res: TestResult) -> None:
+    def _run_single(self, spec: TestSpec, res: TestResult, *, parallel_ro: bool = False) -> None:
         # 0. Platform support gating
         gate = self._platform_gate(spec)
         if gate is not None:
@@ -449,7 +491,7 @@ class ExecutionEngine:
             return
 
         # 1. Critical hardware conditions & mandatory safety gates must not be bypassed by missing tools
-        if spec.risk_level in ("medium", "high"):
+        if spec.risk_level in ("medium", "high") or spec.requires_thermal_monitoring:
             if self.state.global_safety_abort:
                 res.execution_status = ExecutionStatus.BLOCKED
                 res.acceptance_status = AcceptanceStatus.NOT_EVALUATED
@@ -568,14 +610,15 @@ class ExecutionEngine:
         res.execution_status = ExecutionStatus.RUNNING
         res.blocker_scope = None
         res.blocker_reason = ""
-        with self._state_lock:
-            self.state.current_test_id = spec.test_id
-            self.state.current_target = plan.target
-            self.state.current_test_started_at = started
-            self.state.current_test_configured_duration_s = (
-                int(plan.configured_duration["seconds"]) if plan.configured_duration and plan.configured_duration.get("seconds") else None
-            )
-        self.save_state()
+        if not parallel_ro:
+            with self._state_lock:
+                self.state.current_test_id = spec.test_id
+                self.state.current_target = plan.target
+                self.state.current_test_started_at = started
+                self.state.current_test_configured_duration_s = (
+                    int(plan.configured_duration["seconds"]) if plan.configured_duration and plan.configured_duration.get("seconds") else None
+                )
+            self.save_state()
 
         stdout_rel = f"evidence/tests/{spec.test_id}_attempt{attempt_num}.stdout.log"
         stderr_rel = f"evidence/tests/{spec.test_id}_attempt{attempt_num}.stderr.log"
@@ -607,16 +650,21 @@ class ExecutionEngine:
                 if not ok_pre:
                     raise PreExecBlocked(why_pre)
             fresh_tel = self.telemetry.sample_once()
-            self.safety.begin_workload(fresh_tel, test_id=spec.test_id)
-            ok_g, why_g = self.safety.check_live(fresh_tel, requires_thermal=spec.requires_thermal_monitoring)
-            if not ok_g:
-                raise SafetyAbortError(why_g)
+            if not parallel_ro:
+                with self._state_lock:
+                    self.safety.begin_workload(fresh_tel, test_id=spec.test_id)
+                    ok_g, why_g = self.safety.check_live(fresh_tel, requires_thermal=spec.requires_thermal_monitoring)
+                    if not ok_g:
+                        raise SafetyAbortError(why_g)
 
             if plan.internal_fn is not None:
+                eff_rc_call = dict(eff_rc)
+                if self.bmc_cfg:
+                    eff_rc_call["_bmc_cfg"] = self.bmc_cfg
                 metrics = plan.internal_fn(
                     profile=self.profile,
                     inventory=self.inventory,
-                    run_config=eff_rc,
+                    run_config=eff_rc_call,
                     evidence_dir=self.tests_evidence_dir,
                     run_state=self.state,
                     guard=guard,

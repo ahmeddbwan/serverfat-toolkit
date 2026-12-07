@@ -133,6 +133,7 @@ acceptance_thresholds:
   # Leave null until approved customer acceptance thresholds are entered from BOM/SOW:
   cpu_single_core_min_eps: null
   cpu_multi_core_min_eps: null
+  cpu_per_socket_min_eps: null
   memory_stream_triad_min_mb_s: null
   storage_seq_read_min_mb_s: null
   storage_seq_write_min_mb_s: null

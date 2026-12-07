@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from app.util import register_secret
+from app.util import redact, register_secret
 
 
 def _make_request(bmc: dict[str, Any], path: str, timeout: float = 10.0) -> dict[str, Any]:
@@ -33,7 +33,7 @@ def _make_request(bmc: dict[str, Any], path: str, timeout: float = 10.0) -> dict
         register_secret(token)
         req.add_header("Authorization", f"Basic {token}")
 
-    ctx = ssl.create_default_context()
+    ctx = ssl.create_default_context(cafile=bmc.get("ca_bundle") or None)
     if not bmc.get("verify_tls", False):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
@@ -45,12 +45,14 @@ def _make_request(bmc: dict[str, Any], path: str, timeout: float = 10.0) -> dict
 def probe_redfish(bmc: dict[str, Any] | None) -> tuple[bool, str]:
     if not bmc or not bmc.get("host"):
         return False, "Redfish host not configured"
+    if bmc.get("password"):
+        register_secret(str(bmc["password"]))
     try:
         root = _make_request(bmc, "/redfish/v1/", timeout=6.0)
         ver = root.get("RedfishVersion", "unknown")
         return True, f"Connected to {bmc['host']} (Redfish {ver})"
     except Exception as exc:
-        return False, f"Unreachable ({exc})"
+        return False, f"Unreachable ({redact(str(exc))})"
 
 
 def parse_redfish_payloads(system_doc: dict[str, Any], thermal_doc: dict[str, Any],
@@ -123,6 +125,51 @@ def parse_redfish_payloads(system_doc: dict[str, Any], thermal_doc: dict[str, An
     }
 
 
+def _select_server_chassis_href(bmc: dict[str, Any], sys_doc: dict[str, Any]) -> str:
+    """Resolve the server system chassis (e.g. System.Embedded.1) rather than blindly picking Chassis/Members[0]."""
+    links = (sys_doc.get("Links") or {}).get("Chassis") or []
+    for ch in links:
+        if isinstance(ch, dict) and ch.get("@odata.id"):
+            return str(ch["@odata.id"])
+    ch_col = _make_request(bmc, "/redfish/v1/Chassis")
+    members = [m.get("@odata.id") for m in (ch_col.get("Members") or []) if isinstance(m, dict) and m.get("@odata.id")]
+    for href in members:
+        if "system.embedded" in href.lower() or "self" in href.lower():
+            return str(href)
+    for href in members[:6]:
+        try:
+            doc = _make_request(bmc, str(href), timeout=5.0)
+            if str(doc.get("ChassisType") or "").lower() in ("rackmount", "mainserverchassis"):
+                return str(href)
+        except Exception:
+            pass
+    return str(members[0]) if members else "/redfish/v1/Chassis/System.Embedded.1"
+
+
+def _fetch_latest_sel(bmc: dict[str, Any], mgr_href: str, top_n: int = 50) -> dict[str, Any] | None:
+    """Fetch the newest tail of Redfish SEL entries (handles logs exceeding 50 records)."""
+    base_url = f"{mgr_href}/LogServices/Sel/Entries"
+    head_doc = _make_request(bmc, f"{base_url}?$top={top_n}")
+    total = head_doc.get("Members@odata.count")
+    if isinstance(total, int) and total > top_n and not head_doc.get("@odata.nextLink"):
+        skip = max(0, total - top_n)
+        tail_doc = _make_request(bmc, f"{base_url}?$skip={skip}&$top={top_n}")
+        if tail_doc.get("Members"):
+            tail_doc.setdefault("Members@odata.count", total)
+            return tail_doc
+    if head_doc.get("@odata.nextLink"):
+        # Walk up to 10 pages to capture recent entries when $skip isn't used
+        cur = head_doc
+        seen = 0
+        all_members = list(cur.get("Members") or [])
+        while cur.get("@odata.nextLink") and seen < 10:
+            cur = _make_request(bmc, str(cur["@odata.nextLink"]))
+            all_members.extend(cur.get("Members") or [])
+            seen += 1
+        head_doc = dict(head_doc, Members=all_members[-top_n:])
+    return head_doc
+
+
 def collect_redfish(bmc: dict[str, Any] | None) -> dict[str, Any]:
     """Read-only telemetry and inventory from Redfish when configured."""
     if not bmc or not bmc.get("host"):
@@ -132,8 +179,7 @@ def collect_redfish(bmc: dict[str, Any] | None) -> dict[str, Any]:
         sys_href = ((sys_col.get("Members") or [{}])[0]).get("@odata.id", "/redfish/v1/Systems/System.Embedded.1")
         sys_doc = _make_request(bmc, sys_href)
 
-        ch_col = _make_request(bmc, "/redfish/v1/Chassis")
-        ch_href = ((ch_col.get("Members") or [{}])[0]).get("@odata.id", "/redfish/v1/Chassis/System.Embedded.1")
+        ch_href = _select_server_chassis_href(bmc, sys_doc)
         thermal_doc: dict[str, Any] = {}
         power_doc: dict[str, Any] = {}
         pcie_slots_norm: list[dict[str, Any]] = []
@@ -167,11 +213,13 @@ def collect_redfish(bmc: dict[str, Any] | None) -> dict[str, Any]:
         try:
             mgr_col = _make_request(bmc, "/redfish/v1/Managers")
             mgr_href = ((mgr_col.get("Members") or [{}])[0]).get("@odata.id", "/redfish/v1/Managers/iDRAC.Embedded.1")
-            sel_doc = _make_request(bmc, f"{mgr_href}/LogServices/Sel/Entries?$top=50")
+            sel_doc = _fetch_latest_sel(bmc, mgr_href, top_n=50)
         except Exception:
             pass
 
         norm = parse_redfish_payloads(sys_doc, thermal_doc, power_doc, sel_doc)
+        norm["chassis_href"] = ch_href
+        norm["tls_verified"] = bool(bmc.get("verify_tls", False))
         if pcie_slots_norm:
             norm["pcie_slots"] = pcie_slots_norm
         return {"available": True, **norm}

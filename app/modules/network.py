@@ -105,7 +105,8 @@ def _run_net_inventory(profile: dict[str, Any], inventory: dict[str, Any], **_: 
         mismatches.append(f"Expected {exp['expected_nic_ports']} physical ports, detected {len(ports)}")
     if exp.get("expected_nic_models"):
         models_txt = " ".join(
-            f"{p.get('driver') or ''} {p.get('model') or ''} {p.get('name') or ''}" for p in ports
+            f"{p.get('driver') or ''} {p.get('model') or ''} {p.get('pci_name') or ''} {p.get('name') or ''}"
+            for p in ports
         ).lower()
         for req_m in exp["expected_nic_models"]:
             if req_m and req_m.lower() not in models_txt:
@@ -699,7 +700,8 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="Multi-stream TCP throughput bound to selected physical NIC.",
             required_tools=("iperf3", "ip"),
-            risk_level="low",
+            risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=30,
             min_duration_s=1,
@@ -717,7 +719,8 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="Simultaneous TX+RX TCP throughput test.",
             required_tools=("iperf3", "ip"),
-            risk_level="low",
+            risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=30,
             min_duration_s=1,
@@ -735,7 +738,8 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="UDP throughput, jitter, and packet-loss test.",
             required_tools=("iperf3", "ip"),
-            risk_level="low",
+            risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=30,
             min_duration_s=1,
@@ -753,7 +757,8 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="Run parallel iperf3 streams across multiple physical ports simultaneously.",
             required_tools=("iperf3", "ip"),
-            risk_level="low",
+            risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=30,
             min_duration_s=1,
@@ -776,7 +781,8 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="Verify DF-bit jumbo frame path to peer when MTU >= 9000 is configured.",
             required_tools=("ping", "ip"),
-            risk_level="low",
+            risk_level="medium",
+            requires_thermal_monitoring=True,
             estimated_duration_s=10,
             native_control_label="5 ICMP DF probes",
             precheck=_jumbo_precheck,
@@ -794,7 +800,8 @@ def get_tests() -> list[TestSpec]:
             description="Optional RDMA write bandwidth verification when RDMA NICs and peer are present.",
             required_tools=("perftest",),
             optional_tools=("mstflint",),
-            risk_level="low",
+            risk_level="medium",
+            requires_thermal_monitoring=True,
             estimated_duration_s=30,
             native_control_label="RDMA iterations",
             precheck=_rdma_precheck,

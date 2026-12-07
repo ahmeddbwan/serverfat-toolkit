@@ -155,6 +155,7 @@
         "max_new_correctable_ecc_per_run": { "type": ["integer", "null"], "minimum": 0 },
         "cpu_single_core_min_eps": { "type": ["number", "null"], "minimum": 0 },
         "cpu_multi_core_min_eps": { "type": ["number", "null"], "minimum": 0 },
+        "cpu_per_socket_min_eps": { "type": ["number", "null"], "minimum": 0 },
         "memory_stream_triad_min_mb_s": { "type": ["number", "null"], "minimum": 0 },
         "storage_seq_read_min_mb_s": { "type": ["number", "null"], "minimum": 0 },
         "storage_seq_write_min_mb_s": { "type": ["number", "null"], "minimum": 0 },

@@ -69,6 +69,14 @@ def poll_bmc(baseline_sel_critical: int | None = None, bmc_cfg: dict[str, Any] |
                 for idx, t in enumerate(rf.get("temperatures") or [])
                 if t.get("temp_c") is not None
             ]
+            pwr_entries: list[dict[str, Any]] = []
+            if rf.get("power_watts") is not None:
+                pwr_entries.append({
+                    "label": "System Power",
+                    "watts": float(rf["power_watts"]),
+                    "scope": "total_system_power",
+                    "source": "redfish_bmc",
+                })
             sel_crit = len(rf.get("sel_critical") or []) if rf.get("sel_critical") is not None else None
             new_events: list[str] = []
             if sel_crit is not None and baseline_sel_critical is not None and sel_crit > baseline_sel_critical:
@@ -83,6 +91,8 @@ def poll_bmc(baseline_sel_critical: int | None = None, bmc_cfg: dict[str, Any] |
                 "failed_psus": failed_psus,
                 "bmc_critical_events": new_events,
                 "temperatures": temps,
+                "power_watts": rf.get("power_watts"),
+                "power": pwr_entries,
                 "sel_critical_count": sel_crit,
             }
 
@@ -118,6 +128,8 @@ def poll_bmc(baseline_sel_critical: int | None = None, bmc_cfg: dict[str, Any] |
         "failed_psus": parse_ipmi_sdr_failures(psu.stdout) if psu.ok else [],
         "bmc_critical_events": parse_ipmi_sdr_failures(temp.stdout) + new_events if temp.ok else new_events,
         "temperatures": temps,
+        "power_watts": None,
+        "power": [],
         "sel_critical_count": sel_crit,
     }
 

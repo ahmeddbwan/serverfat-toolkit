@@ -96,11 +96,22 @@ def _compute_rapl_interval_watts(
     }
 
 
-def _sample_bmc_power(inventory: dict[str, Any] | None = None) -> tuple[float | None, str | None, list[dict[str, Any]]]:
+def _sample_bmc_power(inventory: dict[str, Any] | None = None, *, bmc_cfg: dict[str, Any] | None = None,
+                      use_live_redfish: bool = False) -> tuple[float | None, str | None, list[dict[str, Any]]]:
     total_sys_w: float | None = None
     total_src: str | None = None
     measurements: list[dict[str, Any]] = []
-    rf_sys = ((inventory or {}).get("power_cooling") or {}).get("power_watts")
+    rf_sys = None
+    if use_live_redfish and bmc_cfg and bmc_cfg.get("host"):
+        try:
+            from app.adapters.redfish import collect_redfish
+            rf = collect_redfish(bmc_cfg)
+            if rf.get("available"):
+                rf_sys = rf.get("power_watts")
+        except Exception:
+            rf_sys = None
+    if rf_sys is None:
+        rf_sys = ((inventory or {}).get("power_cooling") or {}).get("power_watts")
     if rf_sys is not None:
         total_sys_w = float(rf_sys)
         total_src = "redfish_bmc"
@@ -135,7 +146,8 @@ def _sample_bmc_power(inventory: dict[str, Any] | None = None) -> tuple[float | 
     return total_sys_w, total_src, measurements
 
 
-def _measure_power_provenance(sample_s: float = 1.5, inventory: dict[str, Any] | None = None) -> dict[str, Any]:
+def _measure_power_provenance(sample_s: float = 1.5, inventory: dict[str, Any] | None = None,
+                              bmc_cfg: dict[str, Any] | None = None, use_live_redfish: bool = False) -> dict[str, Any]:
     """Collect timestamped power measurements with explicit scope/source provenance.
 
     Never labels Intel RAPL CPU package power as total system power.
@@ -156,7 +168,7 @@ def _measure_power_provenance(sample_s: float = 1.5, inventory: dict[str, Any] |
         plat_w = rapl["platform_watts"]
         measurements.extend(rapl["measurements"])
 
-    total_sys_w, total_src, bmc_meas = _sample_bmc_power(inventory)
+    total_sys_w, total_src, bmc_meas = _sample_bmc_power(inventory, bmc_cfg=bmc_cfg, use_live_redfish=use_live_redfish)
     measurements.extend(bmc_meas)
 
     limitations: list[str] = []
@@ -254,7 +266,8 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
     base_start_iso = now_iso()
     base_t0 = time.monotonic()
     idle_sample, prev_cpu = sample_telemetry()
-    idle_pwr = _measure_power_provenance(min(2.0, max(1.0, dur * 0.25)), inventory=inventory)
+    bmc_cfg = (run_config or {}).get("_bmc_cfg")
+    idle_pwr = _measure_power_provenance(min(2.0, max(1.0, dur * 0.25)), inventory=inventory, bmc_cfg=bmc_cfg, use_live_redfish=bool(bmc_cfg))
     base_dt = round(time.monotonic() - base_t0, 2)
     base_end_iso = now_iso()
     baseline_meas = {
@@ -298,8 +311,19 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
                 raise SafetyAbortError(why)
 
     if which("stress-ng"):
-        cpus = max(1, min(os.cpu_count() or 2, 16))
-        cmd = [which("stress-ng") or "stress-ng", "--cpu", str(cpus), "--timeout", f"{dur}s", "--quiet"]
+        logical_cpus = int(((inventory.get("cpu") or {}).get("logical_cpus")) or os.cpu_count() or 2)
+        pol = profile.get("safety_policies") or {}
+        params = (profile.get("tests") or {}).get("parameters") or {}
+        max_unapproved = int(pol.get("max_cpu_stress_load_without_extended_approval", 75))
+        cpu_load_pct = int((run_config or {}).get("power_load_cpu_pct") or params.get("power_load_cpu_pct") or max_unapproved)
+        if not (run_config or {}).get("allow_extended_stability"):
+            cpu_load_pct = min(cpu_load_pct, max_unapproved)
+        if (run_config or {}).get("software_validation_mode"):
+            cpus = max(1, min(logical_cpus, 4))
+            cpu_load_pct = min(cpu_load_pct, 50)
+        else:
+            cpus = max(1, logical_cpus)
+        cmd = [which("stress-ng") or "stress-ng", "--cpu", str(cpus), "--cpu-load", str(cpu_load_pct), "--timeout", f"{dur}s", "--quiet"]
         proc = guard.spawn(cmd, subprocess.DEVNULL, subprocess.DEVNULL, name="power_load") if guard is not None else subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
@@ -353,7 +377,7 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
 
                 if (time.monotonic() - last_bmc_poll) >= 3.0 and proc.poll() is None:
                     last_bmc_poll = time.monotonic()
-                    sys_w, _, bmc_m = _sample_bmc_power(inventory)
+                    sys_w, _, bmc_m = _sample_bmc_power(inventory, bmc_cfg=bmc_cfg, use_live_redfish=True)
                     if sys_w is not None and proc.poll() is None:
                         sys_samples.append(sys_w)
                         last_load_meas = [*last_load_meas, *bmc_m]

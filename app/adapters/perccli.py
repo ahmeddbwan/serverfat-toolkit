@@ -49,11 +49,11 @@ def parse_perccli_outputs(ctrl_json: str, pd_json: str = "", vd_json: str = "", 
             continue
         cid = cs.get("Controller", 0)
         resp = entry.get("Response Data") or {}
-        basics = resp.get("Basics") or {}
+        basics = resp.get("Basics") or resp.get("Controller Properties") or {}
         ver = resp.get("Version") or {}
         hwcfg = resp.get("HwCfg") or {}
         status = resp.get("Status") or {}
-        cachevault = resp.get("Cachevault_Info") or resp.get("BBU_Info") or []
+        cachevault = resp.get("Cachevault_Info") or resp.get("BBU_Info") or resp.get("Energy Pack") or []
 
         cv_state = None
         if isinstance(cachevault, list) and cachevault:
@@ -64,9 +64,9 @@ def parse_perccli_outputs(ctrl_json: str, pd_json: str = "", vd_json: str = "", 
         controllers.append({
             "controller_id": cid,
             "model": basics.get("Model") or resp.get("Product Name"),
-            "serial_number": basics.get("Serial Number"),
+            "serial_number": basics.get("Serial Number") or basics.get("Controller Serial Number"),
             "pci_address": basics.get("PCI Address"),
-            "firmware_version": ver.get("Firmware Version") or ver.get("FW Version"),
+            "firmware_version": ver.get("Firmware Version") or ver.get("FW Version") or ver.get("Package Version"),
             "driver_name": ver.get("Driver Name"),
             "driver_version": ver.get("Driver Version"),
             "cache_size": hwcfg.get("On Board Memory Size") or hwcfg.get("NVRAM Size"),
@@ -76,28 +76,42 @@ def parse_perccli_outputs(ctrl_json: str, pd_json: str = "", vd_json: str = "", 
         })
 
         # Inline VD/PD lists if present in `show all J`
-        for vd in resp.get("VD LIST") or []:
+        for vd in resp.get("VD LIST") or resp.get("Virtual Drives") or []:
             virtual_disks.append(_norm_vd(cid, vd))
-        for pd in resp.get("PD LIST") or []:
+        for pd in resp.get("PD LIST") or resp.get("Physical Drives") or []:
             physical_disks.append(_norm_pd(cid, pd))
 
     if pd_json:
         pd_doc = _parse_json_safe(pd_json)
-        seen = {(p["controller_id"], p["eid_slt"]) for p in physical_disks}
+        pd_index: dict[tuple[Any, Any], dict[str, Any]] = {
+            (p["controller_id"], p["eid_slt"]): p for p in physical_disks if p.get("eid_slt") is not None
+        }
         for entry in pd_doc.get("Controllers", []):
             cs = entry.get("Command Status") or {}
             cid = cs.get("Controller", 0)
             resp = entry.get("Response Data") or {}
             for k, val in resp.items():
-                if isinstance(val, list) and k.startswith(("Drive ", "PD LIST")):
+                if isinstance(val, list) and k.startswith(("Drive ", "PD LIST", "Physical Drives")):
                     for pd in val:
-                        if isinstance(pd, dict) and "EID:Slt" in pd:
+                        if isinstance(pd, dict) and ("EID:Slt" in pd or "DID" in pd):
                             norm = _norm_pd(cid, pd)
-                            if (cid, norm["eid_slt"]) not in seen:
+                            key = (cid, norm["eid_slt"])
+                            if key not in pd_index:
                                 physical_disks.append(norm)
-                                seen.add((cid, norm["eid_slt"]))
-                elif isinstance(val, dict) and "Drive Detailed Information" in k:
-                    pass
+                                pd_index[key] = norm
+                elif isinstance(val, dict) and "detailed information" in k.lower():
+                    m_eid = re.search(r"/e([^/\s]+)/s(\d+)", k, re.I) or re.search(r"/s(\d+)", k, re.I)
+                    if m_eid:
+                        eid_slt = f"{m_eid.group(1)}:{m_eid.group(2)}" if len(m_eid.groups()) == 2 else f"-:{m_eid.group(1)}"
+                    else:
+                        eid_slt = None
+                    merged_detail = _parse_pd_detailed_section(cid, eid_slt, val)
+                    dkey = (cid, merged_detail.get("eid_slt") or eid_slt)
+                    if dkey in pd_index:
+                        _merge_pd_detail(pd_index[dkey], merged_detail)
+                    else:
+                        pd_index[dkey] = merged_detail
+                        physical_disks.append(merged_detail)
 
     if vd_json:
         vd_doc = _parse_json_safe(vd_json)
@@ -117,8 +131,8 @@ def parse_perccli_outputs(ctrl_json: str, pd_json: str = "", vd_json: str = "", 
         for entry in bbu_doc.get("Controllers", []):
             cid = (entry.get("Command Status") or {}).get("Controller", 0)
             resp = entry.get("Response Data") or {}
-            info = resp.get("Cachevault_Info") or resp.get("BBU_Info") or []
-            state = info[0].get("State") if isinstance(info, list) and info else None
+            info = resp.get("Cachevault_Info") or resp.get("BBU_Info") or resp.get("Energy Pack") or []
+            state = info[0].get("State") if isinstance(info, list) and info else (info.get("State") if isinstance(info, dict) else None)
             if state:
                 for c in controllers:
                     if c["controller_id"] == cid and not c.get("cachevault_status"):
@@ -129,6 +143,27 @@ def parse_perccli_outputs(ctrl_json: str, pd_json: str = "", vd_json: str = "", 
         "virtual_disks": virtual_disks,
         "physical_disks": physical_disks,
     }
+
+
+def _parse_pd_detailed_section(cid: int, eid_slt: str | None, sec: dict[str, Any]) -> dict[str, Any]:
+    """Flatten PERCCLI2/PERCCLI `Drive ... - Detailed Information` sub-dictionaries."""
+    merged: dict[str, Any] = {"EID:Slt": eid_slt}
+    for _sub_k, sub_v in sec.items():
+        if isinstance(sub_v, dict):
+            for fk, fv in sub_v.items():
+                merged.setdefault(fk, fv)
+    norm = _norm_pd(cid, merged)
+    norm["firmware_version"] = merged.get("Firmware Revision") or merged.get("FW Version")
+    norm["wwn"] = merged.get("WWN")
+    norm["link_speed"] = merged.get("Link Speed") or merged.get("Device Speed")
+    norm["shield_counter"] = merged.get("Shield Counter")
+    return norm
+
+
+def _merge_pd_detail(base: dict[str, Any], detail: dict[str, Any]) -> None:
+    for k, v in detail.items():
+        if v is not None and base.get(k) is None:
+            base[k] = v
 
 
 def _norm_vd(cid: int, vd: dict[str, Any]) -> dict[str, Any]:
@@ -181,6 +216,8 @@ def collect_perccli() -> dict[str, Any]:
 
     c_res = capture([exe, "/cALL", "show", "all", "J"], timeout=30)
     pd_res = capture([exe, "/cALL/eall/sall", "show", "all", "J"], timeout=30)
+    if not pd_res.ok or not pd_res.stdout.strip():
+        pd_res = capture([exe, "/cALL/sall", "show", "all", "J"], timeout=30)
     vd_res = capture([exe, "/cALL/vall", "show", "all", "J"], timeout=30)
     cv_res = capture([exe, "/cALL/cv", "show", "all", "J"], timeout=20)
     if not cv_res.ok:

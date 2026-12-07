@@ -34,40 +34,51 @@ tar -C "$ROOT" \
     --exclude='results' \
     --exclude='settings.json' \
     --exclude='*upload-auth*.json' \
+    --exclude='*workstation*.pem' \
+    --exclude='*workstation*.key' \
+    --exclude='identity.json' \
+    --exclude='private_key.pem' \
+    --exclude='upload_queue' \
+    --exclude='enrollment*.json' \
+    --exclude='.coverage' \
     --exclude='.venv' \
     -cf - . | tar -C "$STAGE/$NAME" -xf -
 
-if [[ -f "$ROOT/docs/examples/upload-auth.example.json" ]]; then
-    mkdir -p "$STAGE/$NAME/docs/examples"
-    cp "$ROOT/docs/examples/upload-auth.example.json" "$STAGE/$NAME/docs/examples/upload-auth.example.json"
-fi
-if [[ -f "$ROOT/schemas/upload-auth.schema.json" ]]; then
-    mkdir -p "$STAGE/$NAME/schemas"
-    cp "$ROOT/schemas/upload-auth.schema.json" "$STAGE/$NAME/schemas/upload-auth.schema.json"
-fi
-
 chmod +x "$STAGE/$NAME/serverfat.sh" "$STAGE/$NAME/scripts/build_package.sh"
-if [[ -f "$STAGE/$NAME/scripts/generate_s3_upload_auth.py" ]]; then
-    chmod +x "$STAGE/$NAME/scripts/generate_s3_upload_auth.py"
-fi
 
 if [[ $OFFLINE_WHEELS -eq 1 ]]; then
     echo "[build_package] Downloading offline Python wheels..."
     mkdir -p "$STAGE/$NAME/packages/wheels"
-    python3 -m pip download -r "$ROOT/requirements.txt" -d "$STAGE/$NAME/packages/wheels"
+    TARGET_PY="${SERVERFAT_TARGET_PY:-3.12}"
+    TARGET_PLAT="${SERVERFAT_TARGET_PLATFORM:-manylinux2014_x86_64}"
+    if ! python3 -m pip download --only-binary=:all: --python-version "$TARGET_PY" --platform "$TARGET_PLAT" -r "$ROOT/requirements.txt" -d "$STAGE/$NAME/packages/wheels" 2>/dev/null; then
+        python3 -m pip download -r "$ROOT/requirements.txt" -d "$STAGE/$NAME/packages/wheels"
+    fi
     (cd "$STAGE/$NAME/packages/wheels" && sha256sum *.whl > SHA256SUMS)
 fi
 
 if [[ $OFFLINE_APT -eq 1 ]]; then
-    echo "[build_package] Downloading Ubuntu APT packages into packages/apt/..."
+    echo "[build_package] Resolving recursive Ubuntu APT dependencies into packages/apt/..."
     mkdir -p "$STAGE/$NAME/packages/apt"
     PKGS=(
-        python3-venv gcc libc6-dev stress-ng sysbench memtester fio
+        python3-venv python3-cryptography gcc libc6-dev stress-ng sysbench memtester fio
         smartmontools nvme-cli iperf3 iputils-ping numactl lm-sensors
         sysstat ipmitool perftest mstflint rasdaemon dmidecode lshw
         pciutils ethtool
     )
-    (cd "$STAGE/$NAME/packages/apt" && apt-get download "${PKGS[@]}" || true)
+    ALL_DEPS=()
+    if command -v apt-cache >/dev/null 2>&1; then
+        mapfile -t ALL_DEPS < <(
+            apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts \
+                --no-breaks --no-replaces --no-enhances "${PKGS[@]}" 2>/dev/null \
+            | awk '/^[a-zA-Z0-9.+_-]+$/{print $1} /^\s*Depends:\s+[^<]/{print $2}' \
+            | sed 's/:any$//' | sort -u
+        )
+    fi
+    if [[ ${#ALL_DEPS[@]} -eq 0 ]]; then
+        ALL_DEPS=("${PKGS[@]}")
+    fi
+    (cd "$STAGE/$NAME/packages/apt" && apt-get download "${ALL_DEPS[@]}")
     if command -v dpkg-scanpackages >/dev/null 2>&1; then
         (cd "$STAGE/$NAME/packages/apt" && dpkg-scanpackages . /dev/null > Packages && gzip -kf Packages)
     fi

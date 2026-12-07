@@ -21,7 +21,7 @@ if [[ $EUID -eq 0 ]]; then
     RUNTIME_DIR="${SERVERFAT_RUNTIME_DIR:-/run/serverfat}"
 else
     STATE_DIR="${SERVERFAT_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/serverfat}"
-    RUNTIME_DIR="${SERVERFAT_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/serverfat}"
+    RUNTIME_DIR="${SERVERFAT_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/serverfat-$(id -u)}"
 fi
 export SERVERFAT_STATE_DIR="$STATE_DIR"
 export SERVERFAT_RUNTIME_DIR="$RUNTIME_DIR"

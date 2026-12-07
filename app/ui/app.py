@@ -30,11 +30,15 @@ from app import __version__, config
 from app.adapters.parsers import collapse_backspaces, parse_memtester
 from app.delivery import (
     UPLOAD_STATUS_LABELS,
-    check_s3_endpoint_connectivity,
+    check_control_plane_connectivity,
+    enroll_installation,
+    get_enrollment_status,
     get_run_delivery_summary,
-    load_and_validate_upload_auth,
+    list_queued_runs,
+    mark_queue_entry,
     read_upload_receipt,
-    upload_run_evidence,
+    sync_upload_queue,
+    upload_run_via_enrollment,
 )
 from app.discovery.health import attach_external_evidence, collect_health_snapshot
 from app.discovery.inventory import discover_hardware
@@ -54,7 +58,7 @@ from app.execution.manager import (
     start_background_run,
     stop_run,
 )
-from app.models import ExecutionStatus, RunState, TestReadinessState, TestSpec
+from app.models import BlockerScope, ExecutionStatus, PreconditionResult, RunState, TestReadinessState, TestSpec
 from app.modules import (
     COMPONENT_CATEGORIES,
     REGISTRY,
@@ -178,6 +182,12 @@ class BmcConfigModal(ModalScreen[dict[str, Any] | None]):
             yield Input(value=str(self.current.get("host", "")), placeholder="https://203.0.113.10", id="bmc-host")
             yield Input(value=str(self.current.get("username", "root")), placeholder="Username", id="bmc-user")
             yield Input(value="", placeholder="Password (never logged or saved)", password=True, id="bmc-pass")
+            yield Select(
+                [("Verify TLS: Off (self-signed iDRAC)", "off"), ("Verify TLS: On (recommended)", "on")],
+                value="on" if self.current.get("verify_tls") else "off",
+                id="bmc-verify-tls",
+            )
+            yield Input(value=str(self.current.get("ca_bundle", "")), placeholder="Optional Redfish CA bundle PEM path", id="bmc-ca-bundle")
             with Horizontal(classes="action-bar"):
                 yield Button("Connect & Verify", id="bmc-save", variant="primary")
                 yield Button("Cancel", id="bmc-cancel")
@@ -187,11 +197,14 @@ class BmcConfigModal(ModalScreen[dict[str, Any] | None]):
             pw = self.query_one("#bmc-pass", Input).value
             if pw:
                 register_secret(pw)
+            ca_val = self.query_one("#bmc-ca-bundle", Input).value.strip()
+            vtls = (str(self.query_one("#bmc-verify-tls", Select).value or "off") == "on") or bool(ca_val)
             self.dismiss({
                 "host": self.query_one("#bmc-host", Input).value.strip(),
                 "username": self.query_one("#bmc-user", Input).value.strip(),
                 "password": pw,
-                "verify_tls": False,
+                "verify_tls": vtls,
+                "ca_bundle": ca_val,
             })
         else:
             self.dismiss(None)
@@ -209,6 +222,7 @@ class UploadReceiptModal(ModalScreen[None]):
         header = rich_escape(
             f"Run ID        : {r.get('run_id', '-')}\n"
             f"Service Tag   : {r.get('service_tag', '-')}\n"
+            f"Installation  : {r.get('installation_id') or '-'}\n"
             f"Project ID    : {r.get('project_id') or '-'}\n"
             f"Destination   : s3://{r.get('bucket') or '-'}/{r.get('key_prefix') or ''} ({r.get('region') or '-'})\n"
             f"Delivery      : {r.get('delivery_status_label') or r.get('delivery_status', '-')}\n"
@@ -241,6 +255,38 @@ class UploadReceiptModal(ModalScreen[None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(None)
+
+
+class EnrollWorkstationModal(ModalScreen[dict[str, str] | None]):
+    """One-time workstation enrollment dialog (token is never persisted)."""
+
+    def __init__(self, current_api_url: str = "", current_project: str = ""):
+        super().__init__()
+        self.current_api_url = current_api_url
+        self.current_project = current_project
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-card"):
+            yield Static("[b]One-Time Workstation Enrollment[/b]")
+            yield Static("Enter the ServerFAT Delivery API URL and administrator single-use token.")
+            yield Input(value=self.current_api_url, placeholder="Delivery API URL (https://...)", id="enroll-api-url")
+            yield Input(value="", placeholder="Single-use enrollment token (sf_enr_...)", password=True, id="enroll-token")
+            yield Input(value="", placeholder="Workstation label (optional)", id="enroll-label")
+            yield Input(value=self.current_project, placeholder="Default project ID (optional)", id="enroll-project")
+            with Horizontal(classes="action-bar"):
+                yield Button("Enroll", id="enroll-save", variant="primary")
+                yield Button("Cancel", id="enroll-cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "enroll-save":
+            self.dismiss({
+                "api_base_url": self.query_one("#enroll-api-url", Input).value.strip(),
+                "token": self.query_one("#enroll-token", Input).value.strip(),
+                "label": self.query_one("#enroll-label", Input).value.strip(),
+                "project_id": self.query_one("#enroll-project", Input).value.strip(),
+            })
+        else:
+            self.dismiss(None)
 
 
 class DurationConfigModal(ModalScreen[dict[str, Any] | None]):
@@ -344,11 +390,16 @@ class ExecutionPreviewModal(ModalScreen[bool]):
             for row in p["ready_rows"] + p["blocked_rows"]:
                 dt.add_row(*row)
             with Horizontal(classes="action-bar"):
+                launch_lbl = (
+                    "Approve & Launch"
+                    if (p.get("needs_extended_approval") and len(p["ready_rows"]) == 0)
+                    else f"Launch Ready Tests ({len(p['ready_rows'])})"
+                )
                 yield Button(
-                    f"Launch Ready Tests ({len(p['ready_rows'])})",
+                    launch_lbl,
                     id="preview-launch",
                     variant="success",
-                    disabled=len(p["ready_rows"]) == 0,
+                    disabled=(len(p["ready_rows"]) == 0 and not p.get("needs_extended_approval")),
                 )
                 yield Button("Back", id="preview-cancel")
 
@@ -425,7 +476,10 @@ class ServerFATApp(App):
         yield Footer()
 
     async def on_mount(self) -> None:
-        self._reload_system_state()
+        if self.sync_execution:
+            self._reload_system_state()
+        else:
+            await asyncio.to_thread(self._reload_system_state)
         self._load_profile_selection(self.selected_profile, reset_durations=True)
         active = get_active_run()
         if active and not self.active_run_dir:
@@ -433,6 +487,12 @@ class ServerFATApp(App):
         await self.navigate_to(self.current_section, focus_content=False)
         self.query_one("#nav-list", ListView).focus()
         self.set_interval(1.5, self._poll_live_monitor)
+
+    async def _reload_system_state_async(self) -> None:
+        if self.sync_execution:
+            self._reload_system_state()
+        else:
+            await asyncio.to_thread(self._reload_system_state)
 
     # ------------------------------------------------------------ System State
     def _reload_system_state(self) -> None:
@@ -645,7 +705,7 @@ class ServerFATApp(App):
             self.exit()
 
     async def action_refresh_data(self) -> None:
-        self._reload_system_state()
+        await self._reload_system_state_async()
         await self.navigate_to("monitor" if self._monitor_mode else self.current_section)
         self.notify("Hardware discovery and readiness refreshed.")
 
@@ -973,7 +1033,11 @@ class ServerFATApp(App):
                           p["ifname"]) for p in (self.inventory.get("network") or {}).get("physical_ports", [])]
                 net_widgets: list[Any] = []
                 if ports:
-                    cur_if = self.run_config.get("network_interface") or ports[0][1]
+                    cur_if = self.run_config.get("network_interface")
+                    if not cur_if:
+                        non_mgmt = [p["ifname"] for p in (self.inventory.get("network") or {}).get("physical_ports", []) if not p.get("is_management")]
+                        cur_if = non_mgmt[0] if non_mgmt else ports[0][1]
+                        self.run_config["network_interface"] = cur_if
                     net_widgets.append(Select(ports, value=cur_if, id="sel-net-iface"))
                 net_widgets.extend([
                     Select([("Direction: TX", "tx"), ("Direction: RX (-R)", "rx"), ("Bidirectional", "bidir")],
@@ -1173,23 +1237,15 @@ class ServerFATApp(App):
     def _format_s3_status_text(self, selected_run_dir: str | None = None) -> str:
         dcfg = config.get_delivery_settings()
         dest_lbl = "Local + AWS S3" if dcfg["destination"] == "local_and_s3" else "Local Only"
-        auth_p = dcfg.get("upload_auth_path") or ""
-        auth_state = "Not configured"
-        if auth_p:
-            val = load_and_validate_upload_auth(
-                auth_p,
-                expected_project_id=dcfg.get("project_id") or None,
-                check_permissions=True,
-                allow_insecure_loopback_for_tests=bool(getattr(self, "_allow_loopback_s3_for_tests", False)),
-            )
-            if val.valid and val.config:
-                auth_state = f"Valid (bucket={val.config.bucket}, run={val.config.run_id}, exp={val.effective_expires_at})"
-            elif val.expired:
-                auth_state = f"Authorization Expired (exp={val.effective_expires_at})"
-            elif val.auth_missing:
-                auth_state = "Authorization file not found"
-            else:
-                auth_state = f"Invalid ({redact('; '.join(val.errors[:1]))})"
+        ws = get_enrollment_status(check_permissions=not bool(getattr(self, "_skip_s3_perm_check_for_tests", False)))
+        api_url = str(dcfg.get("api_base_url") or ws.get("api_base_url") or "").strip()
+        queued_cnt = len(list_queued_runs())
+        if ws["enrolled"] and ws["key_ready"]:
+            ws_state = f"Enrolled ({ws['installation_id']}, key={ws['key_id']})"
+        elif ws["enrolled"]:
+            ws_state = f"Enrolled Key Error ({redact(ws.get('error') or 'key invalid')})"
+        else:
+            ws_state = "Not Enrolled (use Enroll Workstation or CLI)"
 
         deliv_line = "Selected Run: None"
         if selected_run_dir:
@@ -1208,8 +1264,8 @@ class ServerFATApp(App):
 
         return (
             f"Destination: {dest_lbl} | Project: {dcfg.get('project_id') or '-'} | "
-            f"Auto-Upload: {'On' if dcfg.get('auto_upload') else 'Off'}\n"
-            f"Auth Config: {_shorten_path(auth_p, 38) if auth_p else '-'} [{auth_state}]\n"
+            f"Auto-Upload: {'On' if dcfg.get('auto_upload') else 'Off'} | Queue: {queued_cnt} pending\n"
+            f"Workstation: {ws_state} | API: {_shorten_path(api_url, 40) if api_url else '-'}\n"
             f"{deliv_line}"
         )
 
@@ -1267,7 +1323,8 @@ class ServerFATApp(App):
                 classes="field-row",
             ))
             await pane.mount(Horizontal(
-                Input(value=dcfg.get("upload_auth_path") or "", placeholder="Path to upload-auth JSON (chmod 600)", id="in-s3-auth-path"),
+                Input(value=dcfg.get("api_base_url") or "", placeholder="Delivery API URL (https://...)", id="in-s3-api-url"),
+                Button("Enroll Workstation", id="btn-s3-enroll"),
                 Button("Save S3 Config", id="btn-s3-save"),
                 Button("Validate Config", id="btn-s3-validate"),
                 classes="field-row",
@@ -1275,6 +1332,7 @@ class ServerFATApp(App):
             await pane.mount(Horizontal(
                 Button("Upload Evidence", id="btn-s3-upload", variant="primary"),
                 Button("Retry Failed Upload", id="btn-s3-retry"),
+                Button("Sync Queue", id="btn-s3-sync"),
                 Button("View Upload Receipt", id="btn-s3-receipt"),
                 classes="action-bar",
             ))
@@ -1438,14 +1496,45 @@ class ServerFATApp(App):
         except Exception:
             return None
 
+    def _update_toggle_ui_in_place(self, table_id: str, tid: str, checked: bool) -> bool:
+        try:
+            dt = self.query_one(f"#{table_id}", DataTable)
+            col_key = dt.ordered_columns[0].key
+            dt.update_cell(tid, col_key, "[x]" if checked else "[ ]")
+            if table_id == "insp-table":
+                prof = self._current_profile_dict()
+                ready_cnt = sum(
+                    1 for t in self.inspection_selected
+                    if t in REGISTRY and self._safe_readiness(REGISTRY[t], prof).ready
+                )
+                blk_cnt = len(self.inspection_selected) - ready_cnt
+                est = estimate_inspection_duration(self.inspection_selected, prof, self.run_config, REGISTRY, inventory=self.inventory)
+                dur_lbl = (
+                    f"{format_duration_human(est['total_low_s'])}..{format_duration_human(est['total_high_s'])} (uncertain)"
+                    if est.get("uncertain") else format_duration_human(est["total_ready_s"])
+                )
+                self.query_one("#insp-summary-bar", Static).update(
+                    f"Selected: [b]{len(self.inspection_selected)}[/b]  |  "
+                    f"Ready: [green]{ready_cnt}[/green]  |  Blocked/Not Ready: [yellow]{blk_cnt}[/yellow]  |  "
+                    f"Duration Plan: [b]{dur_lbl}[/b]  "
+                    f"(Ready Known+Est: {format_duration_human(est['total_ready_s'])})"
+                )
+            return True
+        except Exception:
+            return False
+
     async def _toggle_table_test(self, table_id: str, selected_list: list[str]) -> None:
         tid = self._current_table_test_id(table_id)
         if not tid:
             return
         if tid in selected_list:
             selected_list.remove(tid)
+            checked = False
         else:
             selected_list.append(tid)
+            checked = True
+        if self._update_toggle_ui_in_place(table_id, tid, checked):
+            return
         if table_id == "insp-table":
             await self._render_inspection()
         elif table_id == "comp-table":
@@ -1456,17 +1545,23 @@ class ServerFATApp(App):
             tid = str(event.row_key.value)
             if tid in self.inspection_selected:
                 self.inspection_selected.remove(tid)
+                checked = False
             else:
                 self.inspection_selected.append(tid)
-            await self._render_inspection()
+                checked = True
+            if not self._update_toggle_ui_in_place("insp-table", tid, checked):
+                await self._render_inspection()
         elif event.data_table.id == "comp-table" and event.row_key.value:
             tid = str(event.row_key.value)
             lst = self.component_selected.setdefault(self.active_component_tab, [])
             if tid in lst:
                 lst.remove(tid)
+                checked = False
             else:
                 lst.append(tid)
-            await self._render_components()
+                checked = True
+            if not self._update_toggle_ui_in_place("comp-table", tid, checked):
+                await self._render_components()
         elif event.data_table.id == "runs-table" and event.row_key.value:
             self._refresh_s3_status_box(str(event.row_key.value))
 
@@ -1537,6 +1632,19 @@ class ServerFATApp(App):
             await self.navigate_to("components", subtab="network")
         elif pre.action_target == "redundancy":
             await self.navigate_to("redundancy")
+        elif pre.action_target == "config:extended_approval":
+            async def _on_ext_fix(ok: bool | None) -> None:
+                if ok:
+                    self.run_config["allow_extended_stability"] = True
+                    self.notify("Extended stability approval recorded.")
+                    await self.navigate_to(self.current_section)
+            self.push_screen(
+                ConfirmModal(
+                    "Explicit Extended Stability Approval Required",
+                    f"{pre.reason}\n\nAuthorize extended-duration/extended-intensity execution for this run?",
+                ),
+                _on_ext_fix,
+            )
         else:
             self.notify(pre.remediation or pre.reason or "No automated remediation available.")
 
@@ -1690,6 +1798,10 @@ class ServerFATApp(App):
 
         isk = str(prof.get("inspection_scope") or "controlled_performance")
         isk_lbl = PROFILE_SCOPE_LABELS.get(isk, isk)
+        needs_ext_approval = bool(
+            (prof.get("requires_extended_approval") and not self.run_config.get("allow_extended_stability"))
+            or any(getattr(pre, "action_target", "") == "config:extended_approval" for pre in readiness_map.values() if not pre.ready)
+        )
 
         preview = {
             "title": title,
@@ -1700,6 +1812,7 @@ class ServerFATApp(App):
             "ready_ids": ready_ids,
             "ready_rows": ready_rows,
             "blocked_rows": blocked_rows,
+            "needs_extended_approval": needs_ext_approval,
             "duration_summary": dur_summary,
             "intensity_summary": intensity_summary,
             "memory_summary": memory_summary,
@@ -1723,7 +1836,7 @@ class ServerFATApp(App):
         async def _on_launch(confirmed: bool | None) -> None:
             if not confirmed:
                 return
-            if prof.get("requires_extended_approval") and not self.run_config.get("allow_extended_stability"):
+            if needs_ext_approval:
                 async def _on_ext(ext_ok: bool | None) -> None:
                     if ext_ok:
                         self.run_config["allow_extended_stability"] = True
@@ -1754,40 +1867,41 @@ class ServerFATApp(App):
             launch_cfg.setdefault("evidence_destination", dcfg["destination"])
             if dcfg.get("project_id") and not launch_cfg.get("project_id"):
                 launch_cfg["project_id"] = dcfg["project_id"]
-            if dcfg.get("upload_auth_path") and not launch_cfg.get("upload_auth_path"):
-                launch_cfg["upload_auth_path"] = dcfg["upload_auth_path"]
             if "auto_upload" not in launch_cfg:
                 launch_cfg["auto_upload"] = dcfg.get("auto_upload", False)
             if dcfg.get("bandwidth_limit_kbps") and not launch_cfg.get("upload_bandwidth_kbps"):
                 launch_cfg["upload_bandwidth_kbps"] = dcfg["bandwidth_limit_kbps"]
-            if launch_cfg.get("evidence_destination") == "local_and_s3" and launch_cfg.get("upload_auth_path") and not launch_cfg.get("authorized_run_id"):
-                stag_cur = str((self.inventory.get("system_identity") or {}).get("service_tag") or "").strip()
-                aval = load_and_validate_upload_auth(
-                    launch_cfg["upload_auth_path"],
-                    expected_project_id=launch_cfg.get("project_id") or None,
-                    expected_service_tag=stag_cur or None,
-                )
-                if aval.valid and aval.config:
-                    launch_cfg["authorized_run_id"] = aval.config.run_id
-                    if not launch_cfg.get("project_id"):
-                        launch_cfg["project_id"] = aval.config.project_id
 
-            run_dir, state, _, _ = create_run_workspace(
-                profile_name,
-                selected_tests=selected_tests,
-                run_config=launch_cfg,
-                bmc_cfg=self.bmc_cfg,
-                inventory=self.inventory,
-                env_report=self.env_report,
-                profile_modified=profile_modified,
-                profile_modifications=profile_modifications,
+            run_dir, state, _, _ = (
+                create_run_workspace(
+                    profile_name,
+                    selected_tests=selected_tests,
+                    run_config=launch_cfg,
+                    bmc_cfg=self.bmc_cfg,
+                    inventory=self.inventory,
+                    env_report=self.env_report,
+                    profile_modified=profile_modified,
+                    profile_modifications=profile_modifications,
+                )
+                if self.sync_execution
+                else await asyncio.to_thread(
+                    create_run_workspace,
+                    profile_name,
+                    selected_tests=selected_tests,
+                    run_config=launch_cfg,
+                    bmc_cfg=self.bmc_cfg,
+                    inventory=self.inventory,
+                    env_report=self.env_report,
+                    profile_modified=profile_modified,
+                    profile_modifications=profile_modifications,
+                )
             )
             self.active_run_dir = run_dir
             if self.sync_execution:
                 run_worker_sync(run_dir, bmc_cfg=self.bmc_cfg)
                 self.notify(f"Run {state.run_id} finished.")
             else:
-                start_background_run(run_dir)
+                start_background_run(run_dir, bmc_cfg=self.bmc_cfg)
                 self.notify(f"Started detached run {state.run_id}")
             await self.navigate_to("monitor")
         except Exception as exc:
@@ -1858,8 +1972,8 @@ class ServerFATApp(App):
         elif bid == "btn-install-deps":
             self._handle_install_deps()
         elif bid == "btn-scan-vendor":
-            res = extract_vendor_packages()
-            self._reload_system_state()
+            res = extract_vendor_packages() if self.sync_execution else await asyncio.to_thread(extract_vendor_packages)
+            await self._reload_system_state_async()
             await self._render_setup()
             self.notify(f"Vendor scan: extracted={len(res['extracted'])}, errors={len(res['errors'])}")
         elif bid == "btn-set-evidence":
@@ -1871,7 +1985,7 @@ class ServerFATApp(App):
             self.push_screen(BmcConfigModal(self.bmc_cfg), self._on_bmc_cfg)
         elif bid == "btn-toggle-vm-val":
             self.run_config["software_validation_mode"] = not bool(self.run_config.get("software_validation_mode"))
-            self._reload_system_state()
+            await self._reload_system_state_async()
             await self._render_setup()
             self.notify(
                 "VM Software Validation Mode ENABLED (not hardware qualification)."
@@ -1931,7 +2045,7 @@ class ServerFATApp(App):
             prof = self._current_profile_dict()
             self.inspection_selected = [
                 s.test_id for s in REGISTRY.values()
-                if resolve_test_readiness(s, self.env_report, self.inventory, prof, self.run_config).ready
+                if self._safe_readiness(s, prof).ready
             ]
             await self._render_inspection()
         elif bid == "btn-insp-fix":
@@ -1954,10 +2068,14 @@ class ServerFATApp(App):
                 obs[tid] = {"outcome": outcome, "notes": notes}
             self.run_config["assisted_confirmations"] = confs
             self.run_config["assisted_observations"] = obs
-            await self._launch_run("full-fat", sel)
+            assist_prof = self.selected_profile if self.selected_profile != "custom" else "standard"
+            await self._launch_run(assist_prof, sel)
         elif bid == "btn-stop-run":
             if self.active_run_dir:
-                stop_run(self.active_run_dir)
+                if self.sync_execution:
+                    stop_run(self.active_run_dir)
+                else:
+                    await asyncio.to_thread(stop_run, self.active_run_dir)
                 self.notify("Stop signal sent to active worker.")
                 self._poll_live_monitor()
         elif bid == "btn-mon-log-mode":
@@ -1970,11 +2088,11 @@ class ServerFATApp(App):
                 await self._resume_run_dir(self.active_run_dir)
         elif bid == "btn-gen-report":
             for rdir in self._selected_run_dirs()[:1]:
-                out = generate_reports(Path(rdir))
+                out = generate_reports(Path(rdir)) if self.sync_execution else await asyncio.to_thread(generate_reports, Path(rdir))
                 self.notify(f"Generated: {out['report_html']}")
         elif bid == "btn-export-zip":
             for rdir in self._selected_run_dirs()[:1]:
-                zp = export_run_archive(Path(rdir))
+                zp = export_run_archive(Path(rdir)) if self.sync_execution else await asyncio.to_thread(export_run_archive, Path(rdir))
                 self.notify(f"Exported ZIP: {zp}")
         elif bid == "btn-resume-run":
             for rdir in self._selected_run_dirs()[:1]:
@@ -1986,12 +2104,17 @@ class ServerFATApp(App):
             if len(sel) < 2:
                 self.notify("Select at least 2 runs to compare.", severity="warning")
                 return
-            out = compare_runs(sel, config.results_root() / "comparisons")
+            cmp_dir = config.results_root() / "comparisons"
+            out = compare_runs(sel, cmp_dir) if self.sync_execution else await asyncio.to_thread(compare_runs, sel, cmp_dir)
             self.notify(f"Comparison report written: {out['html_path']}")
+        elif bid == "btn-s3-enroll":
+            self._open_enroll_modal()
         elif bid == "btn-s3-save":
             self._save_s3_inputs()
         elif bid == "btn-s3-validate":
             self._validate_s3_inputs()
+        elif bid == "btn-s3-sync":
+            await self._sync_offline_queue()
         elif bid in ("btn-s3-upload", "btn-s3-retry"):
             await self._upload_selected_run(retry=(bid == "btn-s3-retry"))
         elif bid == "btn-s3-receipt":
@@ -2019,7 +2142,7 @@ class ServerFATApp(App):
                 if self.sync_execution:
                     run_worker_sync(self.active_run_dir, test_ids=queue, bmc_cfg=self.bmc_cfg)
                 else:
-                    start_background_run(self.active_run_dir, test_ids=queue)
+                    start_background_run(self.active_run_dir, test_ids=queue, bmc_cfg=self.bmc_cfg)
                 self.notify(f"Resumed {len(queue)} test(s). {' '.join(notes)}")
                 await self.navigate_to("monitor")
             except Exception as exc:
@@ -2068,12 +2191,12 @@ class ServerFATApp(App):
         dest = str(self.query_one("#sel-s3-dest", Select).value or "local_only")
         pid = self.query_one("#in-s3-project", Input).value.strip()
         auto = str(self.query_one("#sel-s3-auto", Select).value or "off") == "on"
-        auth_p = self.query_one("#in-s3-auth-path", Input).value.strip()
+        api_url = self.query_one("#in-s3-api-url", Input).value.strip()
         return {
             "destination": dest,
             "project_id": pid,
             "auto_upload": auto,
-            "upload_auth_path": auth_p,
+            "api_base_url": api_url,
         }
 
     def _refresh_s3_status_box(self, run_dir: str | None = None) -> None:
@@ -2094,39 +2217,103 @@ class ServerFATApp(App):
             self.notify(f"Invalid S3 config: {redact(str(exc))}", severity="error")
             return None
 
+    def _open_enroll_modal(self) -> None:
+        dcfg = config.get_delivery_settings()
+        cur_api = dcfg.get("api_base_url") or ""
+        cur_proj = dcfg.get("project_id") or ""
+
+        async def _after_enroll(vals: dict[str, str] | None) -> None:
+            if not vals:
+                return
+            try:
+                allow_lb = bool(getattr(self, "_allow_loopback_s3_for_tests", False))
+                res = (
+                    enroll_installation(
+                        vals["api_base_url"],
+                        vals["token"],
+                        label=vals.get("label", ""),
+                        default_project_id=vals.get("project_id", ""),
+                        allow_insecure_loopback_for_tests=allow_lb,
+                    )
+                    if self.sync_execution
+                    else await asyncio.to_thread(
+                        enroll_installation,
+                        vals["api_base_url"],
+                        vals["token"],
+                        label=vals.get("label", ""),
+                        default_project_id=vals.get("project_id", ""),
+                        allow_insecure_loopback_for_tests=allow_lb,
+                    )
+                )
+                self.notify(f"Enrolled workstation {res['installation_id']}")
+                await self._render_reports()
+            except Exception as exc:
+                self.notify(f"Enrollment failed: {redact(str(exc))}", severity="error")
+
+        self.push_screen(EnrollWorkstationModal(cur_api, cur_proj), _after_enroll)
+
     def _validate_s3_inputs(self) -> None:
         saved = self._save_s3_inputs()
         if saved is None:
             return
-        sel = self._selected_run_dirs()[:1]
-        st_raw = read_json(Path(sel[0]) / "run-state.json", {}) if sel else {}
-        val = load_and_validate_upload_auth(
-            saved.get("upload_auth_path"),
-            expected_project_id=saved.get("project_id") or None,
-            expected_service_tag=(st_raw or {}).get("service_tag"),
-            expected_run_id=(st_raw or {}).get("run_id"),
-            check_permissions=True,
-            allow_insecure_loopback_for_tests=bool(getattr(self, "_allow_loopback_s3_for_tests", False)),
-        )
+        ws = get_enrollment_status(check_permissions=not bool(getattr(self, "_skip_s3_perm_check_for_tests", False)))
+        api_url = (saved.get("api_base_url") or ws.get("api_base_url") or "").strip()
+        pid = (saved.get("project_id") or "").strip()
+        errs: list[str] = []
+        if not ws["enrolled"]:
+            errs.append("Workstation is not enrolled.")
+        elif not ws["key_ready"]:
+            errs.append(ws.get("error") or "Private key error.")
+        if not api_url:
+            errs.append("Delivery API URL is missing.")
+        if pid and ws.get("allowed_projects") and pid not in ws["allowed_projects"]:
+            errs.append(f"Project '{pid}' is not in allowed_projects {ws['allowed_projects']}.")
         try:
             log = self.query_one("#log-box", RichLog)
-            if val.valid and val.config:
-                msg = (
-                    f"S3 Auth VALID: bucket={val.config.bucket} prefix={val.config.key_prefix} "
-                    f"expires={val.effective_expires_at} objects={len(val.config.objects)}"
-                )
+            if not errs:
+                msg = f"S3 Delivery VALID: installation={ws['installation_id']} key={ws['key_id']} api={api_url}"
                 if not get_active_run():
-                    _, conn_msg = check_s3_endpoint_connectivity(val.config.bucket, val.config.region, timeout_s=3.0)
+                    _, conn_msg = check_control_plane_connectivity(
+                        api_url,
+                        ca_bundle=saved.get("ca_bundle") or ws.get("ca_bundle") or "",
+                        timeout_s=3.0,
+                        allow_insecure_loopback_for_tests=bool(getattr(self, "_allow_loopback_s3_for_tests", False)),
+                    )
                     msg += f" | {conn_msg}"
                 log.write(msg)
-                self.notify("S3 upload authorization validated.")
+                self.notify("Workstation enrollment & S3 delivery config validated.")
             else:
-                err_txt = redact("; ".join(val.errors))
-                log.write(f"S3 Auth INVALID: {err_txt}")
-                self.notify(f"S3 Auth invalid: {err_txt}", severity="error")
+                err_txt = redact("; ".join(errs))
+                log.write(f"S3 Delivery INVALID: {err_txt}")
+                self.notify(f"S3 config invalid: {err_txt}", severity="error")
         except Exception:
             pass
         self._refresh_s3_status_box()
+
+    async def _sync_offline_queue(self) -> None:
+        allow_lb = bool(getattr(self, "_allow_loopback_s3_for_tests", False))
+        skip_perm = bool(getattr(self, "_skip_s3_perm_check_for_tests", False))
+        try:
+            res = (
+                sync_upload_queue(force=True, allow_insecure_loopback_for_tests=allow_lb, check_permissions=not skip_perm)
+                if self.sync_execution
+                else await asyncio.to_thread(
+                    sync_upload_queue,
+                    force=True,
+                    allow_insecure_loopback_for_tests=allow_lb,
+                    check_permissions=not skip_perm,
+                )
+            )
+            if res.get("blocked"):
+                self.notify(str(res.get("reason") or "Sync blocked"), severity="warning")
+            else:
+                self.notify(
+                    f"Queue sync: succeeded={res['succeeded']}, failed={res['failed']}",
+                    severity="information" if res.get("ok") else "warning",
+                )
+            await self._render_reports()
+        except Exception as exc:
+            self.notify(f"Queue sync failed: {redact(str(exc))}", severity="error")
 
     async def _upload_selected_run(self, *, retry: bool = False) -> None:
         sel = self._selected_run_dirs()[:1]
@@ -2137,7 +2324,6 @@ class ServerFATApp(App):
         if saved is None:
             return
         run_dir = Path(sel[0])
-        auth_p = saved.get("upload_auth_path") or None
         pid = saved.get("project_id") or None
         try:
             self.query_one("#s3-status-box", Static).update(
@@ -2147,13 +2333,16 @@ class ServerFATApp(App):
             pass
 
         def _do_upload() -> dict[str, Any]:
-            return upload_run_evidence(
+            res = upload_run_via_enrollment(
                 run_dir,
-                auth_path=auth_p,
                 project_id=pid,
                 allow_insecure_loopback_for_tests=bool(getattr(self, "_allow_loopback_s3_for_tests", False)),
                 check_permissions=not bool(getattr(self, "_skip_s3_perm_check_for_tests", False)),
             )
+            run_id = str((res.get("state") or {}).get("run_id") or run_dir.name)
+            if res.get("ok"):
+                mark_queue_entry(run_id, status="completed", error="")
+            return res
 
         try:
             res = _do_upload() if self.sync_execution else await asyncio.to_thread(_do_upload)
@@ -2194,8 +2383,8 @@ class ServerFATApp(App):
         async def _after_confirm(ok: bool | None) -> None:
             if not ok:
                 return
-            res = install_supported_packages()
-            self._reload_system_state()
+            res = install_supported_packages() if self.sync_execution else await asyncio.to_thread(install_supported_packages)
+            await self._reload_system_state_async()
             await self._render_setup()
             try:
                 log = self.query_one("#log-box", RichLog)
@@ -2215,7 +2404,7 @@ class ServerFATApp(App):
             return
         try:
             p = config.set_results_root(val)
-            self._reload_system_state()
+            await self._reload_system_state_async()
             await self._render_setup()
             self.notify(f"Evidence directory set to {p}")
         except Exception as exc:
@@ -2224,7 +2413,7 @@ class ServerFATApp(App):
     async def _on_bmc_cfg(self, cfg: dict[str, Any] | None) -> None:
         if cfg is not None:
             self.bmc_cfg = cfg
-            self._reload_system_state()
+            await self._reload_system_state_async()
             await self._render_setup()
 
     def _on_attach_ext(self, path_str: str | None) -> None:

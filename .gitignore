@@ -23,12 +23,25 @@ env/
 *id_ed25519*
 settings.json
 *upload-auth*.json
-!docs/examples/upload-auth.example.json
-!schemas/upload-auth.schema.json
+identity.json
+private_key.pem
+upload_queue/
 upload-state.json
 upload-receipt.json
 upload-manifest.json
 upload.lock
+.coverage
+coverage.xml
+htmlcov/
+aws/terraform/.terraform/
+aws/terraform/.terraform.lock.hcl
+aws/terraform/build/
+aws/terraform/*.tfplan
+*.tfstate
+*.tfstate.*
+aws/terraform/terraform.tfstate*
+aws/terraform/environments/*.tfvars
+!aws/terraform/environments/*.tfvars.example
 
 # Test outputs, evidence, logs, vendor captures & release archives
 result/

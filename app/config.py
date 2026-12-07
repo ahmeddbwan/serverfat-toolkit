@@ -76,6 +76,22 @@ def settings_file() -> Path:
     return state_dir() / "settings.json"
 
 
+def workstation_dir() -> Path:
+    return state_dir() / "workstation"
+
+
+def workstation_identity_file() -> Path:
+    return workstation_dir() / "identity.json"
+
+
+def workstation_key_file() -> Path:
+    return workstation_dir() / "private_key.pem"
+
+
+def upload_queue_dir() -> Path:
+    return state_dir() / "upload_queue"
+
+
 # Backward-compatible module-level defaults
 TOOLKIT_DIR = toolkit_dir()
 PROFILES_DIR = profiles_dir()
@@ -137,13 +153,32 @@ UPLOAD_DESTINATIONS = ("local_only", "local_and_s3")
 _DEFAULT_DELIVERY_SETTINGS: dict[str, Any] = {
     "destination": "local_only",
     "project_id": "",
-    "upload_auth_path": "",
+    "api_base_url": "",
+    "ca_bundle": "",
     "auto_upload": False,
     "bandwidth_limit_kbps": None,
     "connect_timeout_s": 15,
     "read_timeout_s": 120,
     "max_retries": 3,
+    "multipart_threshold_mb": 64,
+    "multipart_part_size_mb": 16,
 }
+
+
+def _validate_api_base_url(url: str) -> str:
+    raw = str(url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if scheme != "https" and not (scheme == "http" and host in ("127.0.0.1", "localhost", "::1")):
+        raise ValueError(f"api_base_url must use https:// (got '{raw}').")
+    if not parts.netloc or parts.username or parts.password:
+        raise ValueError(f"Invalid api_base_url '{raw}'.")
+    return raw
 
 
 def get_delivery_settings() -> dict[str, Any]:
@@ -158,8 +193,10 @@ def get_delivery_settings() -> dict[str, Any]:
             out["destination"] = str(raw["destination"])
         if raw.get("project_id") is not None:
             out["project_id"] = str(raw["project_id"]).strip()
-        if raw.get("upload_auth_path") is not None:
-            out["upload_auth_path"] = str(raw["upload_auth_path"]).strip()
+        if raw.get("api_base_url") is not None:
+            out["api_base_url"] = str(raw["api_base_url"]).strip().rstrip("/")
+        if raw.get("ca_bundle") is not None:
+            out["ca_bundle"] = str(raw["ca_bundle"]).strip()
         if "auto_upload" in raw:
             out["auto_upload"] = bool(raw["auto_upload"])
         bw = raw.get("bandwidth_limit_kbps")
@@ -169,7 +206,13 @@ def get_delivery_settings() -> dict[str, Any]:
                 out["bandwidth_limit_kbps"] = bw_int if bw_int > 0 else None
             except (TypeError, ValueError):
                 pass
-        for key, lo, hi in (("connect_timeout_s", 1, 120), ("read_timeout_s", 5, 1800), ("max_retries", 0, 10)):
+        for key, lo, hi in (
+            ("connect_timeout_s", 1, 120),
+            ("read_timeout_s", 5, 1800),
+            ("max_retries", 0, 10),
+            ("multipart_threshold_mb", 5, 4096),
+            ("multipart_part_size_mb", 5, 512),
+        ):
             if key in raw and raw[key] is not None:
                 try:
                     out[key] = max(lo, min(hi, int(raw[key])))
@@ -194,9 +237,11 @@ def save_delivery_settings(updates: dict[str, Any]) -> dict[str, Any]:
             from app.delivery.auth import validate_project_id
             validate_project_id(pid)
         current["project_id"] = pid
-    if "upload_auth_path" in updates and updates["upload_auth_path"] is not None:
-        ap = str(updates["upload_auth_path"]).strip()
-        current["upload_auth_path"] = str(Path(ap).expanduser()) if ap else ""
+    if "api_base_url" in updates and updates["api_base_url"] is not None:
+        current["api_base_url"] = _validate_api_base_url(str(updates["api_base_url"]))
+    if "ca_bundle" in updates and updates["ca_bundle"] is not None:
+        cb = str(updates["ca_bundle"]).strip()
+        current["ca_bundle"] = str(Path(cb).expanduser()) if cb else ""
     if "auto_upload" in updates and updates["auto_upload"] is not None:
         current["auto_upload"] = bool(updates["auto_upload"])
     if "bandwidth_limit_kbps" in updates:
@@ -208,7 +253,13 @@ def save_delivery_settings(updates: dict[str, Any]) -> dict[str, Any]:
             if bw_int < 0:
                 raise ValueError("bandwidth_limit_kbps must be positive or empty.")
             current["bandwidth_limit_kbps"] = bw_int or None
-    for key, lo, hi in (("connect_timeout_s", 1, 120), ("read_timeout_s", 5, 1800), ("max_retries", 0, 10)):
+    for key, lo, hi in (
+        ("connect_timeout_s", 1, 120),
+        ("read_timeout_s", 5, 1800),
+        ("max_retries", 0, 10),
+        ("multipart_threshold_mb", 5, 4096),
+        ("multipart_part_size_mb", 5, 512),
+    ):
         if key in updates and updates[key] is not None:
             val = int(updates[key])
             if not (lo <= val <= hi):

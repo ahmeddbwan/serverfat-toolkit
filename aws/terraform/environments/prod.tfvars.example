@@ -1,0 +1,9 @@
+environment                = "prod"
+aws_region                 = "eu-central-1"
+evidence_bucket_name       = "replace-with-unique-serverfat-prod-evidence"
+kms_key_arn                = ""
+# CAUTION: Leave enable_object_lock = false unless Compliance/Governance retention is explicitly approved by the owner.
+enable_object_lock         = false
+object_lock_retention_days = 365
+url_ttl_seconds            = 900
+

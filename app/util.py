@@ -53,13 +53,15 @@ _SECRET_PATTERNS = [
     re.compile(r"(?i)(--(?:bmc-password|password)=)(\S+)"),
     re.compile(r"(?i)(Basic\s+|Bearer\s+)([A-Za-z0-9+/=._-]{8,})"),
     re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)"),
-    re.compile(r"(?i)(X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|aws_secret_access_key|aws_session_token)(\"?\s*[:=]\s*\"?)([^\s\",}&]+)"),
+    re.compile(r"(?i)(X-Amz-Signature|X-Amz-Security-Token|X-Amz-Credential|X-ServerFAT-Signature|aws_secret_access_key|aws_session_token)(\"?\s*[:=]\s*\"?)([^\s\",}&]+)"),
     re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b"),
+    re.compile(r"\bsf_enr_[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
 ]
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)password|passwd|secret|auth_token|x-auth-token|token|authorization|credential|api_key|"
-    r"put_url|head_url|presigned_url|signed_url|upload_url|aws_secret|aws_session|aws_access_key|"
-    r"x-amz-signature|x-amz-security-token"
+    r"put_url|head_url|presigned_url|signed_url|upload_url|upload_urls|part_urls|aws_secret|aws_session|aws_access_key|"
+    r"x-amz-signature|x-amz-security-token|x-serverfat-signature|private_key|private_key_pem|enrollment_token"
 )
 
 
@@ -87,6 +89,8 @@ def redact(text: str) -> str:
     text = _SECRET_PATTERNS[4].sub(lambda m: m.group(1) + "********" + m.group(3), text)
     text = _SECRET_PATTERNS[5].sub(lambda m: m.group(1) + m.group(2) + "********", text)
     text = _SECRET_PATTERNS[6].sub("********", text)
+    text = _SECRET_PATTERNS[7].sub("********", text)
+    text = _SECRET_PATTERNS[8].sub("********", text)
     return text
 
 
@@ -150,13 +154,13 @@ def read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
-def write_text(path: Path, text: str) -> None:
+def write_text(path: Path, text: str, *, redact_secrets: bool = True) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as fh:
-            fh.write(redact(text))
+            fh.write(redact(text) if redact_secrets else text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -332,10 +336,17 @@ def spawn_workload(argv: Iterable[str], *, stdout: Any = None, stderr: Any = Non
     )
     if registry is not None:
         try:
-            data = read_json(registry, []) or []
-            data.append({"pid": proc.pid, "pgid": proc.pid, "starttime": _proc_starttime(proc.pid),
-                         "argv0": os.path.basename(str(list(argv)[0])), "name": name})
-            write_json(registry, data)
+            from app.contracts import WorkloadEntry, append_workload_entry
+            append_workload_entry(
+                registry,
+                WorkloadEntry(
+                    pid=proc.pid,
+                    pgid=proc.pid,
+                    starttime=_proc_starttime(proc.pid),
+                    argv0=os.path.basename(str(list(argv)[0])),
+                    name=name,
+                ),
+            )
         except Exception:
             pass
     return proc
@@ -343,8 +354,9 @@ def spawn_workload(argv: Iterable[str], *, stdout: Any = None, stderr: Any = Non
 
 def reap_registered_workloads(registry: Path) -> list[int]:
     """SIGKILL any still-running registered workload process group (start-time checked against pid reuse)."""
+    from app.contracts import read_workload_entries
     killed: list[int] = []
-    for ent in read_json(registry, []) or []:
+    for ent in read_workload_entries(registry):
         pid = ent.get("pid")
         if not isinstance(pid, int) or pid <= 1:
             continue

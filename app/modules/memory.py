@@ -706,18 +706,93 @@ def _build_stream_plan(profile: dict[str, Any], inventory: dict[str, Any], run_c
     )
 
 
+def _parse_cache_size_bytes(raw: Any) -> int | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return int(raw)
+    s = str(raw or "").strip().upper()
+    if not s:
+        return None
+    m = __import__("re").match(r"^([0-9.]+)\s*(K|KI?B|M|MI?B|G|GI?B)?$", s)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2) or ""
+    if unit.startswith("G"):
+        return int(val * 1024**3)
+    if unit.startswith("M"):
+        return int(val * 1024**2)
+    if unit.startswith("K"):
+        return int(val * 1024)
+    return int(val)
+
+
+def _detect_total_llc_bytes(inventory: dict[str, Any]) -> int | None:
+    """Estimate total L3/LLC cache bytes across all sockets so STREAM exceeds 4x LLC."""
+    cpu = inventory.get("cpu") or {}
+    topo = cpu.get("topology") or {}
+    sockets = max(1, int(cpu.get("sockets") or 1))
+    for ch in topo.get("cache_hierarchy") or []:
+        if not isinstance(ch, dict):
+            continue
+        lvl = str(ch.get("level") or ch.get("name") or "").upper()
+        if "L3" in lvl or "3" == lvl:
+            b = _parse_cache_size_bytes(ch.get("all_size") or ch.get("total_bytes") or ch.get("size"))
+            if b:
+                # lscpu -C often reports aggregate L3 ("165M") or per-instance ("82.5M (2 instances)")
+                inst = int(ch.get("instances") or 1)
+                return b * inst if (inst > 1 and not ch.get("all_size")) else b
+    p_l3 = Path("/sys/devices/system/cpu/cpu0/cache/index3/size")
+    if p_l3.is_file():
+        per_sock = _parse_cache_size_bytes(p_l3.read_text(errors="replace").strip())
+        if per_sock:
+            return per_sock * sockets
+    return None
+
+
+def _compute_stream_elements(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    params = (profile.get("tests") or {}).get("parameters") or {}
+    explicit = run_config.get("stream_elements") or params.get("stream_elements")
+    total_llc = _detect_total_llc_bytes(inventory)
+    avail_bytes = int(meminfo().get("MemAvailable") or (inventory.get("memory") or {}).get("os_available_bytes") or 0)
+    if explicit:
+        elems = max(1024, int(explicit))
+    else:
+        min_ws = 192 * _MIB
+        target_ws = max(min_ws, (4 * total_llc) if total_llc else min_ws)
+        if avail_bytes > 0:
+            safe_cap = max(24 * _MIB, int(avail_bytes * 0.25))
+            target_ws = min(target_ws, safe_cap)
+        elems = max(8388608 if target_ws >= min_ws else 1048576, target_ws // 24)
+    ws_bytes = elems * 24
+    meta = {
+        "working_set_mb": round(ws_bytes / _MIB, 1),
+        "detected_total_llc_mb": round(total_llc / _MIB, 1) if total_llc else None,
+        "llc_ratio": round(ws_bytes / total_llc, 2) if total_llc else None,
+    }
+    return elems, meta
+
+
 def _run_stream_numa(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], evidence_dir: Path | None = None,
                      guard: Any = None, **_: Any) -> dict[str, Any]:
     stream_exe = which("stream")
     if not stream_exe:
         raise RuntimeError("STREAM binary not built")
     params = (profile.get("tests") or {}).get("parameters") or {}
-    elems = int(run_config.get("stream_elements") or params.get("stream_elements") or 8388608)
+    elems, ws_meta = _compute_stream_elements(profile, inventory, run_config)
     iters = int(run_config.get("stream_iterations") or params.get("stream_iterations") or 10)
     rc, out, err = _guarded_run(guard, [stream_exe, "-n", str(elems), "-t", str(iters)], 600)
     if rc != 0:
         raise RuntimeError(f"stream failed (rc={rc}): {err}")
     parsed = parse_stream(out)
+    parsed.update(ws_meta)
+    lims: list[str] = []
+    if ws_meta.get("llc_ratio") is not None and float(ws_meta["llc_ratio"]) < 3.9:
+        lims.append(
+            f"STREAM working set ({ws_meta['working_set_mb']} MiB) is {ws_meta['llc_ratio']}x LLC "
+            f"({ws_meta['detected_total_llc_mb']} MiB); cache effects may inflate bandwidth."
+        )
+    if lims:
+        parsed["limitations"] = lims
     log_buf = out
 
     # Local vs remote NUMA check when multiple NUMA nodes and numactl are present
@@ -752,12 +827,29 @@ def _eval_stream(res: TestResult, profile: dict[str, Any], *_: Any) -> tuple[Acc
     return AcceptanceStatus.FAIL, [f"STREAM Triad={triad} MB/s < {th} MB/s."]
 
 
+def _run_mlc_matrices(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any],
+                      guard: Any = None, **_: Any) -> dict[str, Any]:
+    mlc_exe = which("mlc")
+    if not mlc_exe:
+        raise RuntimeError("Intel MLC binary not available")
+    rc1, out1, err1 = _guarded_run(guard, [mlc_exe, "--latency_matrix"], 900)
+    rc2, out2, err2 = _guarded_run(guard, [mlc_exe, "--bandwidth_matrix"], 900)
+    combined = f"=== MLC LATENCY MATRIX (rc={rc1}) ===\n{out1}\n{err1}\n=== MLC BANDWIDTH MATRIX (rc={rc2}) ===\n{out2}\n{err2}\n"
+    parsed = parse_mlc(combined)
+    parsed["latency_rc"] = rc1
+    parsed["bandwidth_rc"] = rc2
+    parsed["_stdout_log"] = combined
+    if rc1 != 0 and rc2 != 0:
+        raise RuntimeError(f"mlc failed (lat_rc={rc1}, bw_rc={rc2}): {err1 or err2}")
+    return parsed
+
+
 def _build_mlc_plan(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], ev_dir: Path) -> CommandPlan:
     return CommandPlan(
-        argv=["mlc", "--latency_matrix", "--bandwidth_matrix"],
+        internal_fn=_run_mlc_matrices,
         timeout_s=1800,
         target="system_memory_numa",
-        parameters={"mode": "latency_and_bandwidth_matrix"},
+        parameters={"mode": "sequential_latency_and_bandwidth_matrix"},
         components=("cpu", "dimm"),
     )
 
@@ -768,7 +860,7 @@ def _parse_mlc_res(stdout: str, stderr: str, *_: Any) -> dict[str, Any]:
 
 def _eval_mlc(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]:
     m = res.metrics or {}
-    if m.get("idle_latency_ns") is None and not m.get("bandwidth_matrix"):
+    if m.get("idle_latency_ns") is None and not m.get("bandwidth_matrix") and not m.get("latency_matrix"):
         return AcceptanceStatus.FAIL, ["Intel MLC produced no parseable latency or bandwidth matrix."]
     return AcceptanceStatus.NOT_EVALUATED, ["Intel MLC measurements recorded (no acceptance threshold configured)."]
 

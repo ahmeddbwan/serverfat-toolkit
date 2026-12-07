@@ -72,9 +72,29 @@ def _run_storage_health(profile: dict[str, Any], inventory: dict[str, Any], evid
     for vd in perc.get("virtual_disks") or []:
         if vd.get("degraded"):
             issues.append(f"RAID Virtual Disk {vd.get('dg_vd')} is {vd.get('state')}")
+    vd_os_devs = [str(v.get("os_device") or "") for v in (perc.get("virtual_disks") or []) if v.get("os_device")]
+    fallback_vd_dev = vd_os_devs[0] if vd_os_devs else (disks_health[0]["device"] if disks_health else None)
     for pd in perc.get("physical_disks") or []:
-        if pd.get("degraded") or pd.get("smart_alert") == "Yes":
-            issues.append(f"RAID Physical Disk {pd.get('eid_slt')} state={pd.get('state')} smart={pd.get('smart_alert')}")
+        if pd.get("degraded") or str(pd.get("smart_alert") or "").lower() == "yes" or (pd.get("predictive_failure") or 0) > 0:
+            issues.append(
+                f"RAID Physical Disk {pd.get('eid_slt')} state={pd.get('state')} "
+                f"smart={pd.get('smart_alert')} pred_fail={pd.get('predictive_failure')}"
+            )
+        if pd.get("smart_alert") is None and pd.get("did") is not None and fallback_vd_dev and which("smartctl"):
+            sc_pd = capture(["smartctl", "-a", "-j", "-d", f"megaraid,{pd['did']}", fallback_vd_dev], timeout=12)
+            if sc_pd.stdout:
+                parsed_pd = parse_smartctl_json(sc_pd.stdout)
+                if parsed_pd.get("smart_passed") is not None:
+                    pd["smartctl_passthrough"] = parsed_pd
+                    if parsed_pd.get("smart_passed") is False or parsed_pd.get("predictive_failure"):
+                        issues.append(f"SMART passthrough failure on RAID PD {pd.get('eid_slt')} (DID={pd.get('did')})")
+
+    has_pd_smart = any(
+        (pd.get("smart_alert") is not None or pd.get("smartctl_passthrough"))
+        for pd in (perc.get("physical_disks") or [])
+    )
+    if raid_applicable and perc.get("available") and (perc.get("physical_disks") or []) and not has_pd_smart:
+        limitations.append("PERCCLI detected physical drives without detailed SMART health fields.")
 
     log_lines = [
         f"RAID_Applicable={raid_applicable} Controllers={len(perc.get('controllers', []))} VDs={len(perc.get('virtual_disks', []))} "
@@ -200,6 +220,7 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
             dataset_bytes=size_mb * 1024 * 1024,
             runtime_s=runtime_s,
             target_path=meta["resolved_path"],
+            numjobs=numjobs,
         )
         if not ok_b:
             raise RuntimeError(why_b)
@@ -217,17 +238,20 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
         wd.write_manifest(manifest)
 
         time_based = int(bplan.get("time_based", 0 if verify else 1))
-        io_cap_mb = bplan.get("capped_io_size_mb")
+        per_job_cap_mb = bplan.get("per_job_io_size_mb")
+        eff_numjobs = int(bplan.get("effective_numjobs") or numjobs)
+        eff_size_mb = int(bplan.get("capped_dataset_mb") or size_mb)
         lines = [
             "[global]",
             f"ioengine={fio_ioengine}",
             f"direct={fio_direct}",
             f"filename={test_file}",
-            f"size={size_mb}M",
-            f"io_size={io_cap_mb}M" if (io_cap_mb and not verify) else "",
+            f"size={eff_size_mb}M",
+            "fallocate=none" if (per_job_cap_mb and not verify) else "",
+            f"io_size={per_job_cap_mb}M" if (per_job_cap_mb and not verify) else "",
             f"bs={bs}",
             f"iodepth={iodepth}",
-            f"numjobs={numjobs}",
+            f"numjobs={eff_numjobs}",
             "unlink=0",
             f"time_based={time_based}",
             f"runtime={runtime_s}" if (runtime_s and not verify) else "",
@@ -271,11 +295,12 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
             target=f"{meta['resolved_path']} (backing: {','.join(backing)})",
             configured_duration=dspec.to_dict() if dspec else None,
             parameters={
-                "rw": rw, "bs": bs, "iodepth": iodepth, "numjobs": numjobs,
+                "rw": rw, "bs": bs, "iodepth": iodepth, "numjobs": eff_numjobs,
+                "requested_numjobs": numjobs,
                 "runtime_s": runtime_s if not verify else None,
                 "configured_duration": dspec.to_dict() if dspec else None,
                 "ioengine": fio_ioengine, "direct": fio_direct,
-                "size_mb": size_mb, "rwmixread": rwmix, "verify": verify,
+                "size_mb": eff_size_mb, "rwmixread": rwmix, "verify": verify,
                 "cache_policies": cache_policies, "job_file": str(job_file),
                 "workdir": str(wd.path), "test_file_path": str(test_file),
                 "backing_disks": list(backing),
@@ -374,6 +399,7 @@ def get_tests() -> list[TestSpec]:
             description="Non-destructive file-based sequential read benchmark inside approved directory.",
             required_tools=("fio",),
             risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=60,
             min_duration_s=1,
@@ -392,6 +418,7 @@ def get_tests() -> list[TestSpec]:
             description="File-based sequential write benchmark inside explicitly approved non-OS directory.",
             required_tools=("fio",),
             risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=60,
             min_duration_s=1,
@@ -410,6 +437,7 @@ def get_tests() -> list[TestSpec]:
             description="Random 4KiB read IOPS and P95/P99 latency benchmark.",
             required_tools=("fio",),
             risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=60,
             min_duration_s=1,
@@ -428,6 +456,7 @@ def get_tests() -> list[TestSpec]:
             description="Random 4KiB write IOPS and P95/P99 latency benchmark inside approved directory.",
             required_tools=("fio",),
             risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=60,
             min_duration_s=1,
@@ -446,6 +475,7 @@ def get_tests() -> list[TestSpec]:
             description="Mixed 70% read / 30% write OLTP-style random workload.",
             required_tools=("fio",),
             risk_level="medium",
+            requires_thermal_monitoring=True,
             supports_duration=True,
             default_duration_s=60,
             min_duration_s=1,
@@ -483,6 +513,7 @@ def get_tests() -> list[TestSpec]:
             description="Write and verify CRC32C data patterns inside approved directory.",
             required_tools=("fio",),
             risk_level="medium",
+            requires_thermal_monitoring=True,
             estimated_duration_s=120,
             native_control_label="Dataset size (GiB)",
             estimate_fn=_verify_estimate_range,

@@ -36,6 +36,7 @@ class BlockerScope(str, Enum):
 
 
 class TestReadinessState(str, Enum):
+    __test__ = False
     READY = "ready"
     MISSING_DEPENDENCY = "missing_dependency"
     REQUIRES_CONFIGURATION = "requires_configuration"
@@ -345,6 +346,8 @@ class HealthSnapshot:
     ecc_ue_total: int | None = None
     mce_count: int | None = None
     pcie_aer_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    pcie_aer_fatal_total: int | None = None
+    storage_io_errors_total: int | None = None
     thermal_throttle_events: int | None = None
     storage_health: dict[str, dict[str, Any]] = field(default_factory=dict)
     raid_state: dict[str, Any] = field(default_factory=dict)
@@ -357,7 +360,16 @@ class HealthSnapshot:
     limitations: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        if d.get("pcie_aer_fatal_total") is None and isinstance(self.pcie_aer_counts, dict) and self.pcie_aer_counts:
+            vals = [
+                int(v["aer_dev_fatal"])
+                for v in self.pcie_aer_counts.values()
+                if isinstance(v, dict) and isinstance(v.get("aer_dev_fatal"), int)
+            ]
+            if vals:
+                d["pcie_aer_fatal_total"] = sum(vals)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "HealthSnapshot":
@@ -450,6 +462,7 @@ class RunState:
     safety_warnings: list[dict[str, Any]] = field(default_factory=list)
     safety_incidents: list[dict[str, Any]] = field(default_factory=list)
     storage_write_budget: dict[str, Any] = field(default_factory=dict)
+    installation_identity: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -489,6 +502,7 @@ class RunState:
             "safety_warnings": list(self.safety_warnings),
             "safety_incidents": list(self.safety_incidents),
             "storage_write_budget": dict(self.storage_write_budget),
+            "installation_identity": dict(self.installation_identity),
         }
 
     @classmethod

@@ -1,11 +1,10 @@
-"""Secure evidence delivery modules (AWS S3 presigned URLs, state, receipts)."""
+"""Secure evidence delivery modules (enrolled workstation Ed25519 + automatic S3 delivery)."""
 from __future__ import annotations
 
 from app.delivery.auth import (
     build_object_key,
     build_object_prefix,
     check_s3_endpoint_connectivity,
-    load_and_validate_upload_auth,
     validate_aws_region,
     validate_bucket_name,
     validate_object_name,
@@ -13,13 +12,19 @@ from app.delivery.auth import (
     validate_run_id,
     validate_service_tag,
 )
+from app.delivery.enrollment import (
+    check_control_plane_connectivity,
+    enroll_installation,
+    get_enrollment_status,
+    get_public_installation_identity,
+    load_installation_identity,
+    rotate_installation_key,
+)
 from app.delivery.models import (
     ALLOWED_EVIDENCE_OBJECTS,
     EVIDENCE_CONTENT_TYPES,
     UPLOAD_STATUS_LABELS,
-    AuthorizedObject,
     ObjectUploadState,
-    UploadAuthConfig,
     UploadAuthExpiredError,
     UploadBlockedError,
     UploadConfigError,
@@ -27,23 +32,26 @@ from app.delivery.models import (
     UploadReceipt,
     UploadState,
     UploadStatus,
-    UploadValidationResult,
+)
+from app.delivery.queue import (
+    enqueue_run,
+    list_queued_runs,
+    mark_queue_entry,
+    sync_upload_queue,
 )
 from app.delivery.s3 import (
     get_run_delivery_summary,
     read_upload_receipt,
     read_upload_state,
     run_automatic_upload_if_configured,
-    upload_run_evidence,
+    upload_run_via_enrollment,
 )
 
 __all__ = [
     "ALLOWED_EVIDENCE_OBJECTS",
-    "AuthorizedObject",
     "EVIDENCE_CONTENT_TYPES",
     "ObjectUploadState",
     "UPLOAD_STATUS_LABELS",
-    "UploadAuthConfig",
     "UploadAuthExpiredError",
     "UploadBlockedError",
     "UploadConfigError",
@@ -51,16 +59,24 @@ __all__ = [
     "UploadReceipt",
     "UploadState",
     "UploadStatus",
-    "UploadValidationResult",
     "build_object_key",
     "build_object_prefix",
+    "check_control_plane_connectivity",
     "check_s3_endpoint_connectivity",
+    "enroll_installation",
+    "enqueue_run",
+    "get_enrollment_status",
+    "get_public_installation_identity",
     "get_run_delivery_summary",
-    "load_and_validate_upload_auth",
+    "list_queued_runs",
+    "load_installation_identity",
+    "mark_queue_entry",
     "read_upload_receipt",
     "read_upload_state",
+    "rotate_installation_key",
     "run_automatic_upload_if_configured",
-    "upload_run_evidence",
+    "sync_upload_queue",
+    "upload_run_via_enrollment",
     "validate_aws_region",
     "validate_bucket_name",
     "validate_object_name",
@@ -68,4 +84,3 @@ __all__ = [
     "validate_run_id",
     "validate_service_tag",
 ]
-

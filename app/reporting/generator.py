@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
+import io
 import json
 import os
 import tempfile
@@ -48,7 +49,7 @@ def write_sha256sums(run_dir: Path) -> Path:
             continue
         rel = p.relative_to(run_dir).as_posix()
         lines.append(f"{sha256_file(p)}  {rel}")
-    sums_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    write_text(sums_path, "\n".join(lines) + ("\n" if lines else ""), redact_secrets=False)
     return sums_path
 
 
@@ -138,7 +139,7 @@ def build_safety_compliance_summary(
                 "escalation_halted": bool(rm.get("escalation_halted")),
                 "escalation_halted_reason": rm.get("escalation_halted_reason"),
             }
-        elif tid == "system_burnin":
+        if tid == "system_burnin":
             intensities[tid] = {
                 "cpu_workers": rm.get("cpu_workers"),
                 "cpu_load_pct": rm.get("cpu_load_pct"),
@@ -147,7 +148,7 @@ def build_safety_compliance_summary(
                 "workload_coverage": rm.get("workload_coverage"),
                 "reduced_scope": rm.get("reduced_scope"),
             }
-        elif tid in ("mem_integrity", "mem_stress", "system_burnin"):
+        if tid in ("mem_integrity", "mem_stress", "system_burnin"):
             cov_dict = rm.get("coverage") or rm.get("memory_coverage")
             if isinstance(cov_dict, dict):
                 mem_cov[tid] = cov_dict
@@ -213,7 +214,19 @@ def build_safety_compliance_summary(
         op_mem_override = float(rcfg["mem_alloc_pct"]) if rcfg.get("mem_alloc_pct") is not None else None
     except (TypeError, ValueError):
         op_mem_override = None
-    eff_mem_alloc_pct = exec_mem_pcts[0] if exec_mem_pcts else (op_mem_override if op_mem_override is not None else prof_mem_default)
+    custom_mem_mib = rcfg.get("mem_custom_mib")
+    if exec_mem_pcts:
+        eff_mem_alloc_pct: float | None = exec_mem_pcts[0]
+        mem_alloc_mode = "percentage"
+    elif op_mem_override is not None:
+        eff_mem_alloc_pct = op_mem_override
+        mem_alloc_mode = "percentage"
+    elif custom_mem_mib is not None:
+        eff_mem_alloc_pct = None
+        mem_alloc_mode = "custom_mib"
+    else:
+        eff_mem_alloc_pct = prof_mem_default
+        mem_alloc_mode = "percentage"
 
     hist_inc = dict(tel_sum.get("historical_incident_state") or {})
     if not hist_inc:
@@ -264,6 +277,8 @@ def build_safety_compliance_summary(
             "profile_default_mem_alloc_pct": prof_mem_default,
             "operator_override_mem_alloc_pct": op_mem_override,
             "effective_mem_alloc_pct": eff_mem_alloc_pct,
+            "effective_mem_custom_mib": int(custom_mem_mib) if custom_mem_mib is not None else None,
+            "memory_allocation_mode": mem_alloc_mode,
             "default_mem_alloc_pct": eff_mem_alloc_pct,
             "memtester_passes_default": params.get("memtester_passes", 1),
             "udp_bitrate": rcfg.get("udp_bitrate") or params.get("udp_bitrate") or "100M",
@@ -371,9 +386,31 @@ def generate_reports(
     sys_id = inv_safe.get("system_identity") or {}
     hw_model = f"{sys_id.get('manufacturer') or 'Unknown'} {sys_id.get('model') or ''}".strip()
     thresholds_map = profile.get("acceptance_thresholds") or {}
+    metric_class_map = {
+        "cpu_spec_verify": "vendor_spec",
+        "mem_inventory_verify": "vendor_spec",
+        "net_inventory_verify": "vendor_spec",
+        "pcie_link_verify": "vendor_spec",
+        "pcie_aer_check": "informational",
+        "storage_health_check": "vendor_spec",
+        "power_cooling_baseline": "vendor_spec",
+        "power_cooling_load_check": "reference_baseline",
+        "mem_latency_mlc": "reference_baseline",
+    }
     assessment_rows: list[dict[str, Any]] = []
     for tid, r in state.results.items():
         crit_note = thresholds_map.get(tid) or ("; ".join(r.acceptance_notes) if r.acceptance_notes else "Functional/profile rule")
+        has_contract = any(
+            k in thresholds_map and thresholds_map.get(k) is not None
+            for k in (
+                {"cpu_bench_single": "cpu_single_core_min_eps", "cpu_bench_multi": "cpu_multi_core_min_eps",
+                 "cpu_bench_per_socket": "cpu_per_socket_min_eps", "mem_bandwidth_stream": "memory_stream_triad_min_mb_s",
+                 "storage_fio_seq_read": "storage_seq_read_min_mb_s", "storage_fio_seq_write": "storage_seq_write_min_mb_s",
+                 "storage_fio_rand_read": "storage_rand_read_min_iops", "storage_fio_rand_write": "storage_rand_write_min_iops",
+                 "storage_fio_mixed_rw": "storage_mixed_rw_min_iops", "net_tcp_throughput": "network_tcp_min_gbps"}.get(tid, ""),
+            )
+        )
+        m_class = "contractual_acceptance" if has_contract else metric_class_map.get(tid, "informational")
         assessment_rows.append({
             "service_tag": state.service_tag,
             "run_id": state.run_id,
@@ -384,6 +421,7 @@ def generate_reports(
             "category": r.category,
             "target": r.hardware_target,
             "verification_type": (summary.get("verification_types") or {}).get(tid),
+            "metric_classification": m_class,
             "acceptance_criterion": crit_note,
             "actual_measurements": _metric_summary(redact_obj(r.metrics)),
             "configured_duration_s": (r.configured_duration or {}).get("seconds"),
@@ -434,6 +472,14 @@ def generate_reports(
         "run_id": state.run_id,
         "service_tag": state.service_tag,
         "hardware_model": hw_model,
+        "server_identity": {
+            "service_tag": state.service_tag,
+            "system_uuid": state.system_uuid,
+            "hardware_fingerprint": state.hardware_fingerprint,
+            "manufacturer": str(sys_id.get("manufacturer") or ""),
+            "model": str(sys_id.get("model") or ""),
+        },
+        "installation_identity": redact_obj(dict(state.installation_identity or {})),
         "profile_name": state.profile_name,
         "profile_modified": state.profile_modified,
         "profile_modifications": state.profile_modifications,
@@ -458,10 +504,11 @@ def generate_reports(
     results_json_path = run_dir / "results.json"
     write_json(results_json_path, results_payload)
 
-    # 2. summary.csv (preserving existing columns cleanly while adding structured assessment fields)
+    # 2. summary.csv (atomic write preserving existing columns cleanly while adding structured assessment fields)
     csv_path = run_dir / "summary.csv"
-    with open(csv_path, "w", newline="", encoding="utf-8") as cf:
-        writer = csv.writer(cf)
+    csv_buf = io.StringIO()
+    if True:
+        writer = csv.writer(csv_buf)
         writer.writerow([
             "service_tag", "run_id", "test_id", "name", "category", "target",
             "execution_status", "acceptance_status",
@@ -517,6 +564,7 @@ def generate_reports(
                 lw_mb,
                 sw_count,
             ])
+    write_text(csv_path, csv_buf.getvalue())
 
     # 3. report.html (standalone, autoescaped, redacted)
     jenv = Environment(

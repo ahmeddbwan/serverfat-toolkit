@@ -1,0 +1,8 @@
+environment                = "staging"
+aws_region                 = "eu-central-1"
+evidence_bucket_name       = "replace-with-unique-serverfat-staging-evidence"
+kms_key_arn                = ""
+enable_object_lock         = false
+object_lock_retention_days = 90
+url_ttl_seconds            = 900
+

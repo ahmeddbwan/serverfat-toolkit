@@ -12,9 +12,13 @@ from app.duration import compute_process_timeout, resolve_test_duration
 from app.execution.guard import WorkloadGuard
 from app.models import (
     AcceptanceStatus,
+    BlockerScope,
     CommandPlan,
+    ExecutionStatus,
+    PreconditionResult,
     RunInterruptedError,
     SafetyAbortError,
+    TestReadinessState,
     TestResult,
     TestSpec,
 )
@@ -72,10 +76,38 @@ def _new_workload_record(name: str, dur: int, scope: str, planned: bool = False,
         "safety_abort_reason": "",
         "interrupted": False,
         "premature_exit": False,
+        "stopped_by_write_budget": False,
         "evidence_missing": False,
         "covered": False,
+        "covered_with_write_budget_cap": False,
         "metrics": {},
     }
+
+
+def _burnin_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], *_: Any) -> PreconditionResult:
+    from app.modules import REGISTRY
+    dspec = resolve_test_duration(REGISTRY["system_burnin"], profile, run_config)
+    dur = dspec.seconds if dspec else 3600
+    pol = profile.get("safety_policies") or {}
+    max_unapproved_dur = int(pol.get("max_burnin_duration_without_extended_approval_s", 3600))
+    if (
+        dur > max_unapproved_dur
+        and not run_config.get("allow_extended_stability")
+        and not profile.get("requires_extended_approval")
+    ):
+        return PreconditionResult(
+            ready=False,
+            execution_status=ExecutionStatus.BLOCKED,
+            blocker_scope=BlockerScope.TEST,
+            readiness_state=TestReadinessState.REQUIRES_CONFIGURATION,
+            action_target="config:extended_approval",
+            reason=(
+                f"Burn-in duration {dur}s exceeds controlled limit {max_unapproved_dur}s "
+                "without explicit extended stability approval (--approve-extended-stability)."
+            ),
+            remediation="Pass --approve-extended-stability or reduce burn-in duration within policy limit.",
+        )
+    return PreconditionResult(ready=True, readiness_state=TestReadinessState.READY)
 
 
 def _run_system_burnin(
@@ -154,6 +186,7 @@ def _run_system_burnin(
                 dataset_bytes=burnin_fio_bytes,
                 runtime_s=dur,
                 target_path=meta_st["resolved_path"],
+                numjobs=1,
             )
             if not ok_wb:
                 ok_st = False
@@ -172,12 +205,15 @@ def _run_system_burnin(
                 wd.write_manifest(storage_manifest)
                 fio_job_f = evidence_dir / "burnin_fio.job"
                 fio_log = evidence_dir / "burnin_fio.log"
-                io_cap_mb = wb_plan_st.get("capped_io_size_mb")
+                per_job_mb = wb_plan_st.get("per_job_io_size_mb") or wb_plan_st.get("capped_io_size_mb")
+                eff_size_mb = int(wb_plan_st.get("capped_dataset_mb") or 256)
+                eff_jobs = int(wb_plan_st.get("effective_numjobs") or 1)
                 write_text(
                     fio_job_f,
-                    f"[global]\nioengine=libaio\ndirect=1\nfilename={f_bin}\nsize=256M\n"
-                    + (f"io_size={io_cap_mb}M\n" if io_cap_mb else "")
-                    + f"bs=64k\niodepth=8\nnumjobs=1\nunlink=0\ntime_based=0\nruntime={dur}\n[burnin]\nrw=randrw\nrwmixread=70\n",
+                    f"[global]\nioengine=libaio\ndirect=1\nfilename={f_bin}\nsize={eff_size_mb}M\n"
+                    + ("fallocate=none\n" if per_job_mb else "")
+                    + (f"io_size={per_job_mb}M\n" if per_job_mb else "")
+                    + f"bs=64k\niodepth=8\nnumjobs={eff_jobs}\nunlink=0\ntime_based=0\nruntime={dur}\n[burnin]\nrw=randrw\nrwmixread=70\n",
                 )
                 workloads["storage"]["planned"] = True
                 workloads["storage"]["planned_scope"] = f"{meta_st['resolved_path']} (backing: {','.join(meta_st.get('backing_disks') or [])})"
@@ -317,10 +353,11 @@ def _run_system_burnin(
         # 4. Progressive thermal warm-up for sustained bare-metal runs (>= 60s)
         if dur >= 60 and not run_config.get("skip_warmup") and which("stress-ng"):
             warm_workers = max(1, cpu_workers // 2)
+            warm_load = min(50, default_cpu_load)
             warm_log = evidence_dir / "burnin_warmup.log"
             with open(warm_log, "w", encoding="utf-8") as wf:
                 wres = guard.run(
-                    [which("stress-ng") or "stress-ng", "--cpu", str(warm_workers), "--timeout", "15s", "--quiet"],
+                    [which("stress-ng") or "stress-ng", "--cpu", str(warm_workers), "--cpu-load", str(warm_load), "--timeout", "15s", "--quiet"],
                     timeout_s=45, stdout=wf, stderr=subprocess.STDOUT, name="burnin_warmup",
                 )
             if wres.status == "aborted":
@@ -462,21 +499,34 @@ def _run_system_burnin(
             if fio_log and fio_log.is_file():
                 pm_part = parse_fio_json(fio_log.read_text(errors="replace"))
                 partial_bytes = int(pm_part.get("write_io_bytes") or 0)
-            if partial_bytes <= 0 and f_bin is not None and f_bin.is_file():
+            file_bytes = 0
+            if f_bin is not None and f_bin.is_file():
                 try:
-                    partial_bytes = int(f_bin.stat().st_size)
+                    file_bytes = int(f_bin.stat().st_size)
                 except OSError:
-                    partial_bytes = 0
+                    file_bytes = 0
+            prep_b = int(wb_plan_st.get("dataset_prep_bytes") or 0)
+            if partial_bytes > 0:
+                charged_prep = prep_b
+                charged_fio = partial_bytes
+            else:
+                charged_prep = min(prep_b, file_bytes)
+                charged_fio = max(0, file_bytes - charged_prep)
+            st_att_status = (
+                "aborted"
+                if aborted_reason
+                else ("interrupted" if interrupted else ("timed_out" if timed_out else "completed"))
+            )
             wb_tracker.record_actual_writes(
                 "system_burnin_storage",
                 wb_meta_st,
-                dataset_prep_bytes=int(wb_plan_st.get("dataset_prep_bytes") or 0),
-                fio_write_bytes=partial_bytes,
+                dataset_prep_bytes=charged_prep,
+                fio_write_bytes=charged_fio,
                 actual_runtime_s=float(workloads["storage"].get("actual_runtime_s") or 0.0),
                 runtime_limit_s=dur,
                 capped_io_size_bytes=wb_plan_st.get("capped_io_size_bytes"),
                 target_path=wb_meta_st.get("resolved_path"),
-                attempt_status="aborted" if aborted_reason else ("interrupted" if interrupted else "ended"),
+                attempt_status=st_att_status,
             )
             storage_writes_recorded = True
         if wd is not None:
@@ -513,18 +563,12 @@ def _run_system_burnin(
                     w["tool_errors"].append(f"fio I/O errors={pm.get('io_errors', 0)}")
                 if not pm.get("total_io_bytes"):
                     w["tool_errors"].append("fio transferred 0 bytes")
-                if wb_tracker is not None and wb_meta_st is not None and not storage_writes_recorded:
-                    wb_tracker.record_actual_writes(
-                        "system_burnin_storage",
-                        wb_meta_st,
-                        dataset_prep_bytes=int(wb_plan_st.get("dataset_prep_bytes") or 0),
-                        fio_write_bytes=int(pm.get("write_io_bytes") or 0),
-                        actual_runtime_s=float(w.get("actual_runtime_s") or 0.0),
-                        runtime_limit_s=dur,
-                        capped_io_size_bytes=wb_plan_st.get("capped_io_size_bytes"),
-                        target_path=wb_meta_st.get("resolved_path"),
+                if w.get("stopped_by_write_budget"):
+                    w["covered_with_write_budget_cap"] = True
+                    limitations.append(
+                        f"Burn-in storage workload stopped at approved write budget after "
+                        f"{w.get('actual_runtime_s')}s/{dur}s; full-duration storage stress was not completed."
                     )
-                    storage_writes_recorded = True
         elif name == "network":
             pm = parse_iperf3_json(txt)
             w["metrics"] = pm
@@ -547,6 +591,7 @@ def _run_system_burnin(
             and not w["safety_aborted"]
             and not w["interrupted"]
             and not w["premature_exit"]
+            and not w.get("stopped_by_write_budget")
             and not w["evidence_missing"]
         )
 
@@ -611,6 +656,11 @@ def _eval_burnin(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]
             omitted.append(f"{name} ({w.get('exclusion_reason') or 'excluded'})")
             continue
         if not w.get("covered"):
+            if w.get("stopped_by_write_budget"):
+                omitted.append(
+                    f"{name} (stopped early at approved write budget after {w.get('actual_runtime_s')}s/{w.get('requested_runtime_s')}s)"
+                )
+                continue
             reasons = list(w.get("tool_errors") or [])
             if w.get("premature_exit"):
                 reasons.append(f"premature exit ({w.get('actual_runtime_s')}s/{w.get('requested_runtime_s')}s)")
@@ -665,6 +715,7 @@ def get_tests() -> list[TestSpec]:
             duration_presets=_BURNIN_DURATION_PRESETS,
             estimated_duration_s=3600,
             execution_mode="coordinated",
+            precheck=_burnin_precheck,
             build_plan=_build_burnin_plan,
             evaluate_acceptance=_eval_burnin,
         ),

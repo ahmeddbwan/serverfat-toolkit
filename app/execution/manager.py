@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import datetime as _dt
 import fcntl
+import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -21,7 +24,7 @@ from app.modules import REGISTRY
 from app.preparation.readiness import assess_environment, check_persistent_storage
 from app.profiles import dump_profile_yaml, load_profile
 from app.safety.guards import detect_management_interfaces, validate_network_route, validate_storage_target
-from app.util import boot_id, capture, now_iso, read_json, reap_registered_workloads, safe_name, which, write_json
+from app.util import boot_id, capture, now_iso, read_json, reap_registered_workloads, register_secret, safe_name, which, write_json
 
 
 def _lock_path() -> Path:
@@ -130,9 +133,13 @@ def create_run_workspace(
     env_report: Any = None,
     profile_modified: bool = False,
     profile_modifications: list[str] | None = None,
+    profile_override: dict[str, Any] | None = None,
 ) -> tuple[Path, RunState, dict[str, Any], dict[str, Any]]:
     """Create results/<SERVICE-TAG>/<RUN-ID>/ with baseline inventory, env, and execution plan."""
-    if profile_name == "custom":
+    if profile_override is not None:
+        profile = dict(profile_override)
+        p_sha = ""
+    elif profile_name == "custom":
         profile, _, p_sha = load_profile("standard")
         profile["name"] = "custom"
         profile["description"] = "Custom operator-selected inspection."
@@ -142,8 +149,19 @@ def create_run_workspace(
 
     env_rep = env_report or assess_environment(run_config=run_config, bmc_cfg=bmc_cfg)
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
-    # Temporary folder until we get service tag if inventory not yet passed
-    inv = inventory or discover_hardware(bmc_cfg=bmc_cfg)
+    staged_tmp: Path | None = None
+    if inventory is not None:
+        inv = inventory
+    else:
+        # Discover once into a private staging dir so raw captures land inside final run_dir/evidence without double-probing
+        root_dir = config.results_root()
+        root_dir.mkdir(parents=True, exist_ok=True)
+        staged_tmp = Path(tempfile.mkdtemp(dir=root_dir, prefix=".inv_stage_"))
+        try:
+            inv = discover_hardware(evidence_dir=staged_tmp, bmc_cfg=bmc_cfg)
+        except Exception:
+            shutil.rmtree(staged_tmp, ignore_errors=True)
+            raise
     stag = safe_name((inv.get("system_identity") or {}).get("service_tag") or "UNKNOWN")
     sys_uuid = str((inv.get("system_identity") or {}).get("uuid") or "")
     fp = str(inv.get("hardware_fingerprint") or "")
@@ -168,13 +186,16 @@ def create_run_workspace(
         run_dir = config.results_root() / stag / run_id
         suffix += 1
 
-    (run_dir / "evidence" / "tests").mkdir(parents=True, exist_ok=True)
-    (run_dir / "telemetry").mkdir(parents=True, exist_ok=True)
-
-    # Re-collect discovery raw files directly into run_dir/evidence if inventory wasn't captured with evidence_dir
-    if inventory is None:
-        inv = discover_hardware(evidence_dir=run_dir / "evidence", bmc_cfg=bmc_cfg)
-        fp = str(inv.get("hardware_fingerprint") or fp)
+    try:
+        (run_dir / "evidence" / "tests").mkdir(parents=True, exist_ok=True)
+        (run_dir / "telemetry").mkdir(parents=True, exist_ok=True)
+        if staged_tmp is not None:
+            for item in staged_tmp.iterdir():
+                dest = run_dir / "evidence" / item.name
+                shutil.move(str(item), str(dest))
+    finally:
+        if staged_tmp is not None:
+            shutil.rmtree(staged_tmp, ignore_errors=True)
 
     # Preserve live management interfaces BEFORE detaching into systemd/setsid
     live_mgmt = sorted(detect_management_interfaces(inv))
@@ -204,6 +225,11 @@ def create_run_workspace(
 
     est_info = estimate_inspection_duration(list(results.keys()), profile, run_config, REGISTRY, inventory=inv)
     baseline = collect_health_snapshot(inv, evidence_dir=run_dir / "evidence", label="baseline", bmc_cfg=bmc_cfg)
+    try:
+        from app.delivery.enrollment import get_public_installation_identity
+        inst_ident = get_public_installation_identity()
+    except Exception:
+        inst_ident = {"enrolled": False, "installation_id": "", "label": "", "key_id": ""}
 
     state = RunState(
         run_id=run_id,
@@ -217,6 +243,7 @@ def create_run_workspace(
         boot_id=boot_id(),
         status="planned",
         profile_modified=profile_modified,
+        installation_identity=inst_ident,
         profile_modifications=list(profile_modifications or []),
         selected_tests=list(results.keys()),
         run_config=run_config,
@@ -252,8 +279,54 @@ def _systemd_available() -> bool:
     return Path("/run/systemd/system").is_dir() and bool(which("systemd-run"))
 
 
-def start_background_run(run_dir: Path, test_ids: list[str] | None = None) -> dict[str, Any]:
-    """Launch detached worker via systemd-run (or setsid fallback) and return immediately."""
+def write_ephemeral_bmc_cfg(run_id: str, bmc_cfg: dict[str, Any]) -> Path:
+    """Write BMC credentials to a 0600 ephemeral file in runtime_dir() for detached worker handoff."""
+    rdir = config.runtime_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    cfg_path = rdir / f"bmc-{safe_name(run_id, 'run')}-{os.getpid()}.json"
+    if bmc_cfg.get("password"):
+        register_secret(str(bmc_cfg["password"]))
+    fd = os.open(cfg_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        os.chmod(cfg_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(dict(bmc_cfg), fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        cfg_path.unlink(missing_ok=True)
+        raise
+    return cfg_path
+
+
+def _consume_ephemeral_bmc_cfg(path_str: str | None) -> dict[str, Any] | None:
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if raw.get("password"):
+                register_secret(str(raw["password"]))
+            return raw
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return None
+
+
+def start_background_run(
+    run_dir: Path,
+    test_ids: list[str] | None = None,
+    bmc_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Launch detached worker via systemd-run (or setsid fallback) without racing on run-state.json."""
     run_dir = Path(run_dir).resolve()
     active = get_active_run()
     if active:
@@ -265,10 +338,23 @@ def start_background_run(run_dir: Path, test_ids: list[str] | None = None) -> di
     if test_ids:
         cmd.extend(["--tests", ",".join(test_ids)])
 
-    env = dict(os.environ, PYTHONPATH=str(config.toolkit_dir()), PYTHONDONTWRITEBYTECODE="1")
+    bmc_file: Path | None = None
+    if bmc_cfg and bmc_cfg.get("host"):
+        bmc_file = write_ephemeral_bmc_cfg(state.run_id, bmc_cfg)
+        cmd.extend(["--bmc-config-file", str(bmc_file)])
+
+    existing_pp = os.environ.get("PYTHONPATH", "").strip()
+    merged_pp = f"{config.toolkit_dir()}:{existing_pp}" if existing_pp else str(config.toolkit_dir())
+    env = dict(os.environ, PYTHONPATH=merged_pp, PYTHONDONTWRITEBYTECODE="1")
     unit_name = f"serverfat-{safe_name(state.run_id)}"
 
     if _systemd_available():
+        # Persist metadata BEFORE launch so the worker owns run-state.json transitions thereafter
+        state.backend = "systemd"
+        state.systemd_unit = unit_name
+        state.status = "launching"
+        state.updated_at = now_iso()
+        write_json(run_dir / "run-state.json", state.to_dict())
         sd_cmd = [
             "systemd-run",
             f"--unit={unit_name}",
@@ -277,7 +363,7 @@ def start_background_run(run_dir: Path, test_ids: list[str] | None = None) -> di
             "--property=KillMode=control-group",
             "--property=Restart=no",
             f"--working-directory={config.toolkit_dir()}",
-            f"--setenv=PYTHONPATH={config.toolkit_dir()}",
+            f"--setenv=PYTHONPATH={merged_pp}",
             f"--setenv=SERVERFAT_HOME={config.toolkit_dir()}",
             f"--setenv=SERVERFAT_STATE_DIR={config.state_dir()}",
             f"--setenv=SERVERFAT_RUNTIME_DIR={config.runtime_dir()}",
@@ -288,33 +374,53 @@ def start_background_run(run_dir: Path, test_ids: list[str] | None = None) -> di
         ]
         res = capture(sd_cmd, timeout=15)
         if res.ok:
-            state.backend = "systemd"
-            state.systemd_unit = unit_name
-            state.status = "running"
-            write_json(run_dir / "run-state.json", state.to_dict())
             return {"backend": "systemd", "unit": unit_name, "run_dir": str(run_dir), "run_id": state.run_id}
+        state.backend = "detached"
+        state.systemd_unit = None
 
     # Detached setsid fallback (survives SSH disconnect / terminal close)
-    with open(worker_log, "a", encoding="utf-8") as lf:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(config.toolkit_dir()),
-            stdin=subprocess.DEVNULL,
-            stdout=lf,
-            stderr=lf,
-            env=env,
-            start_new_session=True,
-        )
     state.backend = "detached"
-    state.worker_pid = proc.pid
-    state.status = "running"
+    state.systemd_unit = None
+    state.status = "launching"
+    state.updated_at = now_iso()
     write_json(run_dir / "run-state.json", state.to_dict())
+    try:
+        with open(worker_log, "a", encoding="utf-8") as lf:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(config.toolkit_dir()),
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=lf,
+                env=env,
+                start_new_session=True,
+            )
+    except Exception:
+        if bmc_file is not None:
+            bmc_file.unlink(missing_ok=True)
+        state.status = "launch_failed"
+        state.updated_at = now_iso()
+        write_json(run_dir / "run-state.json", state.to_dict())
+        raise
     return {"backend": "detached", "pid": proc.pid, "run_dir": str(run_dir), "run_id": state.run_id}
 
 
-def run_worker_sync(run_dir: Path, test_ids: list[str] | None = None, bmc_cfg: dict[str, Any] | None = None) -> RunState:
+def run_worker_sync(
+    run_dir: Path,
+    test_ids: list[str] | None = None,
+    bmc_cfg: dict[str, Any] | None = None,
+    bmc_config_file: str | Path | None = None,
+) -> RunState:
     """Execute a run synchronously (called by background worker or direct CLI/tests)."""
     run_dir = Path(run_dir).resolve()
+    cfg_src = str(bmc_config_file) if bmc_config_file else os.environ.get("SERVERFAT_BMC_CFG_FILE")
+    if bmc_cfg is None and cfg_src:
+        bmc_cfg = _consume_ephemeral_bmc_cfg(cfg_src)
+    elif cfg_src:
+        _consume_ephemeral_bmc_cfg(cfg_src)
+    if bmc_cfg and bmc_cfg.get("password"):
+        register_secret(str(bmc_cfg["password"]))
+
     raw_state = read_json(run_dir / "run-state.json")
     if not raw_state:
         raise FileNotFoundError(f"Missing run-state.json in {run_dir}")
@@ -497,13 +603,21 @@ def prepare_resume(
             queue.append(tid)
             continue
         es = res.execution_status
-        if es in (ExecutionStatus.PENDING, ExecutionStatus.INTERRUPTED):
+        if es in (ExecutionStatus.PENDING, ExecutionStatus.INTERRUPTED, ExecutionStatus.NOT_EXECUTED):
+            if es == ExecutionStatus.NOT_EXECUTED:
+                res.execution_status = ExecutionStatus.PENDING
+                res.blocker_reason = ""
+                res.blocker_scope = None
             queue.append(tid)
-        elif retry_failed and es in (ExecutionStatus.ERROR, ExecutionStatus.ABORTED):
+        elif retry_failed and es in (ExecutionStatus.ERROR, ExecutionStatus.ABORTED, ExecutionStatus.TIMED_OUT):
             res.execution_status = ExecutionStatus.PENDING
+            res.blocker_reason = ""
+            res.blocker_scope = None
             queue.append(tid)
         elif retry_blocked and es == ExecutionStatus.BLOCKED:
             res.execution_status = ExecutionStatus.PENDING
+            res.blocker_reason = ""
+            res.blocker_scope = None
             queue.append(tid)
 
     if rebooted and not confirm_after_reboot:
