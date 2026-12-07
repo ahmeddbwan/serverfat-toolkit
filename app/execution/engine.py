@@ -244,10 +244,9 @@ class ExecutionEngine:
                             batch.append((bspec, bres))
                         j += 1
                     if len(batch) > 1:
+                        self.telemetry.sample_once()
+
                         def _run_parallel_item(bsp: TestSpec, brs: TestResult) -> None:
-                            with self._state_lock:
-                                if last_category and last_category != bsp.category:
-                                    pass
                             self._run_single(bsp, brs, parallel_ro=True)
                         with ThreadPoolExecutor(max_workers=min(3, len(batch))) as pool:
                             futs = [pool.submit(_run_parallel_item, bsp, brs) for bsp, brs in batch]
@@ -649,8 +648,8 @@ class ExecutionEngine:
                 ok_pre, why_pre = plan.pre_exec_check()
                 if not ok_pre:
                     raise PreExecBlocked(why_pre)
-            fresh_tel = self.telemetry.sample_once()
             if not parallel_ro:
+                fresh_tel = self.telemetry.sample_once()
                 with self._state_lock:
                     self.safety.begin_workload(fresh_tel, test_id=spec.test_id)
                     ok_g, why_g = self.safety.check_live(fresh_tel, requires_thermal=spec.requires_thermal_monitoring)
