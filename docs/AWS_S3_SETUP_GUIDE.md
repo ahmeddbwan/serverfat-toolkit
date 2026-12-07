@@ -61,3 +61,9 @@ projects/{project_id}/servers/{service_tag}/runs/{run_id}/
   SHA256SUMS
   upload-manifest.json
 ```
+
+Locate and verify uploaded evidence from an IAM admin host:
+```bash
+aws s3 ls s3://<evidence-bucket>/projects/<project_id>/servers/<service_tag>/runs/ --recursive --region eu-central-1
+aws s3api head-object --bucket <evidence-bucket> --key projects/<project_id>/servers/<service_tag>/runs/<run_id>/evidence.zip --checksum-mode ENABLED --region eu-central-1
+```

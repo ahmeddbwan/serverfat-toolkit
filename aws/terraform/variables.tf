@@ -60,3 +60,9 @@ variable "lambda_zip_path" {
   description = "Path to packaged Lambda zip created by scripts/package_lambda.sh."
 }
 
+variable "lambda_reserved_concurrency" {
+  type        = number
+  default     = -1
+  description = "Optional Lambda reserved concurrent executions (-1 uses unreserved account pool)."
+}
+

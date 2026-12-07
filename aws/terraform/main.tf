@@ -93,8 +93,11 @@ resource "aws_s3_bucket_policy" "evidence" {
         Action    = "s3:PutObject"
         Resource  = "${aws_s3_bucket.evidence.arn}/*"
         Condition = {
-          StringNotEqualsIfExists = {
+          StringNotEquals = {
             "s3:x-amz-server-side-encryption" = local.sse_algorithm
+          }
+          Null = {
+            "s3:x-amz-server-side-encryption" = "false"
           }
         }
       },
@@ -225,14 +228,16 @@ resource "aws_cloudwatch_log_group" "lambda" {
 }
 
 resource "aws_lambda_function" "delivery" {
-  function_name    = "${local.prefix}-delivery"
-  role             = aws_iam_role.lambda.arn
-  runtime          = "python3.12"
-  handler          = "serverfat_delivery.handler.lambda_handler"
-  filename         = var.lambda_zip_path
-  source_code_hash = fileexists(var.lambda_zip_path) ? filebase64sha256(var.lambda_zip_path) : null
-  timeout          = 30
-  memory_size      = 256
+  function_name                  = "${local.prefix}-delivery"
+  role                           = aws_iam_role.lambda.arn
+  runtime                        = "python3.12"
+  handler                        = "serverfat_delivery.handler.lambda_handler"
+  filename                       = var.lambda_zip_path
+  source_code_hash               = fileexists(var.lambda_zip_path) ? filebase64sha256(var.lambda_zip_path) : null
+  timeout                        = 30
+  memory_size                    = 256
+  reserved_concurrent_executions = var.lambda_reserved_concurrency >= 0 ? var.lambda_reserved_concurrency : null
+  depends_on                     = [aws_cloudwatch_log_group.lambda, aws_iam_role_policy.lambda]
 
   environment {
     variables = {

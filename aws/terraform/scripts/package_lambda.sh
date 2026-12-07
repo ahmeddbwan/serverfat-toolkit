@@ -12,7 +12,16 @@ mkdir -p "$TF_DIR/build"
 cp -a "$LAMBDA_SRC" "$WORK_DIR/serverfat_delivery"
 
 if [[ "${1:-}" == "--with-cryptography" ]]; then
-  pip3 install \
+  PIP_BIN="${PIP_BIN:-$(command -v pip3 || command -v pip || true)}"
+  if [[ -n "$PIP_BIN" ]]; then
+    PIP_CMD=("$PIP_BIN")
+  elif python3 -m pip --version >/dev/null 2>&1; then
+    PIP_CMD=(python3 -m pip)
+  else
+    echo "ERROR: pip3/pip not found and 'python3 -m pip' unavailable; set PIP_BIN=/path/to/pip3" >&2
+    exit 1
+  fi
+  "${PIP_CMD[@]}" install \
     --platform manylinux2014_x86_64 \
     --implementation cp \
     --python-version 3.12 \

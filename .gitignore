@@ -40,6 +40,7 @@ aws/terraform/*.tfplan
 *.tfstate
 *.tfstate.*
 aws/terraform/terraform.tfstate*
+aws/terraform/terraform.tfstate.d/
 aws/terraform/environments/*.tfvars
 !aws/terraform/environments/*.tfvars.example
 

@@ -69,6 +69,9 @@ Alternatively, download the release tarball/deb directly from `https://github.co
 | `url_ttl_seconds` | `900` | Presigned S3 URL lifetime (60–3600s) |
 | `max_artifact_bytes` | `2147483648` | Max per-object size (2 GiB default) |
 | `max_run_total_bytes` | `4294967296` | Max run upload size (4 GiB default) |
+| `lambda_reserved_concurrency` | `-1` | `-1` uses unreserved account pool (safe on accounts with quota 10) |
+
+> **OpenTofu State Security:** Local state under `aws/terraform/terraform.tfstate.d/` is gitignored; restrict permissions (`chmod 600`) and keep an encrypted or permission-restricted (`0600`) copy outside the repo after every `tofu apply`.
 
 ### Exact Deployment Commands (Do Not Run Without Owner Approval)
 
@@ -119,16 +122,21 @@ python3 aws/admin/serverfat_admin.py --region eu-central-1 --env staging mint-to
 python3 aws/admin/serverfat_admin.py --region eu-central-1 --env staging list-installations
 
 # 3. Rotate/update allowed project or Service Tag scope on an existing installation
-python3 aws/admin/serverfat_admin.py --region eu-central-1 --env staging update-scope \
+python3 aws/admin/serverfat_admin.py --region eu-central-1 --env staging update-installation \
   --installation-id inst_0123456789abcdef --projects dell-r760-batch1,dell-r760-batch2
+
+# Restrict an installation to specific Service Tags (or pass --service-tags "" to clear)
+python3 aws/admin/serverfat_admin.py --region eu-central-1 --env staging update-installation \
+  --installation-id inst_0123456789abcdef --service-tags ABC1234,XYZ5678
 
 # 4. Revoke a compromised or decommissioned workstation immediately
 python3 aws/admin/serverfat_admin.py --region eu-central-1 --env staging revoke-installation \
   --installation-id inst_0123456789abcdef --reason "Workstation decommissioned"
 
-# 5. Inspect committed run upload state and verified S3 receipt
+# 5. Inspect committed run upload state, verified receipt, and locate evidence in S3
 python3 aws/admin/serverfat_admin.py --region eu-central-1 --env staging inspect-run \
   --project-id dell-r760-batch1 --service-tag ABC1234 --run-id ABC1234_20261206_120000
+aws s3 ls s3://<evidence-bucket>/projects/dell-r760-batch1/servers/ABC1234/runs/ABC1234_20261206_120000/ --region eu-central-1
 ```
 
 ---
@@ -187,10 +195,10 @@ Total baseline estimate (without custom KMS key): **~ \$1–\$2 USD / month** pe
 
 ---
 
-## 7. Decisions Requiring Owner Approval Before Deployment
+## 7. Decisions Requiring Owner Approval Before Production Deployment
 
-1. Explicit deployment approval (`tofu apply`), target AWS Account ID, and globally unique bucket names for `staging` and `prod`.
+1. Explicit owner approval before provisioning `prod` (`tofu apply -var-file=environments/prod.tfvars`) and selecting the globally unique production bucket name. (`staging` is already deployed and live-verified in `eu-central-1`.)
 2. Confirmation of `eu-central-1` after HTTPS/S3 connectivity and throughput testing from the partner's network in China.
-3. Encryption choice: default SSE-S3 (`AES256`, \$0 fixed key cost) vs customer-managed KMS CMK (`kms_key_arn`, +\$1/mo).
+3. Encryption choice for `prod`: default SSE-S3 (`AES256`, \$0 fixed key cost) vs customer-managed KMS CMK (`kms_key_arn`, +\$1/mo).
 4. Optional `allowed_service_tags` policy: project-wide workstation trust vs per-Service-Tag assignment.
 

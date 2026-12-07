@@ -146,6 +146,8 @@ def cmd_update_installation(
     sets: list[str] = []
     values: dict[str, Any] = {}
     if projects is not None:
+        if not projects:
+            raise ValueError("allowed_projects cannot be empty (--projects requires at least one project ID).")
         sets.append("allowed_projects = :p")
         values[":p"] = {"L": [{"S": x} for x in projects]}
     if service_tags is not None:

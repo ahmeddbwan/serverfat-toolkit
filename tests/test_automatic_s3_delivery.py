@@ -721,3 +721,91 @@ def test_rev03_fail_closed_empty_allowed_projects_and_queue_mid_loop_pause(tmp_p
         assert sync_res["ok"] is True and sync_res["succeeded"] == 1
     finally:
         srv.close()
+
+
+def test_predeploy_and_live_aws_hardening_regressions(tmp_path):
+    """Verify S3 bucket policy allows absent SSE on UploadPart, admin rejects empty projects, & multipart resume is idempotent."""
+    tf_main = (_REPO / "aws" / "terraform" / "main.tf").read_text(encoding="utf-8")
+    assert '"s3:x-amz-server-side-encryption" = "false"' in tf_main or 'Null = {' in tf_main
+    assert "StringNotEqualsIfExists" not in tf_main
+
+    ddb = _InMemoryDDB()
+    srv = _RealisticS3AndBackendServer(ddb)
+    try:
+        minted = serverfat_admin.cmd_mint_token(ddb, table_prefix="serverfat-staging", projects=["proj-mp"])
+        enr = enroll_installation(srv.base_url, minted["enrollment_token"], allow_insecure_loopback_for_tests=True)
+        inst_id = enr["installation_id"]
+
+        # Admin CLI update-installation rejects empty projects list fail-closed
+        with pytest.raises(ValueError, match="allowed_projects cannot be empty"):
+            serverfat_admin.cmd_update_installation(ddb, table_prefix="serverfat-staging", installation_id=inst_id, projects=[])
+
+        # Idempotent multipart resume / NoSuchUpload handling on complete_multipart_upload
+        rdir_mp, _ = _make_sealed_run(tmp_path, service_tag="MPREG01", payload_size_bytes=2 * 1024 * 1024)
+        res1 = upload_run_via_enrollment(
+            rdir_mp,
+            project_id="proj-mp",
+            multipart_threshold_bytes=512 * 1024,
+            multipart_part_size_bytes=512 * 1024,
+            allow_insecure_loopback_for_tests=True,
+        )
+        assert res1["ok"] is True
+
+        # Directly verify DeliveryBackend multipart already_verified path + NoSuchUpload tolerance
+        orig_comp = srv.s3_client.complete_multipart_upload
+        def _raise_nosuch(**kw):
+            raise _client_error("CompleteMultipartUpload", "NoSuchUpload")
+        srv.s3_client.complete_multipart_upload = _raise_nosuch  # type: ignore[method-assign]
+        try:
+            # Mark run in_progress again and test create_session + complete_session
+            run_pk = f"RUN#proj-mp#MPREG01#{rdir_mp.name}"
+            ddb.tables["serverfat-staging-upload-runs"][1][run_pk]["status"] = {"S": "in_progress"}
+            inst_rec = {"installation_id": inst_id, "allowed_projects": ["proj-mp"], "allowed_service_tags": []}
+            ev_obj = res1["state"]["objects"]["evidence.zip"]
+            ev_sha = ev_obj["composite_checksum_sha256"]
+            sess_res = srv.backend.handle_create_session(inst_rec, {
+                "project_id": "proj-mp",
+                "service_tag": "MPREG01",
+                "run_id": rdir_mp.name,
+                "objects": [{
+                    "name": "evidence.zip",
+                    "size_bytes": ev_obj["size_bytes"],
+                    "sha256_hex": ev_obj["sha256_hex"],
+                    "sha256_base64": ev_obj["sha256_base64"],
+                    "content_type": "application/zip",
+                    "multipart": True,
+                    "part_size_bytes": 512 * 1024,
+                    "composite_checksum_sha256": ev_sha,
+                    "parts": [],
+                }],
+            })
+            assert sess_res["statusCode"] == 201
+            sess_body = json.loads(sess_res["body"])
+            assert sess_body["objects"]["evidence.zip"]["already_verified"] is True
+
+            # Verify handle_complete_session succeeds if complete_multipart_upload hits NoSuchUpload
+            ddb.tables["serverfat-staging-upload-runs"][1][run_pk]["manifest_json"] = {
+                "S": json.dumps({
+                    "evidence.zip": {
+                        "name": "evidence.zip",
+                        "key": ev_obj["key"],
+                        "size_bytes": ev_obj["size_bytes"],
+                        "sha256_hex": ev_obj["sha256_hex"],
+                        "sha256_base64": ev_obj["sha256_base64"],
+                        "multipart": True,
+                        "upload_id": ev_obj["upload_id"] or "already-finished-uid",
+                        "composite_checksum_sha256": ev_sha,
+                    }
+                })
+            }
+            comp_res = srv.backend.handle_complete_session(
+                inst_rec,
+                sess_body["session_id"],
+                {"completed_parts": {"evidence.zip": [{"part_number": 1, "etag": "e1"}]}},
+            )
+            assert comp_res["statusCode"] == 200
+            assert json.loads(comp_res["body"])["verified"] is True
+        finally:
+            srv.s3_client.complete_multipart_upload = orig_comp  # type: ignore[method-assign]
+    finally:
+        srv.close()

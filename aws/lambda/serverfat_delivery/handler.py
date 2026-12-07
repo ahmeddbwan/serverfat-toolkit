@@ -393,6 +393,21 @@ class DeliveryBackend:
                     "required_headers": req_h,
                 }
             else:
+                if existing:
+                    try:
+                        h_exist = self.s3.head_object(Bucket=self.bucket, Key=key, ChecksumMode="ENABLED")
+                        if (
+                            int(h_exist.get("ContentLength") or -1) == int(m["size_bytes"])
+                            and str(h_exist.get("ChecksumSHA256") or "").strip() == m["composite_checksum_sha256"]
+                        ):
+                            resp_objects[name] = {
+                                "key": key,
+                                "multipart": True,
+                                "already_verified": True,
+                            }
+                            continue
+                    except ClientError:
+                        pass
                 prev_obj = prev_manifest.get(name) or {}
                 uid = prev_obj.get("upload_id") if prev_obj.get("multipart") else None
                 if not uid:
@@ -574,7 +589,8 @@ class DeliveryBackend:
                 code = _ddb_error_code(exc)
                 if code == "PreconditionFailed":
                     return _json_response(409, {"error": f"Object '{name}' already exists in S3."})
-                return _json_response(422, {"error": f"Failed completing multipart upload for '{name}': {exc}"})
+                if code != "NoSuchUpload":
+                    return _json_response(422, {"error": f"Failed completing multipart upload for '{name}': {exc}"})
 
         # Verify every object via HeadObject(ChecksumMode='ENABLED').
         verified_objs: dict[str, dict[str, Any]] = {}
