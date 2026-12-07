@@ -671,14 +671,26 @@ def discover_hardware(evidence_dir: Path | None = None, bmc_cfg: dict[str, Any] 
                 pass
 
     raid_ctrls = _detect_raid_controllers(pci_devs, os_disks)
+    from app.discovery.storage_disks import collect_physical_disk_audit
+    audit_ev_dir = evidence_dir
+    if audit_ev_dir is not None and str(audit_ev_dir) in ("", "."):
+        audit_ev_dir = None
+    pd_audit = collect_physical_disk_audit(
+        lsblk_data=blk,
+        perccli_data=perc,
+        bmc_cfg=bmc_cfg,
+        evidence_dir=audit_ev_dir,
+        probe_passthrough=True,
+    )
     storage_info = {
-        "controllers": perc.get("controllers", []),
+        "controllers": pd_audit.get("controllers") or perc.get("controllers", []),
         "raid_controllers_detected": raid_ctrls,
         "perccli_applicable": bool(raid_ctrls or perc.get("controllers") or perc.get("virtual_disks")),
         "perccli_available": perc.get("available", False),
         "perccli_binary": perc.get("binary"),
         "virtual_disks": perc.get("virtual_disks", []),
-        "physical_disks": perc.get("physical_disks", []),
+        "physical_disks": pd_audit.get("physical_disks") or perc.get("physical_disks", []),
+        "physical_disk_audit": pd_audit,
         "nvme_devices": nvme_list,
         "os_disks": os_disks,
         "block_tree": blk["blockdevices"],

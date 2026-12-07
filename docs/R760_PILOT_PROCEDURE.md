@@ -39,7 +39,16 @@ Use this progressive 5-phase procedure on **one pilot Dell PowerEdge R760 server
 ---
 
 ## Phase 2: Controlled Component Benchmarks & Write-Budgeted Storage
-1. Configure a dedicated non-OS test volume (e.g. `/mnt/fat_data`) and a dedicated non-management network peer (`sudo ./serverfat.sh peer --ports 5201 --bind 198.51.100.2`).
+
+> **Unconfigured Disks / No Virtual Disks Project Profile:** If your R760 servers have Dell PERC H965i controllers with **unconfigured physical disks and no RAID Virtual Disks created**, select `dell-r760-unconfigured-storage` (or pass `--exclude-storage-performance`) instead of creating Virtual Disks or running `fio`:
+> ```bash
+> sudo ./serverfat.sh run --profile dell-r760-unconfigured-storage \
+>   --net-iface ens3f0 --net-source-ip 198.51.100.10 --net-peer 198.51.100.2 \
+>   --bmc-host <idrac-ip> --bmc-user root --bmc-prompt-password --bmc-verify-tls
+> ```
+> All `storage_fio_*` benchmarks and burn-in storage `fio` workloads are excluded (`SKIPPED`, never `PASS`), zero write/configuration commands are issued to the controller or disks, and read-only PERC H965i physical disk inventory, SMART/health, SSD endurance, Power-On Hours (with days/years equivalents), and counter conflicts are captured into **Physical Disk Usage & Health** (`report.html`, `results.json`, `physical_disks.csv`, `evidence/storage_audit/`, `SHA256SUMS`, and S3 `evidence.zip`).
+
+1. If Virtual Disks ARE configured for storage benchmarking, configure a dedicated non-OS test volume (e.g. `/mnt/fat_data`) and a dedicated non-management network peer (`sudo ./serverfat.sh peer --ports 5201 --bind 198.51.100.2`).
 2. Preview the recommended `dell-r760` plan first (`--plan-only`) to inspect scope, CPU stress stages, memory allocation (`50%` safe default, 1 pass), cumulative storage write budget, and monitoring readiness:
    ```bash
    sudo ./serverfat.sh run --profile dell-r760 \

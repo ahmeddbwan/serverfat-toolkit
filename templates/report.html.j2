@@ -20,10 +20,10 @@
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
   th { background: #f1f5f9; font-weight: 600; }
   .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; color: #fff; text-transform: uppercase; }
-  .b-pass, .b-ready, .b-completed { background: var(--pass); }
-  .b-fail, .b-aborted, .b-error, .b-timed_out, .b-incompatible { background: var(--fail); }
-  .b-review_required, .b-blocked, .b-interrupted, .b-requires_user_action, .b-missing { background: var(--warn); }
-  .b-not_evaluated, .b-skipped, .b-not_executed, .b-not_applicable, .b-optional, .b-unavailable, .b-pending { background: var(--na); }
+  .b-pass, .b-ready, .b-completed, .b-available, .b-verified, .b-healthy { background: var(--pass); }
+  .b-fail, .b-aborted, .b-error, .b-timed_out, .b-incompatible, .b-critical, .b-failed { background: var(--fail); }
+  .b-review_required, .b-blocked, .b-interrupted, .b-requires_user_action, .b-missing, .b-conflicting_data, .b-collection_failed, .b-healthy_review_usage { background: var(--warn); }
+  .b-not_evaluated, .b-skipped, .b-not_executed, .b-not_applicable, .b-optional, .b-unavailable, .b-pending, .b-not_supported, .b-not_available, .b-excluded_from_scope { background: var(--na); }
   .b-running { background: var(--info); }
   .banner { padding: 12px 16px; border-radius: 6px; margin-bottom: 16px; font-size: 13px; border-left: 4px solid; }
   .banner-warn { background: #fffbeb; border-color: var(--warn); color: #78350f; }
@@ -181,6 +181,125 @@
 </div>
 
 <div class="card">
+  <h2>2b. Physical Disk Usage &amp; Health</h2>
+  {% if summary.storage_performance_excluded %}
+  <div class="banner banner-warn">
+    <strong>Storage Performance &amp; Stress Testing Excluded:</strong> {{ summary.storage_performance_exclusion_reason }}
+    {% if summary.excluded_from_scope_tests %}<div>Excluded tests (reported as <code>SKIPPED</code>, never <code>PASS</code>): <code>{{ summary.excluded_from_scope_tests | join(", ") }}</code></div>{% endif %}
+  </div>
+  {% endif %}
+
+  {% set domains = (physical_disk_audit or {}).get("verification_domains") or (summary.storage_verification_domains or {}) %}
+  {% if domains %}
+  <h3 style="font-size:14px;margin:8px 0 6px 0">Storage Verification Domain Status</h3>
+  <table>
+    <thead><tr><th>Verification Domain</th><th>Status</th><th>Detail</th></tr></thead>
+    <tbody>
+      {% for dk, dlabel in [
+        ("physical_disk_inventory", "Physical Disk Inventory Verification"),
+        ("physical_disk_health", "Physical Disk Health Verification"),
+        ("previous_usage_verification", "Previous-Usage Verification"),
+        ("ssd_endurance_verification", "SSD Endurance Verification"),
+        ("storage_performance_testing", "Storage Performance Testing"),
+      ] %}
+        {% set dv = domains.get(dk) or {} %}
+        <tr>
+          <td><strong>{{ dlabel }}</strong></td>
+          <td><span class="badge b-{{ (dv.get('status') or 'not_available') | lower }}">{{ dv.get("status") or "NOT_AVAILABLE" }}</span></td>
+          <td>{{ dv.get("detail") or "-" }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% set pd_ctrls = (physical_disk_audit or {}).get("controllers") or [] %}
+  {% if pd_ctrls %}
+  <h3 style="font-size:14px;margin:12px 0 6px 0">Storage Controller Health</h3>
+  <table>
+    <thead><tr><th>Controller</th><th>Model</th><th>Firmware / Driver</th><th>Health</th><th>PD Connectivity / Count</th><th>VDs</th><th>Cache / CacheVault / BBU</th><th>Controller Errors</th></tr></thead>
+    <tbody>
+    {% for c in pd_ctrls %}
+      <tr>
+        <td><code>c{{ c.controller_id }}</code></td>
+        <td>{{ c.model or "Unknown" }}{% if c.serial_number %}<div style="font-size:11px;color:#475569">SN: {{ c.serial_number }}</div>{% endif %}</td>
+        <td>FW: {{ c.firmware_version or "-" }}<div style="font-size:11px;color:#475569">{{ c.driver_name or "-" }} {{ c.driver_version or "" }}</div></td>
+        <td><span class="badge b-{{ 'pass' if (c.overall_status or '')|lower in ('optimal','ok','healthy') else 'review_required' }}">{{ c.overall_status or "Unknown" }}</span></td>
+        <td>{{ c.physical_disk_connectivity or "-" }} ({{ c.physical_drives_count if c.physical_drives_count is not none else "?" }})</td>
+        <td>{{ c.virtual_drives_count if c.virtual_drives_count is not none else "0" }}</td>
+        <td>{{ c.cache_size or "-" }} / {{ c.cachevault_status or ((c.bbu_cachevault or {}).get("health")) or "N/A" }}</td>
+        <td>{{ (c.controller_errors | join("; ")) if c.controller_errors else "None" }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% set pds = (physical_disk_audit or {}).get("physical_disks") or [] %}
+  {% if pds %}
+  <h3 style="font-size:14px;margin:12px 0 6px 0">Individual Physical Disk Inventory, Usage &amp; Health ({{ pds|length }} Disk(s))</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Bay</th><th>Model</th><th>Serial Number</th><th>Capacity</th><th>Media Type</th>
+        <th>Physical Disk State</th><th>Power-On Hours</th><th>Operating Days</th><th>Power Cycle Count</th>
+        <th>Percentage Used</th><th>Remaining Endurance</th><th>Media Errors</th><th>Predictive Failure</th>
+        <th>Temperature</th><th>Health Status</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for d in pds %}
+      {% set uc = d.usage_counters or {} %}
+      {% set hi = d.health_indicators or {} %}
+      {% set poh = uc.get("power_on_hours") or {} %}
+      {% set pc = uc.get("power_cycle_count") or {} %}
+      {% set pu = uc.get("percentage_used") or {} %}
+      {% set rem = uc.get("remaining_ssd_endurance_pct") or {} %}
+      {% set me = hi.get("media_error_count") or {} %}
+      {% set pf = hi.get("predictive_failure_status") or {} %}
+      {% set tc = hi.get("current_temperature_c") or {} %}
+      <tr>
+        <td><code>{{ d.eid_slt or d.bay or d.os_device or "-" }}</code></td>
+        <td>{{ d.model or "Unknown" }}<div style="font-size:11px;color:#475569">{{ d.manufacturer or "" }} {{ d.interface_type or "" }}{% if d.dell_part_number %} | DP/N: {{ d.dell_part_number }}{% endif %}</div></td>
+        <td><code>{{ d.serial_number or "Unknown" }}</code>{% if d.firmware_version %}<div style="font-size:11px;color:#475569">FW: {{ d.firmware_version }}</div>{% endif %}</td>
+        <td>{{ d.capacity_display or "-" }}</td>
+        <td>{{ d.media_type or "-" }}</td>
+        <td>{{ d.physical_disk_state or "-" }}<div style="font-size:11px;color:#475569">{{ d.raid_configuration_state or "" }}</div></td>
+        <td>{% if poh.status == "AVAILABLE" %}<strong>{{ poh.value }} h</strong><div style="font-size:10px;color:#475569">{{ poh.raw_unit }} ({{ poh.source }})</div>{% else %}<span class="badge b-{{ poh.status | lower }}">{{ poh.status }}</span>{% endif %}</td>
+        <td>{{ (poh.days ~ " d (" ~ poh.years ~ " y)") if poh.days is not none else poh.status }}</td>
+        <td>{{ pc.value if pc.status == "AVAILABLE" else pc.status }}</td>
+        <td>{{ (pu.value ~ "%") if pu.status == "AVAILABLE" else pu.status }}</td>
+        <td>{{ (rem.value ~ "%") if rem.status == "AVAILABLE" else rem.status }}</td>
+        <td>{{ me.value if me.status == "AVAILABLE" else me.status }}</td>
+        <td>{% if pf.status == "AVAILABLE" %}{{ "YES" if pf.value else "No" }}{% else %}{{ pf.status }}{% endif %}</td>
+        <td>{{ (tc.value ~ " C") if tc.status == "AVAILABLE" else tc.status }}</td>
+        <td><span class="badge b-{{ (d.overall_health_status or 'not_available') | lower }}">{{ d.overall_health_status or "Unknown" }}</span></td>
+      </tr>
+      <tr>
+        <td colspan="15" style="background:#f8fafc;font-size:11px;color:#334155">
+          <strong>Details:</strong> Enc={{ d.enclosure_id or "-" }} | Ctrl={{ d.controller_id if d.controller_id is not none else "-" }} | Link={{ d.negotiated_link_speed or "-" }} | MfgDate={{ d.manufacturing_date or "-" }} |
+          Start/Stop={{ uc.start_stop_count.value if uc.start_stop_count and uc.start_stop_count.status == "AVAILABLE" else (uc.start_stop_count.status if uc.start_stop_count else "-") }} |
+          Written={{ (uc.total_bytes_written.value // (1024**3)) ~ " GiB (raw=" ~ uc.total_bytes_written.raw_value ~ " " ~ (uc.total_bytes_written.raw_unit or "") ~ ")" if uc.total_bytes_written and uc.total_bytes_written.status == "AVAILABLE" else (uc.total_bytes_written.status if uc.total_bytes_written else "-") }} |
+          Read={{ (uc.total_bytes_read.value // (1024**3)) ~ " GiB" if uc.total_bytes_read and uc.total_bytes_read.status == "AVAILABLE" else (uc.total_bytes_read.status if uc.total_bytes_read else "-") }} |
+          UnsafeSD={{ uc.unsafe_shutdown_count.value if uc.unsafe_shutdown_count and uc.unsafe_shutdown_count.status == "AVAILABLE" else (uc.unsafe_shutdown_count.status if uc.unsafe_shutdown_count else "-") }} |
+          Spare={{ uc.available_spare_pct.value ~ "% (thresh " ~ (uc.available_spare_threshold_pct.value if uc.available_spare_threshold_pct and uc.available_spare_threshold_pct.value is not none else "?") ~ "%)" if uc.available_spare_pct and uc.available_spare_pct.status == "AVAILABLE" else (uc.available_spare_pct.status if uc.available_spare_pct else "-") }} |
+          SMART={{ hi.smart_health_status.value if hi.smart_health_status and hi.smart_health_status.status == "AVAILABLE" else (hi.smart_health_status.status if hi.smart_health_status else "-") }} |
+          Realloc/Pend/Unc={{ hi.reallocated_sector_count.value if hi.reallocated_sector_count and hi.reallocated_sector_count.status == "AVAILABLE" else (hi.reallocated_sector_count.status if hi.reallocated_sector_count else "-") }}/{{ hi.current_pending_sector_count.value if hi.current_pending_sector_count and hi.current_pending_sector_count.status == "AVAILABLE" else (hi.current_pending_sector_count.status if hi.current_pending_sector_count else "-") }}/{{ hi.uncorrectable_sector_count.value if hi.uncorrectable_sector_count and hi.uncorrectable_sector_count.status == "AVAILABLE" else (hi.uncorrectable_sector_count.status if hi.uncorrectable_sector_count else "-") }} |
+          Sources={{ d.sources | join(", ") }}
+          {% if d.conflicts %}<div style="color:#b45309"><strong>Conflicts (Human Verification Required):</strong> {{ d.conflicts | join("; ") }}</div>{% endif %}
+          {% if d.faults %}<div style="color:#b91c1c"><strong>Faults:</strong> {{ d.faults | join("; ") }}</div>{% endif %}
+          {% if d.review_notes %}<div style="color:#475569"><strong>Usage / Review Notes:</strong> {{ d.review_notes | join("; ") }}</div>{% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No physical disks were discovered via PERCCLI2, SMART passthrough, nvme-cli, Redfish, or OS block devices.</p>
+  {% endif %}
+</div>
+
+<div class="card">
   <h2>3. Baseline vs Post-Test Health Delta</h2>
   {% if state.health_diff %}
     <table>
@@ -218,6 +337,125 @@
     {% endfor %}
     </tbody>
   </table>
+</div>
+
+<div class="card">
+  <h2>2b. Physical Disk Usage &amp; Health</h2>
+  {% if summary.storage_performance_excluded %}
+  <div class="banner banner-warn">
+    <strong>Storage Performance &amp; Stress Testing Excluded:</strong> {{ summary.storage_performance_exclusion_reason }}
+    {% if summary.excluded_from_scope_tests %}<div>Excluded tests (reported as <code>SKIPPED</code>, never <code>PASS</code>): <code>{{ summary.excluded_from_scope_tests | join(", ") }}</code></div>{% endif %}
+  </div>
+  {% endif %}
+
+  {% set domains = (physical_disk_audit or {}).get("verification_domains") or (summary.storage_verification_domains or {}) %}
+  {% if domains %}
+  <h3 style="font-size:14px;margin:8px 0 6px 0">Storage Verification Domain Status</h3>
+  <table>
+    <thead><tr><th>Verification Domain</th><th>Status</th><th>Detail</th></tr></thead>
+    <tbody>
+      {% for dk, dlabel in [
+        ("physical_disk_inventory", "Physical Disk Inventory Verification"),
+        ("physical_disk_health", "Physical Disk Health Verification"),
+        ("previous_usage_verification", "Previous-Usage Verification"),
+        ("ssd_endurance_verification", "SSD Endurance Verification"),
+        ("storage_performance_testing", "Storage Performance Testing"),
+      ] %}
+        {% set dv = domains.get(dk) or {} %}
+        <tr>
+          <td><strong>{{ dlabel }}</strong></td>
+          <td><span class="badge b-{{ (dv.get('status') or 'not_available') | lower }}">{{ dv.get("status") or "NOT_AVAILABLE" }}</span></td>
+          <td>{{ dv.get("detail") or "-" }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% set pd_ctrls = (physical_disk_audit or {}).get("controllers") or [] %}
+  {% if pd_ctrls %}
+  <h3 style="font-size:14px;margin:12px 0 6px 0">Storage Controller Health</h3>
+  <table>
+    <thead><tr><th>Controller</th><th>Model</th><th>Firmware / Driver</th><th>Health</th><th>PD Connectivity / Count</th><th>VDs</th><th>Cache / CacheVault / BBU</th><th>Controller Errors</th></tr></thead>
+    <tbody>
+    {% for c in pd_ctrls %}
+      <tr>
+        <td><code>c{{ c.controller_id }}</code></td>
+        <td>{{ c.model or "Unknown" }}{% if c.serial_number %}<div style="font-size:11px;color:#475569">SN: {{ c.serial_number }}</div>{% endif %}</td>
+        <td>FW: {{ c.firmware_version or "-" }}<div style="font-size:11px;color:#475569">{{ c.driver_name or "-" }} {{ c.driver_version or "" }}</div></td>
+        <td><span class="badge b-{{ 'pass' if (c.overall_status or '')|lower in ('optimal','ok','healthy') else 'review_required' }}">{{ c.overall_status or "Unknown" }}</span></td>
+        <td>{{ c.physical_disk_connectivity or "-" }} ({{ c.physical_drives_count if c.physical_drives_count is not none else "?" }})</td>
+        <td>{{ c.virtual_drives_count if c.virtual_drives_count is not none else "0" }}</td>
+        <td>{{ c.cache_size or "-" }} / {{ c.cachevault_status or ((c.bbu_cachevault or {}).get("health")) or "N/A" }}</td>
+        <td>{{ (c.controller_errors | join("; ")) if c.controller_errors else "None" }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% set pds = (physical_disk_audit or {}).get("physical_disks") or [] %}
+  {% if pds %}
+  <h3 style="font-size:14px;margin:12px 0 6px 0">Individual Physical Disk Inventory, Usage &amp; Health ({{ pds|length }} Disk(s))</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Bay</th><th>Model</th><th>Serial Number</th><th>Capacity</th><th>Media Type</th>
+        <th>Physical Disk State</th><th>Power-On Hours</th><th>Operating Days</th><th>Power Cycle Count</th>
+        <th>Percentage Used</th><th>Remaining Endurance</th><th>Media Errors</th><th>Predictive Failure</th>
+        <th>Temperature</th><th>Health Status</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for d in pds %}
+      {% set uc = d.usage_counters or {} %}
+      {% set hi = d.health_indicators or {} %}
+      {% set poh = uc.get("power_on_hours") or {} %}
+      {% set pc = uc.get("power_cycle_count") or {} %}
+      {% set pu = uc.get("percentage_used") or {} %}
+      {% set rem = uc.get("remaining_ssd_endurance_pct") or {} %}
+      {% set me = hi.get("media_error_count") or {} %}
+      {% set pf = hi.get("predictive_failure_status") or {} %}
+      {% set tc = hi.get("current_temperature_c") or {} %}
+      <tr>
+        <td><code>{{ d.eid_slt or d.bay or d.os_device or "-" }}</code></td>
+        <td>{{ d.model or "Unknown" }}<div style="font-size:11px;color:#475569">{{ d.manufacturer or "" }} {{ d.interface_type or "" }}{% if d.dell_part_number %} | DP/N: {{ d.dell_part_number }}{% endif %}</div></td>
+        <td><code>{{ d.serial_number or "Unknown" }}</code>{% if d.firmware_version %}<div style="font-size:11px;color:#475569">FW: {{ d.firmware_version }}</div>{% endif %}</td>
+        <td>{{ d.capacity_display or "-" }}</td>
+        <td>{{ d.media_type or "-" }}</td>
+        <td>{{ d.physical_disk_state or "-" }}<div style="font-size:11px;color:#475569">{{ d.raid_configuration_state or "" }}</div></td>
+        <td>{% if poh.status == "AVAILABLE" %}<strong>{{ poh.value }} h</strong><div style="font-size:10px;color:#475569">{{ poh.raw_unit }} ({{ poh.source }})</div>{% else %}<span class="badge b-{{ poh.status | lower }}">{{ poh.status }}</span>{% endif %}</td>
+        <td>{{ (poh.days ~ " d (" ~ poh.years ~ " y)") if poh.days is not none else poh.status }}</td>
+        <td>{{ pc.value if pc.status == "AVAILABLE" else pc.status }}</td>
+        <td>{{ (pu.value ~ "%") if pu.status == "AVAILABLE" else pu.status }}</td>
+        <td>{{ (rem.value ~ "%") if rem.status == "AVAILABLE" else rem.status }}</td>
+        <td>{{ me.value if me.status == "AVAILABLE" else me.status }}</td>
+        <td>{% if pf.status == "AVAILABLE" %}{{ "YES" if pf.value else "No" }}{% else %}{{ pf.status }}{% endif %}</td>
+        <td>{{ (tc.value ~ " C") if tc.status == "AVAILABLE" else tc.status }}</td>
+        <td><span class="badge b-{{ (d.overall_health_status or 'not_available') | lower }}">{{ d.overall_health_status or "Unknown" }}</span></td>
+      </tr>
+      <tr>
+        <td colspan="15" style="background:#f8fafc;font-size:11px;color:#334155">
+          <strong>Details:</strong> Enc={{ d.enclosure_id or "-" }} | Ctrl={{ d.controller_id if d.controller_id is not none else "-" }} | Link={{ d.negotiated_link_speed or "-" }} | MfgDate={{ d.manufacturing_date or "-" }} |
+          Start/Stop={{ uc.start_stop_count.value if uc.start_stop_count and uc.start_stop_count.status == "AVAILABLE" else (uc.start_stop_count.status if uc.start_stop_count else "-") }} |
+          Written={{ (uc.total_bytes_written.value // (1024**3)) ~ " GiB (raw=" ~ uc.total_bytes_written.raw_value ~ " " ~ (uc.total_bytes_written.raw_unit or "") ~ ")" if uc.total_bytes_written and uc.total_bytes_written.status == "AVAILABLE" else (uc.total_bytes_written.status if uc.total_bytes_written else "-") }} |
+          Read={{ (uc.total_bytes_read.value // (1024**3)) ~ " GiB" if uc.total_bytes_read and uc.total_bytes_read.status == "AVAILABLE" else (uc.total_bytes_read.status if uc.total_bytes_read else "-") }} |
+          UnsafeSD={{ uc.unsafe_shutdown_count.value if uc.unsafe_shutdown_count and uc.unsafe_shutdown_count.status == "AVAILABLE" else (uc.unsafe_shutdown_count.status if uc.unsafe_shutdown_count else "-") }} |
+          Spare={{ uc.available_spare_pct.value ~ "% (thresh " ~ (uc.available_spare_threshold_pct.value if uc.available_spare_threshold_pct and uc.available_spare_threshold_pct.value is not none else "?") ~ "%)" if uc.available_spare_pct and uc.available_spare_pct.status == "AVAILABLE" else (uc.available_spare_pct.status if uc.available_spare_pct else "-") }} |
+          SMART={{ hi.smart_health_status.value if hi.smart_health_status and hi.smart_health_status.status == "AVAILABLE" else (hi.smart_health_status.status if hi.smart_health_status else "-") }} |
+          Realloc/Pend/Unc={{ hi.reallocated_sector_count.value if hi.reallocated_sector_count and hi.reallocated_sector_count.status == "AVAILABLE" else (hi.reallocated_sector_count.status if hi.reallocated_sector_count else "-") }}/{{ hi.current_pending_sector_count.value if hi.current_pending_sector_count and hi.current_pending_sector_count.status == "AVAILABLE" else (hi.current_pending_sector_count.status if hi.current_pending_sector_count else "-") }}/{{ hi.uncorrectable_sector_count.value if hi.uncorrectable_sector_count and hi.uncorrectable_sector_count.status == "AVAILABLE" else (hi.uncorrectable_sector_count.status if hi.uncorrectable_sector_count else "-") }} |
+          Sources={{ d.sources | join(", ") }}
+          {% if d.conflicts %}<div style="color:#b45309"><strong>Conflicts (Human Verification Required):</strong> {{ d.conflicts | join("; ") }}</div>{% endif %}
+          {% if d.faults %}<div style="color:#b91c1c"><strong>Faults:</strong> {{ d.faults | join("; ") }}</div>{% endif %}
+          {% if d.review_notes %}<div style="color:#475569"><strong>Usage / Review Notes:</strong> {{ d.review_notes | join("; ") }}</div>{% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No physical disks were discovered via PERCCLI2, SMART passthrough, nvme-cli, Redfish, or OS block devices.</p>
+  {% endif %}
 </div>
 
 <div class="card">
@@ -262,7 +500,7 @@
     </tr>
     <tr>
       <th>Storage Write Budget</th>
-      <td>Approved: {{ (safety_compliance.storage_write_budget.approved_budget_bytes / (1024**3))|round(2) ~ " GiB" if safety_compliance.storage_write_budget.approved_budget_bytes is not none else "Unapproved / Approval Required" }} | Consumed Logical: {{ (safety_compliance.storage_write_budget.consumed_logical_write_bytes / (1024**2))|round(1) }} MiB | Remaining: {{ (safety_compliance.storage_write_budget.remaining_budget_bytes / (1024**2))|round(1) }} MiB</td>
+      <td>{% if safety_compliance.storage_write_budget.excluded_from_scope %}Excluded from approved scope (read-only storage inspection; 0 B written){% else %}Approved: {{ (safety_compliance.storage_write_budget.approved_budget_bytes / (1024**3))|round(2) ~ " GiB" if safety_compliance.storage_write_budget.approved_budget_bytes is not none else "Unapproved / Approval Required" }} | Consumed Logical: {{ (safety_compliance.storage_write_budget.consumed_logical_write_bytes / (1024**2))|round(1) }} MiB | Remaining: {{ (safety_compliance.storage_write_budget.remaining_budget_bytes / (1024**2))|round(1) }} MiB{% endif %}</td>
       <th>Safety Incident State</th>
       <td>Current: <code>{{ safety_compliance.current_safety_state.response_level }}</code> | Highest Observed: <code>{{ safety_compliance.historical_safety_incidents.highest_severity_observed }}</code> | Warnings={{ safety_compliance.safety_warnings | length }} | Incidents={{ safety_compliance.historical_safety_incidents.incident_count }} | Disposition: <code>{{ safety_compliance.final_inspection_disposition }}</code></td>
     </tr>

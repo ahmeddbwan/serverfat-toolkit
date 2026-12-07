@@ -47,7 +47,7 @@ from app.models import RunState
 from app.modules import REGISTRY, resolve_test_readiness
 from app.modules.network import run_peer_server
 from app.preparation.readiness import assess_environment, install_supported_packages
-from app.profiles import apply_bom_overrides, load_profile
+from app.profiles import apply_bom_overrides, is_storage_performance_excluded, load_profile
 from app.reporting.compare import compare_runs
 from app.reporting.generator import export_run_archive, generate_reports
 from app.safety.guards import validate_storage_target
@@ -139,6 +139,19 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--approve-extended-stability", action="store_true", help="Explicitly approve extended-stability profile or elevated load/duration beyond conservative defaults")
     p_run.add_argument("--approve-storage-writes", action="store_true", help="Explicitly approve write-intensive storage workloads under an approved write budget")
     p_run.add_argument("--storage-write-budget-gb", type=float, help="Cumulative approved logical write budget in GiB for this run")
+    p_run.add_argument(
+        "--exclude-storage-performance",
+        dest="exclude_storage_performance",
+        action="store_true",
+        default=None,
+        help="Exclude all fio/storage performance and stress workloads (for unconfigured disks / no Virtual Disks) while retaining read-only disk inventory, health, and usage verification",
+    )
+    p_run.add_argument(
+        "--include-storage-performance",
+        dest="exclude_storage_performance",
+        action="store_false",
+        help="Re-enable storage performance tests when overriding a storage-excluded profile",
+    )
     p_run.add_argument("--cpu-stress-stages", help="Comma-separated progressive CPU load stages %% (e.g. 25,50,75)")
     p_run.add_argument("--udp-bitrate", help="Controlled iperf3 UDP offered load bitrate (default 100M)")
     p_run.add_argument("--evidence-destination", choices=["local_only", "local_and_s3"], help="Evidence delivery mode")
@@ -302,7 +315,13 @@ def main(argv: list[str] | None = None) -> int:
             prof_mods.append(f"bom_override:{ov_path.name}")
         inv = discover_hardware(bmc_cfg=bmc)
         rcfg: dict[str, Any] = {}
-        if args.storage_dir:
+        if getattr(args, "exclude_storage_performance", None) is not None:
+            rcfg["exclude_storage_performance"] = bool(args.exclude_storage_performance)
+        st_excl, st_excl_reason = is_storage_performance_excluded(prof, rcfg)
+        if st_excl and (args.approve_storage_writes or args.storage_write_budget_gb is not None):
+            print("ERROR: Storage write workloads cannot be approved when storage performance testing is excluded.", file=sys.stderr)
+            return 2
+        if args.storage_dir and not st_excl:
             approved = [str(Path(args.storage_dir).resolve())]
             ok, why, _ = validate_storage_target(args.storage_dir, approved, inv, policy=prof.get("safety_policies"))
             if not ok:
@@ -330,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
             rcfg["mem_numa_parallel"] = True
         if args.approve_extended_stability:
             rcfg["allow_extended_stability"] = True
-        if args.approve_storage_writes:
+        if args.approve_storage_writes and not st_excl:
             rcfg["approve_storage_writes"] = True
         if args.storage_write_budget_gb is not None:
             if args.storage_write_budget_gb <= 0:
@@ -415,6 +434,8 @@ def main(argv: list[str] | None = None) -> int:
         mon_chk = next((c for c in env_rep.checks if c.key == "monitoring"), None)
         print(f"Plan Summary | Profile={args.profile} (Scope={prof.get('inspection_scope', 'controlled_performance')}) | "
               f"Env={env_rep.execution_class} ({env_rep.qualification_scope})")
+        if st_excl:
+            print(f"  Storage Performance: EXCLUDED ({st_excl_reason})")
         print(f"  Targets: CPU={rcfg.get('cpu_scope', 'all')} | Storage={rcfg.get('storage_target') or 'None'} | "
               f"Net={rcfg.get('network_interface') or 'None'} -> {rcfg.get('network_peer') or 'None'}")
         print(f"  Monitoring: {mon_chk.status.value if mon_chk else 'unknown'} ({mon_chk.detail if mon_chk else '-'})")

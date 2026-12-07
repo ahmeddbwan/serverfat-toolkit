@@ -121,12 +121,13 @@ def determine_qualification_scope(
         for k in ("cpu_single_core_min_eps", "cpu_multi_core_min_eps", "memory_stream_triad_min_mb_s",
                   "storage_seq_read_min_mb_s", "network_tcp_min_gbps")
     )
-    if is_r760_hw and profile.get("name") == "dell-r760" and has_bom and has_perf_thresh:
+    prof_name = str(profile.get("name") or "")
+    if is_r760_hw and prof_name in ("dell-r760", "dell-r760-unconfigured-storage") and has_bom and has_perf_thresh:
         return "project_hardware_acceptance", {
             "reason": f"Dell PowerEdge R760 hardware ({model}) with populated BOM & acceptance thresholds.",
             "is_dell_r760": True, "has_bom": True, "has_acceptance_thresholds": True,
         }
-    if is_r760_hw and profile.get("name") == "dell-r760":
+    if is_r760_hw and prof_name in ("dell-r760", "dell-r760-unconfigured-storage"):
         return "dell_r760_hardware_qualification", {
             "reason": f"Dell PowerEdge R760 hardware ({model}) — BOM/project acceptance thresholds remain null/pending.",
             "is_dell_r760": True, "has_bom": has_bom, "has_acceptance_thresholds": has_perf_thresh,
@@ -145,10 +146,17 @@ def compute_run_summary(
 ) -> dict[str, Any]:
     """Summarize execution coverage and acceptance while keeping failure/safety/unstarted/unavailable states distinct."""
     from app.modules import REGISTRY
+    from app.profiles import STORAGE_PERF_TEST_IDS, is_storage_performance_excluded
     tests_cfg = profile.get("tests") or {}
     mandatory_ids = list(tests_cfg.get("mandatory") or [])
-    infra_req_ids = list(tests_cfg.get("infrastructure_dependent_acceptance") or [])
+    st_excluded, st_excl_reason = is_storage_performance_excluded(profile, run_state.run_config)
+    raw_infra_ids = list(tests_cfg.get("infrastructure_dependent_acceptance") or [])
+    infra_req_ids = [
+        tid for tid in raw_infra_ids
+        if not (st_excluded and tid in STORAGE_PERF_TEST_IDS)
+    ]
     results = run_state.results
+    excluded_from_scope_tests: list[str] = []
 
     exec_counts: dict[str, int] = {s.value: 0 for s in ExecutionStatus}
     acc_counts: dict[str, int] = {s.value: 0 for s in AcceptanceStatus}
@@ -205,6 +213,8 @@ def compute_run_summary(
             ExecutionStatus.INTERRUPTED, ExecutionStatus.NOT_EXECUTED,
         ):
             skipped_tests.append(tid)
+            if st_excluded and tid in STORAGE_PERF_TEST_IDS:
+                excluded_from_scope_tests.append(tid)
         if res.execution_status in (ExecutionStatus.PENDING, ExecutionStatus.RUNNING, ExecutionStatus.INTERRUPTED, ExecutionStatus.NOT_EXECUTED):
             incomplete_tests.append(tid)
         if res.acceptance_status == AcceptanceStatus.REVIEW_REQUIRED:
@@ -302,6 +312,22 @@ def compute_run_summary(
     else:
         eng_acc_status = "REVIEW_OR_PENDING"
 
+    sh_res = results.get("storage_health_check")
+    sh_metrics = (sh_res.metrics if sh_res and isinstance(sh_res.metrics, dict) else {}) or {}
+    inv_storage = (inventory or {}).get("storage") or {}
+    pd_audit = sh_metrics.get("physical_disk_audit") or inv_storage.get("physical_disk_audit") or {}
+    storage_domains = pd_audit.get("verification_domains") or {}
+    if storage_domains:
+        storage_domains = dict(storage_domains)
+        if st_excluded:
+            storage_domains["storage_performance_testing"] = {
+                "status": "EXCLUDED_FROM_SCOPE",
+                "excluded": True,
+                "reason": st_excl_reason,
+                "excluded_tests": excluded_from_scope_tests,
+                "detail": st_excl_reason,
+            }
+
     return {
         "execution_finalized": execution_finalized,
         "execution_completed": execution_completed,
@@ -319,6 +345,11 @@ def compute_run_summary(
         "acceptance_counts": acc_counts,
         "verification_types": verification_types,
         "by_category": by_category,
+        "storage_performance_excluded": st_excluded,
+        "storage_performance_exclusion_reason": st_excl_reason if st_excluded else "",
+        "excluded_from_scope_tests": excluded_from_scope_tests,
+        "storage_verification_domains": storage_domains,
+        "physical_disk_review_items": list(pd_audit.get("review_items") or []),
         "confirmed_hardware_failures": confirmed_hw_failures,
         "tool_execution_failures": tool_exec_failures,
         "safety_incidents": safety_incidents,

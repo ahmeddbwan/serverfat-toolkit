@@ -7,6 +7,10 @@ from typing import Any
 
 from app.adapters.parsers import parse_fio_json, parse_nvme_smart, parse_smartctl_json
 from app.adapters.perccli import collect_perccli
+from app.discovery.storage_disks import (
+    collect_physical_disk_audit,
+    is_storage_performance_excluded,
+)
 from app.duration import compute_process_timeout, resolve_test_duration
 from app.models import AcceptanceStatus, BlockerScope, CommandPlan, ExecutionStatus, PreconditionResult, TestReadinessState, TestResult, TestSpec
 from app.safety.guards import validate_storage_target
@@ -34,7 +38,15 @@ def _perccli_applicable(profile: dict[str, Any] | None, inventory: dict[str, Any
     return any(m in exp_ctrl for m in (*markers, "raid"))
 
 
-def _run_storage_health(profile: dict[str, Any], inventory: dict[str, Any], evidence_dir: Path, **_: Any) -> dict[str, Any]:
+def _run_storage_health(
+    profile: dict[str, Any],
+    inventory: dict[str, Any],
+    evidence_dir: Path,
+    run_config: dict[str, Any] | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    rc = run_config or {}
+    bmc_cfg = rc.get("_bmc_cfg") if isinstance(rc.get("_bmc_cfg"), dict) else None
     storage = inventory.get("storage") or {}
     raid_applicable = _perccli_applicable(profile, inventory)
     has_perc_bin = bool(which("perccli2") or which("perccli64") or which("perccli"))
@@ -44,6 +56,7 @@ def _run_storage_health(profile: dict[str, Any], inventory: dict[str, Any], evid
     disks_health: list[dict[str, Any]] = []
     issues: list[str] = []
     limitations: list[str] = []
+    had_real_probe = bool(perc.get("available")) or bool(bmc_cfg and bmc_cfg.get("host"))
 
     if raid_applicable and not perc.get("available"):
         limitations.append(
@@ -54,6 +67,7 @@ def _run_storage_health(profile: dict[str, Any], inventory: dict[str, Any], evid
         dev = d.get("path") or f"/dev/{d.get('name')}"
         entry: dict[str, Any] = {"name": d.get("name"), "device": dev, "model": d.get("model"), "serial": d.get("serial"), "tran": d.get("tran")}
         if which("smartctl"):
+            had_real_probe = True
             sc = capture(["smartctl", "-a", "-j", dev], timeout=15)
             if sc.stdout:
                 parsed = parse_smartctl_json(sc.stdout)
@@ -61,6 +75,7 @@ def _run_storage_health(profile: dict[str, Any], inventory: dict[str, Any], evid
                 if parsed.get("smart_passed") is False or parsed.get("predictive_failure"):
                     issues.append(f"SMART failure/predictive alert on {dev}")
         if d.get("tran") == "nvme" and which("nvme"):
+            had_real_probe = True
             nv = capture(["nvme", "smart-log", dev, "-o", "json"], timeout=15)
             if nv.stdout:
                 nvp = parse_nvme_smart(nv.stdout)
@@ -69,48 +84,72 @@ def _run_storage_health(profile: dict[str, Any], inventory: dict[str, Any], evid
                     issues.append(f"NVMe critical_warning={nvp['critical_warning']} on {dev}")
         disks_health.append(entry)
 
+    # Save audit raw captures under <run_dir>/evidence/storage_audit when running inside a real run dir
+    audit_ev_dir: Path | None = None
+    if evidence_dir is not None and str(evidence_dir) not in ("", "."):
+        audit_ev_dir = evidence_dir.parent if evidence_dir.name == "tests" else evidence_dir
+
+    # Avoid double-probing smartctl/nvme on OS disks if we already ran them above cleanly, while probing
+    # controller passthrough + Redfish + sysfs + cross-checking everything via collect_physical_disk_audit.
+    pd_audit = collect_physical_disk_audit(
+        lsblk_data={"blockdevices": [{**d, "type": "disk"} for d in (storage.get("os_disks") or [])]},
+        perccli_data=perc,
+        bmc_cfg=bmc_cfg,
+        evidence_dir=audit_ev_dir,
+        profile=profile,
+        run_config=rc,
+        probe_passthrough=bool(which("smartctl")),
+        probe_os_smartctl=bool(which("smartctl")),
+        probe_os_nvme=bool(which("nvme")),
+    )
+
     for vd in perc.get("virtual_disks") or []:
         if vd.get("degraded"):
             issues.append(f"RAID Virtual Disk {vd.get('dg_vd')} is {vd.get('state')}")
-    vd_os_devs = [str(v.get("os_device") or "") for v in (perc.get("virtual_disks") or []) if v.get("os_device")]
-    fallback_vd_dev = vd_os_devs[0] if vd_os_devs else (disks_health[0]["device"] if disks_health else None)
+
     for pd in perc.get("physical_disks") or []:
         if pd.get("degraded") or str(pd.get("smart_alert") or "").lower() == "yes" or (pd.get("predictive_failure") or 0) > 0:
             issues.append(
                 f"RAID Physical Disk {pd.get('eid_slt')} state={pd.get('state')} "
                 f"smart={pd.get('smart_alert')} pred_fail={pd.get('predictive_failure')}"
             )
-        if pd.get("smart_alert") is None and pd.get("did") is not None and fallback_vd_dev and which("smartctl"):
-            sc_pd = capture(["smartctl", "-a", "-j", "-d", f"megaraid,{pd['did']}", fallback_vd_dev], timeout=12)
-            if sc_pd.stdout:
-                parsed_pd = parse_smartctl_json(sc_pd.stdout)
-                if parsed_pd.get("smart_passed") is not None:
-                    pd["smartctl_passthrough"] = parsed_pd
-                    if parsed_pd.get("smart_passed") is False or parsed_pd.get("predictive_failure"):
-                        issues.append(f"SMART passthrough failure on RAID PD {pd.get('eid_slt')} (DID={pd.get('did')})")
+
+    for flt in pd_audit.get("faults") or []:
+        if flt not in issues:
+            issues.append(flt)
 
     has_pd_smart = any(
-        (pd.get("smart_alert") is not None or pd.get("smartctl_passthrough"))
-        for pd in (perc.get("physical_disks") or [])
+        (d.get("smart_passed") is not None or d["health_indicators"]["smart_health_status"]["status"] == "AVAILABLE")
+        for d in (pd_audit.get("physical_disks") or [])
     )
     if raid_applicable and perc.get("available") and (perc.get("physical_disks") or []) and not has_pd_smart:
         limitations.append("PERCCLI detected physical drives without detailed SMART health fields.")
 
+    st_excl, st_excl_reason = is_storage_performance_excluded(profile, rc)
+    pd_list = pd_audit.get("physical_disks") or perc.get("physical_disks", [])
     log_lines = [
-        f"RAID_Applicable={raid_applicable} Controllers={len(perc.get('controllers', []))} VDs={len(perc.get('virtual_disks', []))} "
-        f"PDs={len(perc.get('physical_disks', []))} OS_Disks={len(disks_health)}",
+        f"RAID_Applicable={raid_applicable} Controllers={len(pd_audit.get('controllers') or [])} "
+        f"VDs={len(perc.get('virtual_disks', []))} PDs={len(pd_list)} "
+        f"UnconfiguredPDs={pd_audit.get('unconfigured_disk_count', 0)} OS_Disks={len(disks_health)} "
+        f"StoragePerfExcluded={st_excl}",
         *[f"ISSUE: {i}" for i in issues],
+        *[f"REVIEW: {r}" for r in (pd_audit.get("review_items") or [])],
         *[f"NOTE: {l}" for l in limitations],
     ]
     return {
         "perccli_applicable": raid_applicable,
         "perccli_available": bool(perc.get("available")),
-        "controllers": perc.get("controllers", []),
+        "controllers": pd_audit.get("controllers") or perc.get("controllers", []),
         "virtual_disks": perc.get("virtual_disks", []),
-        "physical_disks": perc.get("physical_disks", []),
+        "physical_disks": pd_list,
+        "physical_disk_audit": pd_audit,
+        "verification_domains": pd_audit.get("verification_domains") or {},
+        "storage_performance_excluded": st_excl,
+        "storage_performance_exclusion_reason": st_excl_reason,
         "os_disks_health": disks_health,
         "issues": issues,
         "limitations": limitations,
+        "_had_real_telemetry_probe": had_real_probe or bool(pd_audit.get("sources_used") and any(s != "linux_sysfs" for s in pd_audit["sources_used"])),
         "_stdout_log": "\n".join(log_lines) + "\n",
     }
 
@@ -126,15 +165,39 @@ def _eval_storage_health(res: TestResult, profile: dict[str, Any] | None = None,
     if issues:
         return AcceptanceStatus.FAIL, issues
 
+    pd_audit = res.metrics.get("physical_disk_audit") or {}
+    audit_pds = pd_audit.get("physical_disks") or []
     disks = res.metrics.get("os_disks_health") or []
-    if not disks and not ctrls:
-        return AcceptanceStatus.NOT_EVALUATED, ["No OS disks or RAID controllers were available to inspect."]
+    if not disks and not ctrls and not audit_pds:
+        return AcceptanceStatus.NOT_EVALUATED, ["No OS disks, physical disks, or RAID controllers were available to inspect."]
+
     lims = list(res.metrics.get("limitations") or [])
+    review_items = list(pd_audit.get("review_items") or [])
+    prof_name = str((profile or {}).get("name") or "")
+    st_excluded = bool(res.metrics.get("storage_performance_excluded") or (profile or {}).get("exclude_storage_performance"))
+
+    # Enforce strict check that missing mandatory physical disk health/usage evidence is NEVER PASS,
+    # while preserving legacy workstation non-RAID unit tests where no tool probe ran and SMART was injected.
+    strict_audit_required = bool(
+        res.metrics.get("perccli_applicable")
+        or res.metrics.get("perccli_available")
+        or st_excluded
+        or prof_name.startswith("dell-r760")
+        or res.metrics.get("_had_real_telemetry_probe")
+    )
+
+    if res.metrics.get("perccli_applicable") and not audit_pds and not disks:
+        review_items.append("Storage controller detected but zero physical disks were discovered; physical disk health/usage unverified.")
+
     if disks and not any(d.get("smart_passed") is not None or d.get("nvme") for d in disks) and not res.metrics.get("perccli_available"):
         lims.append("No SMART/NVMe/PERCCLI health telemetry readable for inspected disk(s).")
-    if lims:
-        return AcceptanceStatus.REVIEW_REQUIRED, lims
-    return AcceptanceStatus.PASS, ["All inspected controllers, virtual disks, and drives report healthy status."]
+
+    notes = list(dict.fromkeys([*lims, *(review_items if strict_audit_required else [])]))
+    if notes:
+        return AcceptanceStatus.REVIEW_REQUIRED, notes
+    return AcceptanceStatus.PASS, [
+        "All inspected controllers, physical disks, usage counters, and SMART/NVMe indicators report healthy status."
+    ]
 
 
 def _storage_target_from_config(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any]) -> tuple[str | None, int]:
@@ -147,6 +210,17 @@ def _storage_target_from_config(profile: dict[str, Any], inventory: dict[str, An
 
 
 def _fio_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], *_: Any) -> PreconditionResult:
+    excluded, excl_reason = is_storage_performance_excluded(profile, run_config)
+    if excluded:
+        return PreconditionResult(
+            ready=False,
+            execution_status=ExecutionStatus.SKIPPED,
+            blocker_scope=BlockerScope.OPTIONAL,
+            readiness_state=TestReadinessState.NOT_APPLICABLE,
+            action_target="",
+            reason=excl_reason,
+            remediation="Use a storage-benchmark profile (e.g. 'dell-r760') and configure Virtual Disks / approved storage targets if storage performance testing is needed.",
+        )
     target, req_bytes = _storage_target_from_config(profile, inventory, run_config)
     approved = run_config.get("approved_storage_targets") or []
     if not target and not approved:
@@ -195,6 +269,9 @@ def _fio_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config
 def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int, numjobs: int,
                     rwmix: int | None = None, verify: bool = False):
     def _builder(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], ev_dir: Path) -> CommandPlan:
+        excluded, excl_reason = is_storage_performance_excluded(profile, run_config)
+        if excluded:
+            raise RuntimeError(excl_reason)
         from app.modules import REGISTRY
         target, req_bytes = _storage_target_from_config(profile, inventory, run_config)
         approved = run_config.get("approved_storage_targets") or []

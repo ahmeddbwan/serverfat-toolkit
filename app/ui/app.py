@@ -68,7 +68,12 @@ from app.modules import (
 )
 from app.preparation.readiness import assess_environment, install_supported_packages
 from app.preparation.tools import extract_vendor_packages
-from app.profiles import PROFILE_SCOPE_LABELS, list_profiles, load_profile
+from app.profiles import (
+    PROFILE_SCOPE_LABELS,
+    is_storage_performance_excluded,
+    list_profiles,
+    load_profile,
+)
 from app.reporting.compare import compare_runs
 from app.reporting.generator import export_run_archive, generate_reports
 from app.safety.guards import calculate_safe_memory_bytes, validate_storage_target
@@ -530,6 +535,8 @@ class ServerFATApp(App):
             self.run_config["test_durations"] = {}
             self.run_config.pop("mem_alloc_pct", None)
             self.run_config.pop("mem_custom_mib", None)
+        # Clear explicit override so selected profile's storage exclusion default takes effect
+        self.run_config.pop("exclude_storage_performance", None)
 
     def _safe_readiness(self, spec: TestSpec, profile: dict[str, Any]) -> PreconditionResult:
         """Fail-closed readiness check ensuring an unexpected error blocks that test without crashing TUI."""
@@ -903,14 +910,89 @@ class ServerFATApp(App):
                 )
 
         elif self.active_inv_tab == "storage":
+            st = inv.get("storage") or {}
+            pd_audit = st.get("physical_disk_audit") or {}
+            ctrls = pd_audit.get("controllers") or st.get("controllers") or []
+            pds = pd_audit.get("physical_disks") or []
+            vds = st.get("virtual_disks") or []
+            if ctrls:
+                ctrl_lines = []
+                for c in ctrls:
+                    cv = c.get("cachevault_status") or ((c.get("bbu_cachevault") or {}).get("health")) or "N/A"
+                    ctrl_lines.append(
+                        f"PERC c{c.get('controller_id')}: {c.get('model')} | FW={c.get('firmware_version') or '-'} "
+                        f"Driver={c.get('driver_name') or '-'} {c.get('driver_version') or ''} | Health={c.get('overall_status')} | "
+                        f"PDs={c.get('physical_drives_count', len(pds))} VDs={c.get('virtual_drives_count', len(vds))} | CacheVault/BBU={cv}"
+                    )
+                await pane.mount(Static("\n".join(ctrl_lines), classes="info-box", markup=False))
+
+            await pane.mount(Static(
+                f"Physical Disk Usage & Health ({len(pds)} physical disk(s), {len(vds)} Virtual Disk(s))",
+                classes="sub-title",
+            ))
+            dt_pd = DataTable(id="storage-pd-table", cursor_type="row")
+            await pane.mount(dt_pd)
+            dt_pd.add_columns(
+                "Bay", "Model", "Serial Number", "Capacity", "Media Type",
+                "Physical Disk State", "Power-On Hours", "Operating Days", "Power Cycle Count",
+                "Percentage Used", "Remaining Endurance", "Media Errors", "Predictive Failure",
+                "Temperature", "Health Status",
+            )
+            for idx, d in enumerate(pds):
+                uc = d.get("usage_counters") or {}
+                hi = d.get("health_indicators") or {}
+                poh = uc.get("power_on_hours") or {}
+                pc = uc.get("power_cycle_count") or {}
+                pu = uc.get("percentage_used") or {}
+                rem = uc.get("remaining_ssd_endurance_pct") or {}
+                me = hi.get("media_error_count") or {}
+                pf = hi.get("predictive_failure_status") or {}
+                tc = hi.get("current_temperature_c") or {}
+
+                def _c(env_c: dict[str, Any], fmt: str = "") -> str:
+                    cst = env_c.get("status", "NOT_AVAILABLE")
+                    if cst == "AVAILABLE":
+                        v = env_c.get("value")
+                        if isinstance(v, bool):
+                            return "YES" if v else "No"
+                        return f"{v}{fmt}"
+                    return str(cst)
+
+                poh_txt = f"{poh['value']}h" if poh.get("status") == "AVAILABLE" else str(poh.get("status") or "NOT_AVAILABLE")
+                days_txt = f"{d['operating_days']}d" if d.get("operating_days") is not None else str(poh.get("status") or "NOT_AVAILABLE")
+                dt_pd.add_row(
+                    str(d.get("eid_slt") or d.get("bay") or d.get("os_device") or "-"),
+                    str(d.get("model") or "Unknown")[:26],
+                    str(d.get("serial_number") or "Unknown")[:20],
+                    str(d.get("capacity_display") or "-"),
+                    str(d.get("media_type") or "-"),
+                    str(d.get("physical_disk_state") or "-"),
+                    poh_txt,
+                    days_txt,
+                    _c(pc),
+                    _c(pu, "%"),
+                    _c(rem, "%"),
+                    _c(me),
+                    _c(pf),
+                    _c(tc, "C"),
+                    str(d.get("overall_health_status") or "Unknown"),
+                    key=str(idx),
+                )
+            await pane.mount(Static(
+                self._format_selected_pd_detail(pds[0] if pds else None),
+                id="storage-pd-detail",
+                classes="info-box",
+                markup=False,
+            ))
+
             dt = DataTable()
             await pane.mount(dt)
             dt.add_columns("Device/ID", "Kind", "Model", "Size", "Bus/RAID", "System Protected")
-            sys_disks = set((inv.get("storage") or {}).get("system_disks") or [])
-            for c in (inv.get("storage") or {}).get("controllers", []):
-                dt.add_row(f"PERC {c.get('controller_id')}", "Controller", str(c.get("model")),
-                           str(c.get("cache_size")), f"FW {c.get('firmware_version')}", str(c.get("overall_status")))
-            for d in (inv.get("storage") or {}).get("os_disks", []):
+            sys_disks = set(st.get("system_disks") or [])
+            for v in vds:
+                dt.add_row(str(v.get("dg_vd") or "-"), "Virtual Disk", str(v.get("raid_level") or "-"),
+                           str(v.get("size") or "-"), str(v.get("os_device") or "-"), str(v.get("state") or "-"))
+            for d in st.get("os_disks", []):
                 dt.add_row(str(d.get("name")), "OS Disk", str(d.get("model") or "-"),
                            human_bytes(d.get("size_bytes")), str(d.get("tran") or "-"),
                            "PROTECTED" if d.get("name") in sys_disks else "Data")
@@ -1010,24 +1092,41 @@ class ServerFATApp(App):
                     classes="field-row",
                 ))
             elif cat == "storage":
+                st_excl, st_excl_reason = is_storage_performance_excluded(prof, self.run_config)
                 approved = self.run_config.get("approved_storage_targets") or []
                 wb_approved = bool(self.run_config.get("approve_storage_writes"))
                 wb_gb = self.run_config.get("storage_write_budget_gb") or ((self._current_profile_dict().get("safety_policies") or {}).get("storage_write_budget_gb"))
-                await pane.mount(Static(
-                    f"Approved Non-OS Target: {approved[0] if approved else 'None configured (required for fio benchmarks)'} | "
-                    f"Write Approval: {'APPROVED' if wb_approved else 'REQUIRED'} "
-                    f"(Budget: {wb_gb if wb_gb is not None else 'Policy Pending'} GiB)",
-                    classes="info-box",
-                ))
-                await pane.mount(Horizontal(
-                    Select(
-                        [("Dataset: 1 GiB", "1"), ("Dataset: 2 GiB", "2"), ("Dataset: 4 GiB", "4"), ("Dataset: 8 GiB", "8")],
-                        value=str(self.run_config.get("fio_size_gb", 2)), id="sel-fio-size",
-                    ),
-                    Button("Approve Storage Directory", id="btn-open-storage-modal", variant="primary"),
-                    Button("Approve Write Budget", id="btn-approve-storage-writes"),
-                    classes="field-row",
-                ))
+                if st_excl:
+                    await pane.mount(Static(
+                        f"STORAGE PERFORMANCE EXCLUDED: {st_excl_reason} "
+                        "Read-only Physical Disk Inventory & Health Verification remains active.",
+                        classes="warn-banner",
+                        markup=False,
+                    ))
+                else:
+                    await pane.mount(Static(
+                        f"Approved Non-OS Target: {approved[0] if approved else 'None configured (required for fio benchmarks)'} | "
+                        f"Write Approval: {'APPROVED' if wb_approved else 'REQUIRED'} "
+                        f"(Budget: {wb_gb if wb_gb is not None else 'Policy Pending'} GiB)",
+                        classes="info-box",
+                    ))
+                st_controls: list[Any] = [
+                    Button(
+                        "Re-Enable Storage Perf/Stress" if st_excl else "Exclude Storage Perf/Stress (Unconfigured Disks)",
+                        id="btn-toggle-exclude-storage-perf",
+                        variant="warning" if not st_excl else "primary",
+                    )
+                ]
+                if not st_excl:
+                    st_controls.extend([
+                        Select(
+                            [("Dataset: 1 GiB", "1"), ("Dataset: 2 GiB", "2"), ("Dataset: 4 GiB", "4"), ("Dataset: 8 GiB", "8")],
+                            value=str(self.run_config.get("fio_size_gb", 2)), id="sel-fio-size",
+                        ),
+                        Button("Approve Storage Directory", id="btn-open-storage-modal", variant="primary"),
+                        Button("Approve Write Budget", id="btn-approve-storage-writes"),
+                    ])
+                await pane.mount(Horizontal(*st_controls, classes="field-row"))
             elif cat == "network":
                 ports = [(f"{p['ifname']} ({'MGMT-PROTECTED' if p.get('is_management') else p.get('speed') or p.get('operstate')})",
                           p["ifname"]) for p in (self.inventory.get("network") or {}).get("physical_ports", [])]
@@ -1098,14 +1197,19 @@ class ServerFATApp(App):
         except Exception as exc:
             dur_lbl = f"Invalid ({exc})"
 
+        st_excl, st_excl_reason = is_storage_performance_excluded(prof, self.run_config)
         approved = self.run_config.get("approved_storage_targets") or []
         peer = self.run_config.get("network_peer")
-        reduced = not (approved and peer)
+        reduced = st_excl or not (approved and peer)
+        st_sub = (
+            f"Excluded from approved scope ({st_excl_reason})" if st_excl
+            else ("Included (" + approved[0] + ")" if approved else "Excluded (no approved dir)")
+        )
         cov_txt = (
             f"Burn-in Duration : {dur_lbl}\n"
             f"Readiness        : {_READINESS_BADGE[pre.effective_readiness()]} {('— ' + pre.reason) if pre.reason else ''}\n"
             f"Subsystems       : CPU=Included | Memory=Included | "
-            f"Storage={'Included (' + approved[0] + ')' if approved else 'Excluded (no approved dir)'} | "
+            f"Storage={st_sub} | "
             f"Network={'Included (' + str(peer) + ')' if peer else 'Excluded (no peer)'}"
         )
         await pane.mount(Static(cov_txt, classes="info-box"))
@@ -1166,11 +1270,23 @@ class ServerFATApp(App):
             pane = await self._clear_content()
             await pane.mount(Static("7. Full Inspection Plan & Profile Builder", classes="section-title"))
 
+            st_excl, st_excl_reason = is_storage_performance_excluded(prof, self.run_config)
             await pane.mount(Horizontal(
                 Select(prof_opts, value=self.selected_profile, id="sel-profile"),
                 Button("Restore Profile Defaults", id="btn-restore-profile"),
+                Button(
+                    "Include Storage Perf" if st_excl else "Exclude Storage Perf/Stress",
+                    id="btn-toggle-exclude-storage-perf",
+                ),
                 classes="field-row",
             ))
+            if st_excl:
+                await pane.mount(Static(
+                    f"Storage Performance Excluded: {st_excl_reason} "
+                    "Full Inspection runs Physical Disk Health/Usage + CPU/Memory/Network/PCIe/Power/Burn-in without Virtual Disks.",
+                    classes="warn-banner",
+                    markup=False,
+                ))
 
             scope_key = str(prof.get("inspection_scope") or "controlled_performance")
             scope_lbl = PROFILE_SCOPE_LABELS.get(scope_key, scope_key)
@@ -1232,6 +1348,69 @@ class ServerFATApp(App):
             ))
         finally:
             self._rendering = False
+
+    def _format_selected_pd_detail(self, disk: dict[str, Any] | None) -> str:
+        if not disk:
+            return "No physical disks discovered via PERCCLI2, SMART passthrough, nvme-cli, Redfish, or sysfs."
+        uc = disk.get("usage_counters") or {}
+        hi = disk.get("health_indicators") or {}
+        poh = uc.get("power_on_hours") or {}
+        tbw = uc.get("total_bytes_written") or {}
+        tbr = uc.get("total_bytes_read") or {}
+        ssd_rem = uc.get("remaining_ssd_endurance_pct") or {}
+        lines = [
+            f"Selected Disk: {disk.get('eid_slt') or disk.get('bay') or disk.get('os_device')} | "
+            f"{disk.get('manufacturer') or '-'} {disk.get('model') or '-'} | SN: {disk.get('serial_number') or '-'}",
+            f"  Part#: {disk.get('dell_part_number') or '-'} | MfgDate: {disk.get('manufacturing_date') or '-'} | "
+            f"FW: {disk.get('firmware_version') or '-'} | Enc={disk.get('enclosure_id') or '-'} Ctrl={disk.get('controller_id')} | "
+            f"Link={disk.get('negotiated_link_speed') or '-'} | Config={disk.get('raid_configuration_state') or '-'}",
+            f"  Power-On Time: {poh.get('value') if poh.get('status') == 'AVAILABLE' else poh.get('status')}h "
+            f"(days={poh.get('days') if poh.get('days') is not None else '-'}, yrs={poh.get('years') if poh.get('years') is not None else '-'}) "
+            f"[raw={poh.get('raw_value')} {poh.get('raw_unit')}, src={poh.get('source') or '-'}]",
+            f"  Written={human_bytes(tbw.get('value')) if tbw.get('status') == 'AVAILABLE' else tbw.get('status')} "
+            f"| Read={human_bytes(tbr.get('value')) if tbr.get('status') == 'AVAILABLE' else tbr.get('status')} "
+            f"| Start/Stop={(uc.get('start_stop_count') or {}).get('value') if (uc.get('start_stop_count') or {}).get('status') == 'AVAILABLE' else (uc.get('start_stop_count') or {}).get('status')} "
+            f"| UnsafeSD={(uc.get('unsafe_shutdown_count') or {}).get('value') if (uc.get('unsafe_shutdown_count') or {}).get('status') == 'AVAILABLE' else (uc.get('unsafe_shutdown_count') or {}).get('status')} "
+            f"| Spare={(uc.get('available_spare_pct') or {}).get('value') if (uc.get('available_spare_pct') or {}).get('status') == 'AVAILABLE' else (uc.get('available_spare_pct') or {}).get('status')} "
+            f"| RemEnd={(ssd_rem.get('value') if ssd_rem.get('status') == 'AVAILABLE' else ssd_rem.get('status'))}",
+            f"  SMART={(hi.get('smart_health_status') or {}).get('value') if (hi.get('smart_health_status') or {}).get('status') == 'AVAILABLE' else (hi.get('smart_health_status') or {}).get('status')} "
+            f"| MaxTemp={(hi.get('max_recorded_temperature_c') or {}).get('value') if (hi.get('max_recorded_temperature_c') or {}).get('status') == 'AVAILABLE' else (hi.get('max_recorded_temperature_c') or {}).get('status')} "
+            f"| Sources={', '.join(disk.get('sources') or [])}",
+        ]
+        if disk.get("conflicts"):
+            lines.append("  CONFLICTS: " + "; ".join(disk["conflicts"]))
+        if disk.get("faults"):
+            lines.append("  FAULTS: " + "; ".join(disk["faults"]))
+        if disk.get("review_notes"):
+            lines.append("  Review: " + "; ".join(disk["review_notes"][:3]))
+        return "\n".join(lines)
+
+    def _format_pd_summary_text(self, selected_run_dir: str | None = None) -> str:
+        if not selected_run_dir:
+            return "Select a run above to view Physical Disk Usage & Health and scope exclusions."
+        rdir = Path(selected_run_dir)
+        rj = read_json(rdir / "results.json", {}) or {}
+        audit = rj.get("physical_disk_audit") or ((rj.get("tests") or {}).get("storage_health_check") or {}).get("metrics", {}).get("physical_disk_audit")
+        summary = rj.get("summary") or {}
+        lines: list[str] = []
+        if summary.get("storage_performance_excluded"):
+            lines.append(f"Storage Perf Excluded: {summary.get('storage_performance_exclusion_reason')}")
+        if isinstance(audit, dict):
+            pds = audit.get("physical_disks") or []
+            lines.append(
+                f"Controllers={len(audit.get('controllers') or [])} | Physical Disks={len(pds)} "
+                f"(Unconfigured={audit.get('unconfigured_disk_count', 0)}) | Virtual Disks={audit.get('virtual_disk_count', 0)}"
+            )
+            for d in pds[:4]:
+                poh = (d.get("usage_counters") or {}).get("power_on_hours") or {}
+                poh_s = f"{poh.get('value')}h ({d.get('operating_days')}d)" if poh.get("status") == "AVAILABLE" else str(poh.get("status") or "NOT_AVAILABLE")
+                lines.append(
+                    f"  - {d.get('eid_slt') or d.get('bay') or d.get('os_device')} | {d.get('model')} | "
+                    f"SN={d.get('serial_number') or '-'} | POH={poh_s} | Health={d.get('overall_health_status')}"
+                )
+        else:
+            lines.append("Physical disk audit summary not generated yet (click Regenerate Report).")
+        return "\n".join(lines)
 
     # ---------------------------------------------------- 8. Results/Reports
     def _format_s3_status_text(self, selected_run_dir: str | None = None) -> str:
@@ -1312,6 +1491,8 @@ class ServerFATApp(App):
 
             dcfg = config.get_delivery_settings()
             default_rdir = runs[0]["run_dir"] if runs else None
+            await pane.mount(Static("Physical Disk Usage & Health Summary", classes="sub-title"))
+            await pane.mount(Static(self._format_pd_summary_text(default_rdir), id="rep-pd-box", classes="info-box", markup=False))
             await pane.mount(Static("AWS S3 Evidence Delivery (Local evidence is always preserved)", classes="sub-title"))
             await pane.mount(Static(self._format_s3_status_text(default_rdir), id="s3-status-box", classes="info-box", markup=False))
             await pane.mount(Horizontal(
@@ -1563,7 +1744,20 @@ class ServerFATApp(App):
             if not self._update_toggle_ui_in_place("comp-table", tid, checked):
                 await self._render_components()
         elif event.data_table.id == "runs-table" and event.row_key.value:
-            self._refresh_s3_status_box(str(event.row_key.value))
+            rdir = str(event.row_key.value)
+            self._refresh_s3_status_box(rdir)
+            try:
+                self.query_one("#rep-pd-box", Static).update(self._format_pd_summary_text(rdir))
+            except Exception:
+                pass
+        elif event.data_table.id == "storage-pd-table" and event.row_key.value is not None:
+            pds = ((self.inventory.get("storage") or {}).get("physical_disk_audit") or {}).get("physical_disks") or []
+            try:
+                idx = int(str(event.row_key.value))
+                if 0 <= idx < len(pds):
+                    self.query_one("#storage-pd-detail", Static).update(self._format_selected_pd_detail(pds[idx]))
+            except Exception:
+                pass
 
     def _edit_duration_for_test(self, tid: str, rerender_section: str) -> None:
         spec = REGISTRY.get(tid)
@@ -1787,8 +1981,11 @@ class ServerFATApp(App):
             wb_spec = resolve_target_write_budget(prof, self.run_config, self.inventory)
         except Exception as exc:
             wb_spec = {"approved": False, "error": str(exc)}
-        if not approved_st:
+        st_excl, _ = is_storage_performance_excluded(prof, self.run_config)
+        if not st_excl and not approved_st:
             storage_budget_summary = "No approved storage dir (fio writes blocked)"
+        elif st_excl:
+            storage_budget_summary = "Excluded from scope (read-only disk inventory/health/usage only; 0 B written)"
         elif wb_spec.get("error"):
             storage_budget_summary = f"Unavailable ({wb_spec['error']})"
         elif wb_spec.get("approved") and wb_spec.get("approved_budget_gb") is not None:
@@ -2054,6 +2251,19 @@ class ServerFATApp(App):
                 await self._fix_readiness_for_test(tid)
         elif bid == "btn-insp-preview":
             self._open_execution_preview("Full Inspection", self.selected_profile, list(self.inspection_selected))
+        elif bid == "btn-toggle-exclude-storage-perf":
+            cur_excl, _ = is_storage_performance_excluded(self._current_profile_dict(), self.run_config)
+            self.run_config["exclude_storage_performance"] = not cur_excl
+            if self.run_config["exclude_storage_performance"]:
+                self.run_config.pop("approve_storage_writes", None)
+                self.run_config.pop("approved_storage_targets", None)
+                self.run_config.pop("storage_target", None)
+            self.notify(
+                "Storage performance and stress testing excluded (unconfigured disks / read-only health & usage retained)."
+                if self.run_config["exclude_storage_performance"]
+                else "Storage performance testing enabled for compatible targets."
+            )
+            await self.navigate_to(self.current_section)
         elif bid == "btn-run-assisted":
             sel = list(self.query_one("#assisted-select", SelectionList).selected)
             if not sel:

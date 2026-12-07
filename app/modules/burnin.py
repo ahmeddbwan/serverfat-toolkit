@@ -164,7 +164,9 @@ def _run_system_burnin(
     timed_out = False
     warmup_done = False
 
-    # 1. Plan storage if approved target & fio available
+    # 1. Plan storage ONLY when storage performance is NOT excluded AND approved target & fio exist
+    from app.profiles import is_storage_performance_excluded
+    st_excluded, st_excl_reason = is_storage_performance_excluded(profile, run_config)
     approved = run_config.get("approved_storage_targets") or []
     st_tgt = run_config.get("storage_target") or (approved[0] if approved else None)
     burnin_fio_bytes = 256 * _MIB
@@ -173,7 +175,12 @@ def _run_system_burnin(
     wb_tracker = run_config.get("_write_budget_tracker")
     wb_meta_st: dict[str, Any] | None = None
     wb_plan_st: dict[str, Any] = {}
-    if st_tgt and which("fio"):
+    if st_excluded:
+        workloads["storage"]["planned"] = False
+        workloads["storage"]["excluded_from_scope"] = True
+        workloads["storage"]["exclusion_reason"] = st_excl_reason
+        limitations.append(st_excl_reason)
+    elif st_tgt and which("fio"):
         ok_st, reason_st, meta_st = validate_storage_target(
             st_tgt, approved, inventory, required_bytes=burnin_fio_bytes, policy=pol
         )
@@ -684,6 +691,8 @@ def _eval_burnin(res: TestResult, *_: Any) -> tuple[AcceptanceStatus, list[str]]
 
 def _build_burnin_plan(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], ev_dir: Path) -> CommandPlan:
     from app.modules import REGISTRY
+    from app.profiles import is_storage_performance_excluded
+    st_excluded, st_excl_reason = is_storage_performance_excluded(profile, run_config)
     dspec = resolve_test_duration(REGISTRY["system_burnin"], profile, run_config)
     assert dspec is not None
     return CommandPlan(
@@ -691,8 +700,13 @@ def _build_burnin_plan(profile: dict[str, Any], inventory: dict[str, Any], run_c
         timeout_s=compute_process_timeout(dspec.seconds),
         target="system_combined",
         configured_duration=dspec.to_dict(),
-        parameters={"duration_s": dspec.seconds, "configured_duration": dspec.to_dict()},
-        components=("cpu", "dimm", "storage"),
+        parameters={
+            "duration_s": dspec.seconds,
+            "configured_duration": dspec.to_dict(),
+            "storage_performance_excluded": st_excluded,
+        },
+        limitations=[st_excl_reason] if st_excluded else [],
+        components=("cpu", "dimm") if st_excluded else ("cpu", "dimm", "storage"),
     )
 
 

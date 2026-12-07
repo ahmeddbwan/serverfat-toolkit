@@ -1,0 +1,142 @@
+schema_version: 1
+name: dell-r760-unconfigured-storage
+inspection_scope: controlled_performance
+recommended_for_r760: true
+requires_extended_approval: false
+exclude_storage_performance: true
+storage_performance_exclusion_reason: >-
+  Storage performance and stress testing excluded from the approved inspection scope. Physical disks are unconfigured, and no Virtual Disks have been created.
+description: >-
+  Dell PowerEdge R760 pre-delivery inspection profile for servers with Dell PERC H965i controllers
+  and unconfigured physical disks (no RAID Virtual Disks created). Excludes all fio/storage
+  performance and stress workloads while retaining mandatory read-only physical disk inventory,
+  health, endurance, and previous-usage verification plus full CPU, memory, network, PCIe,
+  power/cooling, and CPU+memory burn-in tests.
+expected_hardware:
+  manufacturer: Dell Inc.
+  model: PowerEdge R760
+  cpu_model: Intel(R) Xeon(R) Platinum 8458P
+  cpu_sockets: 2
+  memory_type: DDR5
+  # Populate from approved BOM before customer acceptance (null = verify inventory only, do not guess):
+  expected_memory_gb: null
+  storage_controller: PERC H965i
+  expected_raid_config: Unconfigured (No Virtual Disks)
+  expected_nic_models:
+    - ConnectX-6 Dx
+  expected_nic_ports: null
+categories:
+  - cpu
+  - memory
+  - storage
+  - network
+  - pcie
+  - power
+  - burnin
+  - redundancy
+duration_presets:
+  cpu_bench_s: 60
+  cpu_stress_s: 900
+  mem_stress_s: 900
+  fio_runtime_s: 60
+  iperf_duration_s: 30
+  burnin_s: 3600
+tests:
+  mandatory:
+    - cpu_spec_verify
+    - cpu_bench_single
+    - cpu_bench_multi
+    - cpu_bench_per_socket
+    - mem_inventory_verify
+    - mem_integrity
+    - mem_bandwidth_stream
+    - storage_health_check
+    - net_inventory_verify
+    - pcie_link_verify
+    - pcie_aer_check
+    - power_cooling_baseline
+    - power_cooling_load_check
+    - system_burnin
+  optional:
+    - cpu_stress
+    - mem_stress
+    - mem_latency_mlc
+    # Storage performance/stress tests are kept in optional list so operators see them explicitly
+    # reported as SKIPPED with the approved unconfigured-storage exclusion reason (never run, never PASS).
+    - storage_fio_seq_read
+    - storage_fio_seq_write
+    - storage_fio_rand_read
+    - storage_fio_rand_write
+    - storage_fio_mixed_rw
+    - storage_fio_sustained
+    - storage_fio_verify
+    - net_tcp_throughput
+    - net_bidir_throughput
+    - net_udp_throughput
+    - net_multiport_simultaneous
+    - net_jumbo_verify
+    - net_rdma_verify
+    - assist_psu_redundancy
+    - assist_nic_failover
+    - assist_raid_failover
+    - assist_bmc_remote_mgmt
+  infrastructure_dependent_acceptance:
+    - net_tcp_throughput
+    - net_bidir_throughput
+    - net_multiport_simultaneous
+  parameters:
+    cpu_bench_duration_s: 60
+    cpu_stress_duration_s: 900
+    cpu_stress_load_stages: [25, 50, 75]
+    mem_alloc_pct: 0.50
+    memtester_passes: 1
+    fio_runtime_s: 60
+    fio_size_gb: 4
+    iperf_duration_s: 30
+    iperf_streams: 8
+    udp_bitrate: "100M"
+    burnin_duration_s: 3600
+    burnin_cpu_load_pct: 65
+    burnin_mem_alloc_pct: 0.50
+safety_policies:
+  require_thermal_monitoring: true
+  allow_reduced_monitoring_override: false
+  cpu_temp_margin_below_crit_c: 5.0
+  storage_temp_margin_below_crit_c: 5.0
+  dimm_temp_margin_below_crit_c: 5.0
+  warning_temp_margin_below_abort_c: 5.0
+  cpu_stress_load_stages: [25, 50, 75]
+  max_cpu_stress_load_without_extended_approval: 75
+  max_burnin_duration_without_extended_approval_s: 3600
+  max_memtester_passes_without_extended_approval: 1
+  require_storage_write_approval: true
+  storage_write_budget_gb: null
+  storage_write_budget_policy_note: >-
+    Storage performance and write workloads are excluded in this profile (physical disks unconfigured,
+    no Virtual Disks). Only strictly read-only physical disk discovery, SMART, endurance, and usage checks run.
+  max_host_load_per_cpu_pretest: 0.75
+  telemetry_max_failed_samples: 3
+  telemetry_max_gap_s: 20
+  telemetry_max_age_s: 20
+  throttle_sustained_samples: 6
+  max_new_uncorrectable_ecc: 0
+  max_new_mce: 0
+  max_new_aer_fatal: 0
+  min_free_memory_reserve_gb: 8.0
+  min_free_disk_reserve_gb: 4.0
+  min_free_disk_reserve_pct: 10.0
+acceptance_thresholds:
+  require_zero_new_uncorrectable_errors: true
+  max_new_correctable_ecc_per_run: 10
+  cpu_single_core_min_eps: null
+  cpu_multi_core_min_eps: null
+  cpu_per_socket_min_eps: null
+  memory_stream_triad_min_mb_s: null
+  storage_seq_read_min_mb_s: null
+  storage_seq_write_min_mb_s: null
+  storage_rand_read_min_iops: null
+  network_tcp_min_gbps: null
+  network_max_packet_loss_pct: 0.05
+reporting:
+  include_raw_evidence: true
+  compare_deviation_threshold_pct: 10.0

@@ -136,7 +136,7 @@ def resolve_test_readiness(
                 reason=f"Preflight evaluation error ({type(exc).__name__}): {exc}",
                 remediation="Inspect system configuration and mandatory telemetry; workload remains blocked safely.",
             )
-        if not pre_res.ready and pre_res.execution_status == ExecutionStatus.NOT_APPLICABLE:
+        if not pre_res.ready and pre_res.execution_status in (ExecutionStatus.NOT_APPLICABLE, ExecutionStatus.SKIPPED):
             if pre_res.readiness_state is None:
                 pre_res.readiness_state = TestReadinessState.NOT_APPLICABLE
             return pre_res

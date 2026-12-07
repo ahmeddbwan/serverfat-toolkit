@@ -23,10 +23,47 @@ PROFILE_ALIASES: dict[str, str] = {
     "controlled": "dell-r760",
     "controlled-performance": "dell-r760",
     "controlled_performance": "dell-r760",
+    "r760-unconfigured": "dell-r760-unconfigured-storage",
+    "dell-r760-no-storage-perf": "dell-r760-unconfigured-storage",
     "extended": "full-fat",
     "extended-stability": "full-fat",
     "extended_stability": "full-fat",
 }
+
+STORAGE_PERF_EXCLUSION_REASON = (
+    "Storage performance and stress testing excluded from the approved inspection scope. "
+    "Physical disks are unconfigured, and no Virtual Disks have been created."
+)
+
+STORAGE_PERF_TEST_IDS: frozenset[str] = frozenset({
+    "storage_fio_seq_read",
+    "storage_fio_seq_write",
+    "storage_fio_rand_read",
+    "storage_fio_rand_write",
+    "storage_fio_mixed_rw",
+    "storage_fio_sustained",
+    "storage_fio_verify",
+})
+
+
+def is_storage_performance_excluded(
+    profile: dict[str, Any] | None,
+    run_config: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Return (excluded, reason) for storage performance and stress workloads."""
+    rc = run_config or {}
+    if "exclude_storage_performance" in rc and rc.get("exclude_storage_performance") is not None:
+        excluded = bool(rc.get("exclude_storage_performance"))
+    else:
+        excluded = bool((profile or {}).get("exclude_storage_performance", False))
+    if not excluded:
+        return False, ""
+    reason = str(
+        rc.get("storage_performance_exclusion_reason")
+        or (profile or {}).get("storage_performance_exclusion_reason")
+        or STORAGE_PERF_EXCLUSION_REASON
+    ).strip() or STORAGE_PERF_EXCLUSION_REASON
+    return True, reason
 
 
 class ProfileValidationError(ValueError):
@@ -94,6 +131,7 @@ def list_profiles() -> list[dict[str, Any]]:
                 ),
                 "recommended_for_r760": bool(data.get("recommended_for_r760", False)),
                 "requires_extended_approval": bool(data.get("requires_extended_approval", False)),
+                "exclude_storage_performance": bool(data.get("exclude_storage_performance", False)),
                 "path": str(path),
                 "sha256": digest,
                 "mandatory_count": len(data["tests"]["mandatory"]),

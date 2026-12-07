@@ -30,6 +30,7 @@ from app.execution.guard import WorkloadGuard
 from app.adapters.parsers import parse_fio_json
 from app.monitoring.bmc import poll_bmc
 from app.monitoring.collector import TelemetryCollector, collect_swap_process_attribution
+from app.profiles import STORAGE_PERF_TEST_IDS, is_storage_performance_excluded
 from app.safety.guards import SafetyMonitor, evaluate_pre_test_safety_gate
 from app.safety.storage_budget import StorageWriteBudgetTracker
 from app.util import boot_id, now_iso, redact, tool_search_path, which, write_json
@@ -488,6 +489,17 @@ class ExecutionEngine:
             res.remediation = gate.remediation
             res.acceptance_notes = [gate.reason]
             return
+
+        # 0b. Explicit storage performance exclusion (never falls through to dependencies or fio)
+        if spec.test_id in STORAGE_PERF_TEST_IDS:
+            st_excl, st_reason = is_storage_performance_excluded(self.profile, self.state.run_config)
+            if st_excl:
+                res.execution_status = ExecutionStatus.SKIPPED
+                res.acceptance_status = AcceptanceStatus.NOT_EVALUATED
+                res.blocker_scope = BlockerScope.OPTIONAL.value
+                res.blocker_reason = st_reason
+                res.acceptance_notes = [st_reason]
+                return
 
         # 1. Critical hardware conditions & mandatory safety gates must not be bypassed by missing tools
         if spec.risk_level in ("medium", "high") or spec.requires_thermal_monitoring:

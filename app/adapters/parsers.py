@@ -441,7 +441,38 @@ def parse_lsblk(json_text: str) -> dict[str, Any]:
     return {"blockdevices": tree, "flat": flat}
 
 
-_PRESERVED_ATA_SMART_IDS = frozenset({5, 9, 12, 177, 197, 198, 231, 233, 241, 242, 246, 247, 248, 249})
+_PRESERVED_ATA_SMART_IDS = frozenset({
+    4, 5, 9, 12, 177, 187, 190, 192, 193, 194, 197, 198, 202, 231, 232, 233, 241, 242, 246, 247, 248, 249,
+})
+
+
+def _resolve_ata_poh(attr_row: dict[str, Any] | None) -> tuple[int | None, Any, str | None, str | None, bool]:
+    """Decode ATA SMART attribute 9 Power-On Hours accounting for vendor-specific units."""
+    if not attr_row:
+        return None, None, None, None, False
+    raw_val = attr_row.get("raw_value")
+    raw_str = str(attr_row.get("raw_string") or "")
+    lname = str(attr_row.get("name") or "").lower()
+    lstr = raw_str.lower()
+    if raw_val is None and not raw_str:
+        return None, None, None, None, False
+
+    m_hm = re.search(r"(\d+)\s*h\s*[+:, ]\s*(\d+)\s*m", lstr)
+    if m_hm:
+        hrs = int(m_hm.group(1))
+        return hrs, raw_str or raw_val, "ata_hours_minutes", "int(hours_component)", True
+    if "half-minute" in lname or "half_min" in lname or "30s" in lstr or "half-min" in lstr:
+        if raw_val is not None:
+            return int(round(int(raw_val) / 120.0)), raw_val, "ata_half_minutes", "round(raw_value / 120)", True
+    if "minute" in lname or "min" in lstr:
+        if raw_val is not None and "hour" not in lname:
+            return int(round(int(raw_val) / 60.0)), raw_val, "ata_minutes", "round(raw_value / 60)", True
+    if "second" in lname or re.search(r"\d+\s*s\b", lstr):
+        if raw_val is not None:
+            return int(round(int(raw_val) / 3600.0)), raw_val, "ata_seconds", "round(raw_value / 3600)", True
+    if raw_val is not None:
+        return int(raw_val), raw_str or raw_val, "ata_hours", "int(raw_value)", True
+    return None, raw_str, "vendor_specific_unknown", None, False
 
 
 def _resolve_ata_io_counter(
@@ -543,12 +574,36 @@ def parse_smartctl_json(json_text: str) -> dict[str, Any]:
         return {}
     smart_status = d.get("smart_status", {})
     passed = smart_status.get("passed")
-    temp = (d.get("temperature") or {}).get("current")
-    poh = (d.get("power_on_time") or {}).get("hours")
+    temp_obj = d.get("temperature") or {}
+    scsi_temp_obj = d.get("scsi_temperature") or {}
+    temp = temp_obj.get("current") if temp_obj.get("current") is not None else scsi_temp_obj.get("current")
+    max_temp = temp_obj.get("lifetime_max")
+    if max_temp is None:
+        max_temp = scsi_temp_obj.get("drive_trip")
+
+    poh_obj = d.get("power_on_time") or {}
+    poh = poh_obj.get("hours")
+    poh_raw: Any = poh
+    poh_unit = "smartctl_hours" if poh is not None else None
+    poh_formula = "power_on_time.hours" if poh is not None else None
+    poh_reliable = poh is not None
+
     nvme_log = d.get("nvme_smart_health_information_log") or {}
+    if poh is None and nvme_log.get("power_on_hours") is not None:
+        poh = nvme_log.get("power_on_hours")
+        poh_raw = poh
+        poh_unit = "nvme_power_on_hours"
+        poh_formula = "nvme_smart_health_information_log.power_on_hours"
+        poh_reliable = True
+
     wear_pct = nvme_log.get("percentage_used")
+    if wear_pct is None and d.get("scsi_percentage_used_endurance_indicator") is not None:
+        wear_pct = d.get("scsi_percentage_used_endurance_indicator")
     media_errors = nvme_log.get("media_errors")
     critical_warning = nvme_log.get("critical_warning")
+    unsafe_shutdowns = nvme_log.get("unsafe_shutdowns")
+    avail_spare = nvme_log.get("available_spare")
+    avail_spare_thresh = nvme_log.get("available_spare_threshold")
 
     attrs: dict[int, int] = {}
     attrs_by_id: dict[int, dict[str, Any]] = {}
@@ -572,16 +627,48 @@ def parse_smartctl_json(json_text: str) -> dict[str, Any]:
             attrs_by_id[aid] = row
             if aid in _PRESERVED_ATA_SMART_IDS:
                 preserved_ata_attrs.append(row)
-        if a.get("name") in ("Wear_Leveling_Count", "Media_Wearout_Indicator", "Percent_Lifetime_Remain") and wear_pct is None:
-            wear_pct = 100 - int(a.get("value", 100)) if a.get("value") is not None else None
+        aname = str(a.get("name") or "")
+        if aname in ("Wear_Leveling_Count", "Media_Wearout_Indicator", "Percent_Lifetime_Remain", "SSD_Life_Left") and wear_pct is None:
+            if a.get("value") is not None:
+                rem = int(a["value"])
+                wear_pct = max(0, min(100, 100 - rem))
+        elif aname in ("Percentage_Used_Endurance_Indicator", "Wear_Indicator") and wear_pct is None:
+            if a.get("value") is not None:
+                wear_pct = max(0, min(100, int(a["value"])))
+        if int(a.get("id", -1)) == 232 and avail_spare is None and a.get("value") is not None:
+            avail_spare = int(a["value"])
+            if avail_spare_thresh is None and a.get("thresh") is not None:
+                avail_spare_thresh = int(a["thresh"])
+        if int(a.get("id", -1)) == 194 and max_temp is None and raw_obj.get("string"):
+            m_minmax = re.search(r"Min/Max\s*-?\d+/(-?\d+)", str(raw_obj["string"]), re.I)
+            if m_minmax:
+                max_temp = int(m_minmax.group(1))
+
+    if poh is None and 9 in attrs_by_id:
+        poh, poh_raw, poh_unit, poh_formula, poh_reliable = _resolve_ata_poh(attrs_by_id[9])
 
     reallocated = attrs.get(5)
     pending = attrs.get(197)
-    offline_unc = attrs.get(198)
+    offline_unc = attrs.get(198) if attrs.get(198) is not None else attrs.get(187)
+    start_stop = attrs.get(4)
+    if start_stop is None:
+        start_stop = (d.get("scsi_start_stop_cycle_counter") or {}).get("accumulated_start_stop_cycles")
+    load_cycle = attrs.get(193)
+    if load_cycle is None:
+        load_cycle = (d.get("scsi_start_stop_cycle_counter") or {}).get("accumulated_load_unload_cycles")
+    if unsafe_shutdowns is None:
+        unsafe_shutdowns = attrs.get(192)
+    pc_count = d.get("power_cycle_count") if d.get("power_cycle_count") is not None else nvme_log.get("power_cycles")
+    if pc_count is None:
+        pc_count = attrs.get(12)
 
     lbs = d.get("logical_block_size")
     has_family = bool(str(d.get("model_family") or "").strip())
     scsi_ec = d.get("scsi_error_counter_log") or {}
+    scsi_read_err_uncorr = (scsi_ec.get("read") or {}).get("total_uncorrected_errors")
+    scsi_write_err_uncorr = (scsi_ec.get("write") or {}).get("total_uncorrected_errors")
+    scsi_read_err_corr = (scsi_ec.get("read") or {}).get("total_errors_corrected")
+    scsi_write_err_corr = (scsi_ec.get("write") or {}).get("total_errors_corrected")
     devstat_w, devstat_r = _extract_ata_devstat_sectors(d)
 
     def _build_io_meta(direction: str) -> dict[str, Any] | None:
@@ -644,18 +731,63 @@ def parse_smartctl_json(json_text: str) -> dict[str, Any]:
     host_read = io_r["bytes"] if io_r else None
 
     scsi_err = d.get("scsi_grown_defect_list")
+    if media_errors is None and scsi_err is not None:
+        media_errors = scsi_err
+
+    proto = (d.get("device") or {}).get("protocol")
+    rota = d.get("rotation_rate")
+    if proto and str(proto).lower() == "nvme":
+        media_type = "SSD"
+    elif rota == 0:
+        media_type = "SSD"
+    elif isinstance(rota, int) and rota > 0:
+        media_type = "HDD"
+    else:
+        media_type = None
+
+    rem_endurance = max(0, min(100, 100 - int(wear_pct))) if isinstance(wear_pct, (int, float)) else None
+    wwn_obj = d.get("wwn") or {}
+    wwn_str = None
+    if isinstance(wwn_obj, dict) and wwn_obj.get("naa") is not None:
+        try:
+            wwn_str = f"{int(wwn_obj['naa']):x}{int(wwn_obj.get('oui', 0)):06x}{int(wwn_obj.get('id', 0)):09x}"
+        except (TypeError, ValueError):
+            wwn_str = None
+    iface_spd = ((d.get("interface_speed") or {}).get("current") or {}).get("string") or (d.get("sata_version") or {}).get("string")
+    mfg = d.get("vendor") or d.get("scsi_vendor")
+    if not mfg and isinstance(d.get("model_name"), str) and " " in d["model_name"].strip():
+        mfg = d["model_name"].strip().split()[0]
+
     return {
-        "model": d.get("model_name"),
+        "manufacturer": mfg,
+        "model": d.get("model_name") or d.get("scsi_model_name"),
         "model_family": d.get("model_family"),
         "serial": d.get("serial_number"),
-        "protocol": (d.get("device") or {}).get("protocol"),
+        "firmware_version": d.get("firmware_version"),
+        "wwn": wwn_str,
+        "capacity_bytes": (d.get("user_capacity") or {}).get("bytes"),
+        "protocol": proto,
+        "media_type": media_type,
+        "rotation_rate": rota,
+        "negotiated_link_speed": iface_spd,
         "logical_block_size": lbs,
         "smart_passed": passed,
         "temperature_c": temp if temp is not None else nvme_log.get("temperature"),
-        "power_on_hours": poh if poh is not None else nvme_log.get("power_on_hours"),
-        "power_cycles": d.get("power_cycle_count") if d.get("power_cycle_count") is not None else nvme_log.get("power_cycles"),
+        "max_temperature_c": max_temp,
+        "power_on_hours": poh,
+        "power_on_hours_raw": poh_raw,
+        "power_on_hours_unit": poh_unit,
+        "power_on_hours_formula": poh_formula,
+        "power_on_hours_unit_reliable": poh_reliable,
+        "power_cycles": pc_count,
+        "start_stop_count": start_stop,
+        "load_cycle_count": load_cycle,
+        "unsafe_shutdowns": unsafe_shutdowns,
         "wear_pct": wear_pct,
-        "available_spare": nvme_log.get("available_spare"),
+        "percentage_used": wear_pct,
+        "remaining_endurance_pct": rem_endurance,
+        "available_spare": avail_spare,
+        "available_spare_threshold": avail_spare_thresh,
         "host_bytes_written": host_written,
         "host_bytes_read": host_read,
         "io_counters": {"write": io_w, "read": io_r},
@@ -665,23 +797,28 @@ def parse_smartctl_json(json_text: str) -> dict[str, Any]:
         "reallocated_sectors": reallocated,
         "pending_sectors": pending,
         "uncorrectable_sectors": offline_unc,
+        "read_errors_uncorrected": scsi_read_err_uncorr,
+        "write_errors_uncorrected": scsi_write_err_uncorr,
+        "read_errors_corrected": scsi_read_err_corr,
+        "write_errors_corrected": scsi_write_err_corr,
         "scsi_grown_defects": scsi_err,
-        "predictive_failure": (passed is False) or bool(critical_warning),
+        "predictive_failure": (passed is False) or (bool(critical_warning) if critical_warning is not None else False),
     }
 
 
 def parse_nvme_smart(text: str) -> dict[str, Any]:
-    """Parse `nvme smart-log -o json` or text output."""
+    """Parse `nvme smart-log -o json` or text output without conflating missing counters with zero."""
     try:
         d = json.loads(text)
         temp_val = d.get("temperature")
         if isinstance(temp_val, (int, float)) and temp_val > 200:
-            # nvme-cli JSON reports Kelvin unless converted
             temp_c = round(float(temp_val) - 273.15, 1)
         else:
             temp_c = temp_val
         duw = d.get("data_units_written")
         dur = d.get("data_units_read")
+        pct_used = d.get("percentage_used")
+        rem_end = max(0, min(100, 100 - int(pct_used))) if isinstance(pct_used, (int, float)) else None
         io_w = (
             {
                 "direction": "write",
@@ -715,14 +852,17 @@ def parse_nvme_smart(text: str) -> dict[str, Any]:
             else None
         )
         return {
-            "critical_warning": d.get("critical_warning", 0),
+            "critical_warning": d.get("critical_warning"),
             "temperature_c": temp_c,
             "available_spare": d.get("avail_spare"),
-            "percentage_used": d.get("percentage_used"),
-            "media_errors": d.get("media_errors", 0),
-            "num_err_log_entries": d.get("num_err_log_entries", 0),
+            "available_spare_threshold": d.get("spare_thresh"),
+            "percentage_used": pct_used,
+            "remaining_endurance_pct": rem_end,
+            "media_errors": d.get("media_errors"),
+            "num_err_log_entries": d.get("num_err_log_entries"),
             "power_on_hours": d.get("power_on_hours"),
             "power_cycles": d.get("power_cycles"),
+            "unsafe_shutdowns": d.get("unsafe_shutdowns"),
             "data_units_written": duw,
             "data_units_read": dur,
             "host_bytes_written": int(duw) * 512000 if isinstance(duw, int) else None,
@@ -740,12 +880,25 @@ def parse_nvme_smart(text: str) -> dict[str, Any]:
                 elif "temperature" in lk and "sensor" not in lk:
                     m = re.search(r"(-?\d+(?:\.\d+)?)\s*C", v, re.I)
                     out["temperature_c"] = float(m.group(1)) if m else _float_or_none(v)
+                elif "available spare threshold" in lk:
+                    out["available_spare_threshold"] = _int_or_none(v)
+                elif "available spare" in lk:
+                    out["available_spare"] = _int_or_none(v)
                 elif "percentage used" in lk:
-                    out["percentage_used"] = _int_or_none(v)
+                    pu = _int_or_none(v)
+                    out["percentage_used"] = pu
+                    if pu is not None:
+                        out["remaining_endurance_pct"] = max(0, min(100, 100 - pu))
+                elif "power_on_hours" in lk or "power on hours" in lk:
+                    out["power_on_hours"] = _int_or_none(v.replace(",", ""))
+                elif "power_cycles" in lk or "power cycles" in lk:
+                    out["power_cycles"] = _int_or_none(v.replace(",", ""))
+                elif "unsafe_shutdowns" in lk or "unsafe shutdowns" in lk:
+                    out["unsafe_shutdowns"] = _int_or_none(v.replace(",", ""))
                 elif "media_errors" in lk or "media and data integrity errors" in lk:
-                    out["media_errors"] = _int_or_none(v)
+                    out["media_errors"] = _int_or_none(v.replace(",", ""))
                 elif "num_err_log_entries" in lk:
-                    out["num_err_log_entries"] = _int_or_none(v)
+                    out["num_err_log_entries"] = _int_or_none(v.replace(",", ""))
         return out
 
 

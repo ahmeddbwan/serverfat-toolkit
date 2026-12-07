@@ -112,6 +112,7 @@ Additional keybindings: `m` (Live Execution Monitor), `r` (Refresh discovery/rea
 Profiles are defined in `profiles/*.yaml` and validated against `schemas/profile.schema.json` across three explicit safety scopes:
 - `quick` (*Hardware Health Inspection*) — Read-only hardware discovery, inventory verification, SMART/PERC health, PCIe link/AER audit, and power/cooling baseline.
 - `dell-r760` (*Controlled Performance Inspection — Recommended for PowerEdge R760*) — Bounded stress defaults (`25% -> 50% -> 75%` progressive CPU stress, `50%` conservative memory allocation, 1 pass `memtester`, 60-minute controlled burn-in, explicit write-budget approval for `fio` writes) with `null` BOM/acceptance thresholds until SOW values are populated.
+- `dell-r760-unconfigured-storage` (*Dell PowerEdge R760 With Unconfigured Disks / No Virtual Disks*) — Derived from `dell-r760` with `exclude_storage_performance: true`. Excludes all `storage_fio_*` benchmarks and burn-in storage workloads (reporting them `SKIPPED` with the approved exclusion reason, never `PASS`) while retaining mandatory read-only PERC H965i (`perccli2` / `smartctl` passthrough / `nvme-cli` / iDRAC9 Redfish) physical disk inventory, health, SSD endurance, and Power-On Hours / previous-usage verification plus full CPU, memory, network, PCIe, power/cooling, and CPU+memory burn-in tests. Can also be enabled ad hoc via `--exclude-storage-performance` or the TUI toggle.
 - `standard` (*Controlled Performance Inspection*) — Balanced general server/workstation benchmarks, progressive CPU stress, cumulative 32 GiB storage write budget, and 60-minute controlled burn-in.
 - `full-fat` (*Extended Stability Inspection — Explicit Approval Required*) — Comprehensive extended burn-in (8h default) and multi-pass stress; never selected automatically and requires explicit approval (`--approve-extended-stability` / TUI confirm).
 - `custom` — Operator-curated selection and custom durations built interactively in the TUI within validated safety policies.
@@ -165,8 +166,8 @@ Completion-based tests (`mem_integrity` passes, `mem_bandwidth_stream` iteration
 
 Each run directory writes:
 - `execution-plan.json`, `run-state.json`, `inventory.json`, `environment.json`
-- `results.json`, `summary.csv`, `report.html`, `SHA256SUMS`
-- `evidence/tests/*.stdout.log`, `*.stderr.log`, raw JSON outputs, and `telemetry/latest.json`
+- `results.json`, `summary.csv`, `physical_disks.csv`, `report.html`, `SHA256SUMS`
+- `evidence/tests/*.stdout.log`, `*.stderr.log`, `evidence/storage_audit/*` raw PERC/SMART/NVMe/Redfish captures, and `telemetry/latest.json`
 
 Use **Results & Reports -> Export ZIP** (or `sudo ./serverfat.sh export --run-dir ...`) to package `ServerFAT_<SERVICE-TAG>_<YYYYMMDD>.zip`, attach pre/post Dell TSR/SCP/CSV artifacts (`attach`), deliver finalized evidence to a centralized private AWS S3 bucket using expiring presigned upload authorizations (`upload` / `export --upload` — keeping local evidence intact), and compare 2+ server runs (`compare`) grouped strictly by compatible hardware/profile/tool/parameter cohorts.
 
@@ -195,6 +196,7 @@ See also [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/AWS_S3_SETUP_GUIDE.md](
 - Raw block-device destructive storage tests are intentionally unsupported (`fio` runs file-based only inside approved mounted directories).
 - CPU frequency/power/C-state telemetry via `turbostat` depends on kernel-matching `linux-tools-$(uname -r)`.
 - `PERCCLI2` (PERC H965i physical drive/CacheVault state) and Intel `MLC` (latency matrix) require operator-supplied vendor binaries in `packages/vendor/`.
+- On Dell PERC H965i (PERC 12 / `mpi3mr`) controllers with unconfigured physical disks and no Virtual Disks, Linux does not expose `/dev/sd*` block devices and `smartctl -d megaraid,<DID>` ioctl passthrough depends on kernel `mpi3mr` / `smartmontools` firmware compatibility; ServerFAT automatically cross-checks `perccli2`, `smartctl` passthrough, `nvme-cli`, optional iDRAC9 Redfish (`Drives` / `Oem.Dell.DellPhysicalDisk`), and Linux sysfs while marking unavailable/unsupported/failed/conflicting counters explicitly rather than guessing `0`.
 - Bare-metal multi-port 25/100GbE loopback/peer validation, hardware BMC Redfish alerts, and physical redundancy failovers cannot be validated in containers/CI.
 
 ---

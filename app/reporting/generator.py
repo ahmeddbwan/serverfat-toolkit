@@ -16,7 +16,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from app import config
 from app.execution.acceptance import compute_run_summary
 from app.models import RunState
-from app.profiles import PROFILE_SCOPE_LABELS, dump_profile_yaml, load_profile
+from app.profiles import PROFILE_SCOPE_LABELS, dump_profile_yaml, is_storage_performance_excluded, load_profile
 from app.safety.storage_budget import resolve_target_write_budget
 from app.util import now_iso, read_json, redact, redact_obj, safe_name, sha256_file, write_json, write_text
 
@@ -176,6 +176,7 @@ def build_safety_compliance_summary(
                     max_temps[cat] = val
 
     # Write budget rollup
+    st_excl, st_excl_reason = is_storage_performance_excluded(profile, rcfg)
     wb_targets = wb_data.get("targets") or {}
     if wb_targets:
         approved_wb_bytes = sum(int(t.get("approved_budget_bytes") or 0) for t in wb_targets.values())
@@ -294,6 +295,8 @@ def build_safety_compliance_summary(
         },
         "memory_allocation_and_coverage": mem_cov,
         "storage_write_budget": {
+            "excluded_from_scope": st_excl,
+            "exclusion_reason": st_excl_reason if st_excl else "",
             "approved_budget_bytes": approved_wb_bytes,
             "consumed_logical_write_bytes": consumed_wb_bytes,
             "remaining_budget_bytes": remaining_wb_bytes,
@@ -330,6 +333,163 @@ def build_safety_compliance_summary(
             "hardware stress testing is never completely risk-free."
         ),
     })
+
+
+def _extract_physical_disk_audit(
+    state: RunState,
+    inv_safe: dict[str, Any],
+    profile: dict[str, Any],
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Return authoritative physical_disk_audit payload from test metrics or inventory."""
+    sh_res = state.results.get("storage_health_check")
+    sh_metrics = (sh_res.metrics if sh_res and isinstance(sh_res.metrics, dict) else {}) or {}
+    inv_st = inv_safe.get("storage") or {}
+    audit = (
+        sh_metrics.get("physical_disk_audit")
+        or inv_st.get("physical_disk_audit")
+        or ((((state.baseline_health or {}).get("raid_state") or {})).get("physical_disk_audit"))
+    )
+    if isinstance(audit, dict) and (audit.get("physical_disks") is not None or audit.get("controllers") is not None):
+        audit_copy = dict(audit)
+    else:
+        from app.discovery.storage_disks import reconcile_physical_disks
+        audit_copy = reconcile_physical_disks(
+            perccli_data={
+                "controllers": inv_st.get("controllers") or [],
+                "virtual_disks": inv_st.get("virtual_disks") or [],
+                "physical_disks": inv_st.get("physical_disks") or [],
+            },
+            os_records=[
+                {
+                    "source": "inventory_os",
+                    "os_device": d.get("path") or d.get("name"),
+                    "model": d.get("model"),
+                    "serial_number": d.get("serial"),
+                    "capacity_bytes": d.get("size_bytes"),
+                    "interface_type": d.get("tran"),
+                }
+                for d in (inv_st.get("os_disks") or [])
+            ],
+        )
+
+    domains = dict(audit_copy.get("verification_domains") or {})
+    if summary.get("storage_performance_excluded"):
+        domains["storage_performance_testing"] = {
+            "status": "EXCLUDED_FROM_SCOPE",
+            "excluded": True,
+            "reason": summary.get("storage_performance_exclusion_reason") or "",
+            "excluded_tests": summary.get("excluded_from_scope_tests") or [],
+            "detail": summary.get("storage_performance_exclusion_reason") or "",
+        }
+    else:
+        fio_runs = [r for tid, r in state.results.items() if tid.startswith("storage_fio_")]
+        if fio_runs and any(r.execution_status.value == "completed" for r in fio_runs):
+            domains["storage_performance_testing"] = {
+                "status": "EXECUTED",
+                "excluded": False,
+                "detail": f"{sum(1 for r in fio_runs if r.execution_status.value == 'completed')}/{len(fio_runs)} storage performance test(s) completed.",
+            }
+    audit_copy["verification_domains"] = domains
+    return redact_obj(audit_copy)
+
+
+def _fmt_counter_csv(env: dict[str, Any] | None) -> str:
+    if not isinstance(env, dict):
+        return "NOT_AVAILABLE"
+    st = env.get("status", "NOT_AVAILABLE")
+    if st == "AVAILABLE":
+        val = env.get("value")
+        raw = env.get("raw_value")
+        unit = env.get("raw_unit") or env.get("normalized_unit") or ""
+        if raw is not None and str(raw) != str(val):
+            return f"{val} (raw={raw} {unit})"
+        return str(val)
+    return str(st)
+
+
+def _write_physical_disks_csv(
+    run_dir: Path,
+    state: RunState,
+    audit: dict[str, Any],
+) -> Path:
+    """Write physical_disks.csv with identity, usage, endurance, health, and provenance columns."""
+    pcsv = run_dir / "physical_disks.csv"
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "service_tag", "run_id", "controller_id", "controller_model", "enclosure_id", "bay", "slot",
+        "manufacturer", "model", "dell_part_number", "serial_number", "manufacturing_date", "firmware_version",
+        "capacity_display", "capacity_bytes", "media_type", "interface_type", "negotiated_link_speed",
+        "physical_disk_state", "raid_configuration_state",
+        "power_on_hours", "power_on_hours_status", "operating_days", "operating_years",
+        "power_cycle_count", "start_stop_count", "total_bytes_written", "total_bytes_read",
+        "percentage_used", "remaining_ssd_endurance_pct", "remaining_rated_write_endurance_pct",
+        "unsafe_shutdown_count", "load_unload_cycle_count", "available_spare_pct", "available_spare_threshold_pct",
+        "smart_health_status", "predictive_failure_status", "media_error_count", "other_error_count",
+        "reallocated_sector_count", "current_pending_sector_count", "uncorrectable_sector_count",
+        "read_error_counter", "write_error_counter", "current_temperature_c", "max_recorded_temperature_c",
+        "critical_warning_flags", "health_status", "sources", "conflicts", "review_notes",
+    ])
+    for d in audit.get("physical_disks") or []:
+        uc = d.get("usage_counters") or {}
+        hi = d.get("health_indicators") or {}
+        poh_env = uc.get("power_on_hours") or {}
+        writer.writerow([
+            state.service_tag,
+            state.run_id,
+            d.get("controller_id") if d.get("controller_id") is not None else "",
+            d.get("controller_model") or "",
+            d.get("enclosure_id") or "",
+            d.get("bay") if d.get("bay") is not None else "",
+            d.get("slot") if d.get("slot") is not None else "",
+            d.get("manufacturer") or "",
+            d.get("model") or "",
+            d.get("dell_part_number") or "",
+            d.get("serial_number") or "",
+            d.get("manufacturing_date") or "",
+            d.get("firmware_version") or "",
+            d.get("capacity_display") or "",
+            d.get("capacity_bytes") if d.get("capacity_bytes") is not None else "",
+            d.get("media_type") or "",
+            d.get("interface_type") or "",
+            d.get("negotiated_link_speed") or "",
+            d.get("physical_disk_state") or "",
+            d.get("raid_configuration_state") or "",
+            poh_env.get("value") if poh_env.get("status") == "AVAILABLE" else poh_env.get("status", "NOT_AVAILABLE"),
+            poh_env.get("status", "NOT_AVAILABLE"),
+            d.get("operating_days") if d.get("operating_days") is not None else "",
+            d.get("operating_years") if d.get("operating_years") is not None else "",
+            _fmt_counter_csv(uc.get("power_cycle_count")),
+            _fmt_counter_csv(uc.get("start_stop_count")),
+            _fmt_counter_csv(uc.get("total_bytes_written")),
+            _fmt_counter_csv(uc.get("total_bytes_read")),
+            _fmt_counter_csv(uc.get("percentage_used")),
+            _fmt_counter_csv(uc.get("remaining_ssd_endurance_pct")),
+            _fmt_counter_csv(uc.get("remaining_rated_write_endurance_pct")),
+            _fmt_counter_csv(uc.get("unsafe_shutdown_count")),
+            _fmt_counter_csv(uc.get("load_unload_cycle_count")),
+            _fmt_counter_csv(uc.get("available_spare_pct")),
+            _fmt_counter_csv(uc.get("available_spare_threshold_pct")),
+            _fmt_counter_csv(hi.get("smart_health_status")),
+            _fmt_counter_csv(hi.get("predictive_failure_status")),
+            _fmt_counter_csv(hi.get("media_error_count")),
+            _fmt_counter_csv(hi.get("other_error_count")),
+            _fmt_counter_csv(hi.get("reallocated_sector_count")),
+            _fmt_counter_csv(hi.get("current_pending_sector_count")),
+            _fmt_counter_csv(hi.get("uncorrectable_sector_count")),
+            _fmt_counter_csv(hi.get("read_error_counter")),
+            _fmt_counter_csv(hi.get("write_error_counter")),
+            _fmt_counter_csv(hi.get("current_temperature_c")),
+            _fmt_counter_csv(hi.get("max_recorded_temperature_c")),
+            _fmt_counter_csv(hi.get("critical_warning_flags")),
+            d.get("overall_health_status") or "",
+            ";".join(d.get("sources") or []),
+            "; ".join(d.get("conflicts") or []),
+            "; ".join(d.get("review_notes") or []),
+        ])
+    write_text(pcsv, buf.getvalue())
+    return pcsv
 
 
 def generate_reports(
@@ -373,6 +533,9 @@ def generate_reports(
     env_safe = {"environment_type": "unknown", "virtualization": "unknown", "limitations": [], "tools": {}, **(env_dict or {})}
 
     summary = compute_run_summary(state, profile, env_dict=env_safe, inventory=inv_safe)
+    pd_audit = _extract_physical_disk_audit(state, inv_safe, profile, summary)
+    if pd_audit.get("verification_domains"):
+        summary["storage_verification_domains"] = pd_audit["verification_domains"]
     generated_at = now_iso()
     mon_selftest = read_json(run_dir / "evidence" / "monitoring_selftest.json", None)
     safety_compliance = build_safety_compliance_summary(
@@ -495,6 +658,8 @@ def generate_reports(
         "safety_incidents": list(state.safety_incidents or (safety_compliance.get("historical_safety_incidents") or {}).get("incidents") or []),
         "health_diff": state.health_diff,
         "safety_compliance": safety_compliance,
+        "physical_disk_audit": pd_audit,
+        "storage_verification_domains": pd_audit.get("verification_domains") or {},
         "tests": {k: v.to_dict() for k, v in state.results.items()},
         "engineering_assessment_rows": assessment_rows,
         "external_evidence": state.external_evidence,
@@ -565,6 +730,7 @@ def generate_reports(
                 sw_count,
             ])
     write_text(csv_path, csv_buf.getvalue())
+    pd_csv_path = _write_physical_disks_csv(run_dir, state, pd_audit)
 
     # 3. report.html (standalone, autoescaped, redacted)
     jenv = Environment(
@@ -575,6 +741,7 @@ def generate_reports(
     html = tpl.render(
         state=state,
         summary=summary,
+        physical_disk_audit=pd_audit,
         topology=redact_obj(topology_summary),
         safety_compliance=safety_compliance,
         inventory=redact_obj(inv_safe),
@@ -589,6 +756,7 @@ def generate_reports(
     return {
         "results_json": results_json_path,
         "summary_csv": csv_path,
+        "physical_disks_csv": pd_csv_path,
         "report_html": html_path,
         "sha256sums": sums_path,
     }

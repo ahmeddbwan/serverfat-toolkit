@@ -33,6 +33,8 @@
     },
     "recommended_for_r760": { "type": "boolean" },
     "requires_extended_approval": { "type": "boolean" },
+    "exclude_storage_performance": { "type": "boolean" },
+    "storage_performance_exclusion_reason": { "type": ["string", "null"] },
     "expected_hardware": {
       "type": "object",
       "additionalProperties": true,

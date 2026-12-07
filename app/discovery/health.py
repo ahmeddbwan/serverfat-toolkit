@@ -261,7 +261,12 @@ def _inspect_single_disk(d: dict[str, Any], evidence_dir: Path | None, label: st
     return name, entry
 
 
-def _collect_storage_health(inventory: dict[str, Any], evidence_dir: Path | None, label: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _collect_storage_health(
+    inventory: dict[str, Any],
+    evidence_dir: Path | None,
+    label: str,
+    bmc_cfg: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     storage_health: dict[str, Any] = {}
     os_disks = (inventory.get("storage") or {}).get("os_disks", [])
     if os_disks:
@@ -277,6 +282,19 @@ def _collect_storage_health(inventory: dict[str, Any], evidence_dir: Path | None
             "virtual_disks": perc.get("virtual_disks", []),
             "physical_disks": perc.get("physical_disks", []),
         }
+    try:
+        from app.discovery.storage_disks import collect_physical_disk_audit
+        if perc.get("available") or os_disks or (bmc_cfg and bmc_cfg.get("host")):
+            pd_audit = collect_physical_disk_audit(
+                lsblk_data={"blockdevices": os_disks},
+                perccli_data=perc,
+                bmc_cfg=bmc_cfg,
+                evidence_dir=None,
+                probe_passthrough=bool(perc.get("physical_disks")),
+            )
+            raid_state["physical_disk_audit"] = pd_audit
+    except Exception:
+        pass
     return storage_health, raid_state
 
 
@@ -353,7 +371,7 @@ def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None
         limitations.append("dmesg unreadable (check privileges or dmesg_restrict)")
 
     # Keep PERCCLI and BMC (ipmitool / Redfish) serialized to avoid overwhelming controllers/BMC
-    storage_health, raid_state = _collect_storage_health(inventory, evidence_dir, label)
+    storage_health, raid_state = _collect_storage_health(inventory, evidence_dir, label, bmc_cfg=bmc_cfg)
 
     sel_count = None
     sel_crit: list[str] = []
