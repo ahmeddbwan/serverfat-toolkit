@@ -298,7 +298,8 @@ def _run_system_burnin(
     default_cpu_load = int(run_config.get("burnin_cpu_load_pct") or params.get("burnin_cpu_load_pct") or (65 if include_io_net else 70))
     if not run_config.get("allow_extended_stability"):
         default_cpu_load = min(default_cpu_load, int(pol.get("max_cpu_stress_load_without_extended_approval", 75)))
-    desired_vm = max(1, min(4, max(1, total_cpus // 4)))
+    numa_nodes = list(((inventory.get("cpu") or {}).get("numa_nodes") or {}).keys())
+    desired_vm = max(1, min(max(4, len(numa_nodes) * 4), max(1, total_cpus // 4)))
     cpu_factor = 0.65 if include_io_net else 0.75
     cpu_workers = max(1, min(int(total_cpus * cpu_factor), max(1, total_cpus - desired_vm)))
     raw_pct_val = run_config.get("burnin_mem_alloc_pct")
@@ -314,7 +315,8 @@ def _run_system_burnin(
         if wd:
             wd.cleanup()
         raise RuntimeError(f"Invalid burn-in memory allocation fraction '{raw_pct_val}': {exc}") from exc
-    req_mem_pct = raw_mem_pct if run_config.get("allow_extended_stability") else min(0.50, raw_mem_pct)
+    max_mem_unapproved = float(pol.get("max_mem_alloc_pct_without_extended_approval", 0.50))
+    req_mem_pct = raw_mem_pct if run_config.get("allow_extended_stability") else min(max_mem_unapproved, raw_mem_pct)
     budget_bytes, mem_info = calculate_safe_memory_bytes(
         requested_pct=req_mem_pct,
         mem_info_map=meminfo(),
@@ -357,8 +359,9 @@ def _run_system_burnin(
     storage_writes_recorded = False
 
     try:
-        # 4. Progressive thermal warm-up for sustained bare-metal runs (>= 60s)
-        if dur >= 60 and not run_config.get("skip_warmup") and which("stress-ng"):
+        # 4. Progressive thermal warm-up for sustained bare-metal runs (>= 60s), unless skipped as redundant
+        skip_warmup = bool(run_config.get("skip_warmup") or params.get("burnin_skip_redundant_warmup", False))
+        if dur >= 60 and not skip_warmup and which("stress-ng"):
             warm_workers = max(1, cpu_workers // 2)
             warm_load = min(50, default_cpu_load)
             warm_log = evidence_dir / "burnin_warmup.log"
@@ -387,8 +390,15 @@ def _run_system_burnin(
         # 6. Launch all planned workloads under WorkloadGuard
         prlimit_exe = which("prlimit")
         prlimit_prefix = [prlimit_exe, f"--as={int((vm_per_worker_mb * 2 + 1024) * _MIB)}", "--"] if prlimit_exe else []
+        use_numa_interleave = bool(
+            (run_config.get("mem_numa_parallel") if run_config.get("mem_numa_parallel") is not None else params.get("mem_numa_parallel", False))
+            and len(numa_nodes) >= 2
+            and which("numactl")
+        )
+        numactl_prefix = [which("numactl") or "numactl", "--interleave=all"] if use_numa_interleave else []
         stress_cmd = [
             *prlimit_prefix,
+            *numactl_prefix,
             which("stress-ng") or "stress-ng",
             "--cpu", str(cpu_workers),
             "--cpu-load", str(default_cpu_load),

@@ -47,7 +47,7 @@ from app.models import RunState
 from app.modules import REGISTRY, resolve_test_readiness
 from app.modules.network import run_peer_server
 from app.preparation.readiness import assess_environment, install_supported_packages
-from app.profiles import apply_bom_overrides, is_storage_performance_excluded, load_profile
+from app.profiles import DEFAULT_PROFILE, apply_bom_overrides, is_storage_performance_excluded, load_profile
 from app.reporting.compare import compare_runs
 from app.reporting.generator import export_run_archive, generate_reports
 from app.safety.guards import validate_storage_target
@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     _add_bmc_args(p_hlth)
 
     p_run = sub.add_parser("run", help="Create and execute a test inspection")
-    p_run.add_argument("--profile", default="quick", help="Profile name or YAML path")
+    p_run.add_argument("--profile", default=DEFAULT_PROFILE, help=f"Profile name or YAML path (default: {DEFAULT_PROFILE})")
     p_run.add_argument("--tests", help="Comma-separated test IDs")
     p_run.add_argument("--storage-dir", help="Explicitly approved non-OS storage test directory")
     p_run.add_argument("--net-iface", help="Selected physical network interface")
@@ -131,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--mem-mib", type=int, help="Custom memory test size in MiB (clamped to safe budget)")
     p_run.add_argument("--mem-pct", type=float, help="Percentage of available memory to allocate (e.g. 0.50)")
     p_run.add_argument("--mem-passes", type=int, help="Number of memtester passes")
+    p_run.add_argument("--mem-integrity-budget", type=int, help="Optional time budget in seconds for memory integrity screening (e.g. 300)")
     p_run.add_argument("--mem-numa-node", help="Target NUMA node ID for memory tests")
     p_run.add_argument("--mem-numa-parallel", action="store_true", help="Run bounded parallel memtester across NUMA nodes")
     p_run.add_argument("--plan-only", action="store_true", help="Display pre-execution plan and readiness without running tests")
@@ -343,6 +344,11 @@ def main(argv: list[str] | None = None) -> int:
             rcfg["mem_alloc_pct"] = float(args.mem_pct)
         if args.mem_passes:
             rcfg["memtester_passes"] = int(args.mem_passes)
+        if getattr(args, "mem_integrity_budget", None) is not None:
+            if int(args.mem_integrity_budget) <= 0:
+                print("ERROR: --mem-integrity-budget must be > 0 seconds.", file=sys.stderr)
+                return 2
+            rcfg["mem_integrity_time_budget_s"] = int(args.mem_integrity_budget)
         if args.mem_numa_node:
             rcfg["mem_numa_node"] = str(args.mem_numa_node)
         if args.mem_numa_parallel:
@@ -434,6 +440,8 @@ def main(argv: list[str] | None = None) -> int:
         mon_chk = next((c for c in env_rep.checks if c.key == "monitoring"), None)
         print(f"Plan Summary | Profile={args.profile} (Scope={prof.get('inspection_scope', 'controlled_performance')}) | "
               f"Env={env_rep.execution_class} ({env_rep.qualification_scope})")
+        if prof.get("inspection_scope") == "rapid_screening":
+            print("  Rapid FAT Screening: Initial hardware/stability screening (~45-60 min target; not comprehensive qualification)")
         if st_excl:
             print(f"  Storage Performance: EXCLUDED ({st_excl_reason})")
         print(f"  Targets: CPU={rcfg.get('cpu_scope', 'all')} | Storage={rcfg.get('storage_target') or 'None'} | "

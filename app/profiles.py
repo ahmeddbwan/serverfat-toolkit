@@ -11,8 +11,11 @@ import yaml
 from app import config
 from app.util import read_json, sha256_file
 
+DEFAULT_PROFILE = "dell-r760-rapid-fat"
+
 PROFILE_SCOPE_LABELS: dict[str, str] = {
     "hardware_health": "Hardware Health Inspection (Read-Only)",
+    "rapid_screening": "Rapid FAT Screening (Initial Qualification)",
     "controlled_performance": "Controlled Performance Inspection",
     "extended_stability": "Extended Stability Inspection (Approval Required)",
 }
@@ -20,6 +23,9 @@ PROFILE_SCOPE_LABELS: dict[str, str] = {
 PROFILE_ALIASES: dict[str, str] = {
     "hardware-health": "quick",
     "hardware_health": "quick",
+    "rapid": "dell-r760-rapid-fat",
+    "rapid-fat": "dell-r760-rapid-fat",
+    "rapid_screening": "dell-r760-rapid-fat",
     "controlled": "dell-r760",
     "controlled-performance": "dell-r760",
     "controlled_performance": "dell-r760",

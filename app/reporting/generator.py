@@ -267,6 +267,14 @@ def build_safety_compliance_summary(
         "selected_profile": state.profile_name,
         "inspection_scope": scope,
         "inspection_scope_label": scope_lbl,
+        "is_rapid_screening": bool(scope == "rapid_screening"),
+        "rapid_screening_disclosure": (
+            "Minimum-time Rapid FAT Screening (initial qualification only): time-budgeted memory integrity, "
+            "shortened 5m/10m stress & burn-in, and unconfigured-storage write exclusion; "
+            "NOT comprehensive bare-metal qualification."
+            if scope == "rapid_screening"
+            else ""
+        ),
         "requires_extended_approval": bool(profile.get("requires_extended_approval", False)),
         "extended_approval_granted": bool(rcfg.get("allow_extended_stability", False)),
         "pre_test_safety_gate": gate_rep,
@@ -275,6 +283,7 @@ def build_safety_compliance_summary(
             "max_cpu_load_without_extended_approval": pol.get("max_cpu_stress_load_without_extended_approval", 75),
             "burnin_cpu_load_pct": rcfg.get("burnin_cpu_load_pct") or params.get("burnin_cpu_load_pct") or 65,
             "max_burnin_duration_without_extended_approval_s": pol.get("max_burnin_duration_without_extended_approval_s", 3600),
+            "max_mem_alloc_pct_without_extended_approval": pol.get("max_mem_alloc_pct_without_extended_approval", 0.50),
             "profile_default_mem_alloc_pct": prof_mem_default,
             "operator_override_mem_alloc_pct": op_mem_override,
             "effective_mem_alloc_pct": eff_mem_alloc_pct,
@@ -282,6 +291,7 @@ def build_safety_compliance_summary(
             "memory_allocation_mode": mem_alloc_mode,
             "default_mem_alloc_pct": eff_mem_alloc_pct,
             "memtester_passes_default": params.get("memtester_passes", 1),
+            "mem_integrity_time_budget_s": rcfg.get("mem_integrity_time_budget_s") or params.get("mem_integrity_time_budget_s"),
             "udp_bitrate": rcfg.get("udp_bitrate") or params.get("udp_bitrate") or "100M",
             "storage_write_approval_required": bool(pol.get("require_storage_write_approval", False)),
             "storage_write_approved": bool(rcfg.get("approve_storage_writes")),
@@ -648,6 +658,9 @@ def generate_reports(
         "profile_modifications": state.profile_modifications,
         "execution_class": env_safe.get("execution_class", "unknown"),
         "qualification_scope": summary.get("qualification_scope"),
+        "is_rapid_screening": bool(summary.get("is_rapid_screening", False)),
+        "actual_total_duration_s": summary.get("actual_total_duration_s"),
+        "outstanding_verification_requirements": list(summary.get("outstanding_verification_requirements") or []),
         "status": state.status,
         "summary": summary,
         "topology": topology_summary,

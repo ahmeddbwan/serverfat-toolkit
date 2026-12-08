@@ -29,7 +29,7 @@
     },
     "inspection_scope": {
       "type": "string",
-      "enum": ["hardware_health", "controlled_performance", "extended_stability"]
+      "enum": ["hardware_health", "rapid_screening", "controlled_performance", "extended_stability"]
     },
     "recommended_for_r760": { "type": "boolean" },
     "requires_extended_approval": { "type": "boolean" },
@@ -45,6 +45,7 @@
         "cpu_sockets": { "type": ["integer", "null"], "minimum": 1 },
         "memory_type": { "type": ["string", "null"] },
         "expected_memory_gb": { "type": ["number", "null"], "minimum": 1 },
+        "expected_dimm_count": { "type": ["integer", "null"], "minimum": 1 },
         "storage_controller": { "type": ["string", "null"] },
         "expected_raid_config": { "type": ["string", "null"] },
         "expected_nic_models": {
@@ -116,6 +117,7 @@
         "max_cpu_stress_load_without_extended_approval": { "type": "integer", "minimum": 25, "maximum": 100 },
         "max_burnin_duration_without_extended_approval_s": { "type": "integer", "minimum": 60, "maximum": 86400 },
         "max_memtester_passes_without_extended_approval": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "max_mem_alloc_pct_without_extended_approval": { "type": "number", "minimum": 0.1, "maximum": 0.9 },
         "require_storage_write_approval": { "type": "boolean" },
         "storage_write_budget_gb": { "type": ["number", "null"], "minimum": 0.25 },
         "storage_write_budget_policy_note": { "type": ["string", "null"] },

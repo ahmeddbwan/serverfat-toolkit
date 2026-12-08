@@ -1,0 +1,161 @@
+schema_version: 1
+name: dell-r760-rapid-fat
+inspection_scope: rapid_screening
+recommended_for_r760: true
+requires_extended_approval: false
+exclude_storage_performance: true
+storage_performance_exclusion_reason: >-
+  Storage performance and stress testing excluded from the approved inspection scope. Physical disks are unconfigured, and no Virtual Disks have been created.
+description: >-
+  Minimum-time Rapid FAT screening profile for Dell PowerEdge R760 servers (24 x 64 GB DDR5 DIMMs /
+  1,536 GB RAM, PERC H965i with unconfigured physical disks). Targets ~45-60 minutes per server with
+  NUMA-parallel memory integrity (5-minute time budget), up to 80% safe memory allocation, 5-minute
+  CPU/memory stress, shortest valid STREAM/MLC cycles, 30s/port concurrent network throughput,
+  reused active-load power/thermal telemetry, and 10-minute CPU+memory burn-in (no storage writes).
+expected_hardware:
+  manufacturer: Dell Inc.
+  model: PowerEdge R760
+  cpu_model: Intel(R) Xeon(R) Platinum 8458P
+  cpu_sockets: 2
+  memory_type: DDR5
+  expected_memory_gb: 1536
+  expected_dimm_count: 24
+  storage_controller: PERC H965i
+  expected_raid_config: Unconfigured (No Virtual Disks)
+  expected_nic_models:
+    - ConnectX-6 Dx
+  expected_nic_ports: null
+categories:
+  - cpu
+  - memory
+  - storage
+  - network
+  - pcie
+  - power
+  - burnin
+  - redundancy
+duration_presets:
+  cpu_bench_s: 60
+  cpu_stress_s: 300
+  mem_integrity_s: 300
+  mem_stress_s: 300
+  stream_s: 60
+  power_load_s: 180
+  iperf_duration_s: 30
+  burnin_s: 600
+tests:
+  mandatory:
+    # Parallel read-only hardware inventory, physical disk SMART/endurance/POH, PCIe, and baseline telemetry
+    - cpu_spec_verify
+    - mem_inventory_verify
+    - storage_health_check
+    - net_inventory_verify
+    - pcie_link_verify
+    - pcie_aer_check
+    - power_cooling_baseline
+    # Minimum-time CPU performance (60s per benchmark, split across sockets) and 5-minute CPU stress
+    - cpu_bench_single
+    - cpu_bench_multi
+    - cpu_bench_per_socket
+    - cpu_stress
+    # Shortest valid STREAM bandwidth (~60s), 5-min NUMA-parallel integrity (up to 80%), 5-min NUMA memory stress
+    - mem_bandwidth_stream
+    - mem_integrity
+    - mem_stress
+    # 10-minute CPU+memory burn-in (storage workloads excluded) and active power/thermal telemetry check
+    - system_burnin
+    - power_cooling_load_check
+  optional:
+    - mem_latency_mlc
+    # Storage performance/stress tests stay listed in optional so they report SKIPPED with the
+    # approved unconfigured-storage exclusion reason (never run, never PASS).
+    - storage_fio_seq_read
+    - storage_fio_seq_write
+    - storage_fio_rand_read
+    - storage_fio_rand_write
+    - storage_fio_mixed_rw
+    - storage_fio_sustained
+    - storage_fio_verify
+    - net_multiport_simultaneous
+    - net_tcp_throughput
+    - net_bidir_throughput
+    - net_udp_throughput
+    - net_jumbo_verify
+    - net_rdma_verify
+    - assist_psu_redundancy
+    - assist_nic_failover
+    - assist_raid_failover
+    - assist_bmc_remote_mgmt
+  infrastructure_dependent_acceptance:
+    - net_tcp_throughput
+    - net_bidir_throughput
+    - net_multiport_simultaneous
+  parameters:
+    cpu_bench_duration_s: 60
+    cpu_per_socket_split_duration: true
+    cpu_stress_duration_s: 300
+    cpu_stress_load_stages: [25, 50, 75]
+    mem_alloc_pct: 0.80
+    memtester_passes: 1
+    mem_integrity_time_budget_s: 300
+    mem_numa_parallel: true
+    mem_integrity_workers_per_node: 4
+    mem_stress_duration_s: 300
+    mem_stress_workers_per_node: 4
+    stream_iterations: 5
+    stream_numa_iterations: 3
+    mlc_cycles: 1
+    power_load_duration_s: 180
+    reuse_workload_power_telemetry: true
+    reuse_inventory_storage_audit: true
+    iperf_duration_s: 30
+    iperf_streams: 8
+    udp_bitrate: "100M"
+    burnin_duration_s: 600
+    burnin_cpu_load_pct: 65
+    burnin_mem_alloc_pct: 0.80
+    burnin_skip_redundant_warmup: true
+safety_policies:
+  require_thermal_monitoring: true
+  allow_reduced_monitoring_override: false
+  cpu_temp_margin_below_crit_c: 5.0
+  storage_temp_margin_below_crit_c: 5.0
+  dimm_temp_margin_below_crit_c: 5.0
+  warning_temp_margin_below_abort_c: 5.0
+  cpu_stress_load_stages: [25, 50, 75]
+  max_cpu_stress_load_without_extended_approval: 75
+  max_burnin_duration_without_extended_approval_s: 600
+  max_memtester_passes_without_extended_approval: 1
+  max_mem_alloc_pct_without_extended_approval: 0.80
+  require_storage_write_approval: true
+  storage_write_budget_gb: null
+  storage_write_budget_policy_note: >-
+    Rapid FAT profile excludes all storage performance and write workloads (physical disks unconfigured,
+    no Virtual Disks). Only strictly read-only physical disk inventory, SMART, endurance, and POH checks run.
+  max_host_load_per_cpu_pretest: 0.75
+  telemetry_max_failed_samples: 3
+  telemetry_max_gap_s: 20
+  telemetry_max_age_s: 20
+  throttle_sustained_samples: 6
+  max_new_uncorrectable_ecc: 0
+  max_new_mce: 0
+  max_new_aer_fatal: 0
+  min_free_memory_reserve_gb: 16.0
+  min_free_disk_reserve_gb: 4.0
+  min_free_disk_reserve_pct: 10.0
+acceptance_thresholds:
+  require_zero_new_uncorrectable_errors: true
+  max_new_correctable_ecc_per_run: 10
+  cpu_single_core_min_eps: null
+  cpu_multi_core_min_eps: null
+  cpu_per_socket_min_eps: null
+  memory_stream_triad_min_mb_s: null
+  storage_seq_read_min_mb_s: null
+  storage_seq_write_min_mb_s: null
+  storage_rand_read_min_iops: null
+  network_tcp_min_gbps: null
+  network_max_packet_loss_pct: 0.05
+reporting:
+  include_raw_evidence: true
+  compare_deviation_threshold_pct: 10.0
+

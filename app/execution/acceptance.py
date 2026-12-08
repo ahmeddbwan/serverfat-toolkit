@@ -1,6 +1,7 @@
 """Engineering acceptance evaluator strictly separated from execution status."""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from app.models import AcceptanceStatus, ExecutionStatus, RunState, TestResult, TestSpec
@@ -122,6 +123,18 @@ def determine_qualification_scope(
                   "storage_seq_read_min_mb_s", "network_tcp_min_gbps")
     )
     prof_name = str(profile.get("name") or "")
+    if str(profile.get("inspection_scope") or "") == "rapid_screening" or prof_name == "dell-r760-rapid-fat":
+        return "rapid_screening", {
+            "reason": (
+                f"Minimum-time Rapid FAT Screening ({prof_name or 'rapid_screening'}) on "
+                f"{mfg or 'Unknown'} {model or 'Unknown'} — initial screening only, "
+                "NOT comprehensive bare-metal or extended-stability hardware qualification."
+            ),
+            "is_dell_r760": is_r760_hw,
+            "is_rapid_screening": True,
+            "has_bom": has_bom,
+            "has_acceptance_thresholds": has_perf_thresh,
+        }
     if is_r760_hw and prof_name in ("dell-r760", "dell-r760-unconfigured-storage") and has_bom and has_perf_thresh:
         return "project_hardware_acceptance", {
             "reason": f"Dell PowerEdge R760 hardware ({model}) with populated BOM & acceptance thresholds.",
@@ -328,6 +341,46 @@ def compute_run_summary(
                 "detail": st_excl_reason,
             }
 
+    actual_total_duration_s: float | None = None
+    t_start_raw = getattr(run_state, "started_at", None) or getattr(run_state, "created_at", None)
+    t_end_raw = getattr(run_state, "completed_at", None) or getattr(run_state, "updated_at", None)
+    if t_start_raw and t_end_raw:
+        try:
+            t_start = datetime.fromisoformat(str(t_start_raw))
+            t_end = datetime.fromisoformat(str(t_end_raw))
+            actual_total_duration_s = max(0.0, round((t_end - t_start).total_seconds(), 2))
+        except (TypeError, ValueError):
+            actual_total_duration_s = None
+    if actual_total_duration_s is None:
+        actual_total_duration_s = round(sum(float(r.duration_s or 0.0) for r in results.values()), 2)
+
+    is_rapid_screening = bool(qual_scope == "rapid_screening" or profile.get("inspection_scope") == "rapid_screening")
+    outstanding_reqs: list[str] = []
+    mem_int_res = results.get("mem_integrity")
+    if mem_int_res and isinstance(mem_int_res.metrics, dict):
+        if mem_int_res.metrics.get("time_budget_reached") and not mem_int_res.metrics.get("complete"):
+            outstanding_reqs.append(
+                "Full multi-pass memory integrity sweep not completed (time-budgeted screening only)."
+            )
+    if st_excluded:
+        outstanding_reqs.append(
+            "Storage performance and sustained write stress excluded (unconfigured physical disks / no Virtual Disks)."
+        )
+    if is_rapid_screening:
+        burn_res = results.get("system_burnin")
+        burn_cfg_s = (
+            ((burn_res.configured_duration or {}).get("seconds") if burn_res else None)
+            or (tests_cfg.get("parameters") or {}).get("burnin_duration_s")
+        )
+        if burn_cfg_s is not None and int(burn_cfg_s) < 3600:
+            outstanding_reqs.append(
+                f"Extended multi-hour system burn-in not performed ({int(burn_cfg_s)}s Rapid Screening burn-in only)."
+            )
+    if infra_missing:
+        outstanding_reqs.append(
+            f"Infrastructure-dependent network throughput tests not completed: {', '.join(infra_missing)}."
+        )
+
     return {
         "execution_finalized": execution_finalized,
         "execution_completed": execution_completed,
@@ -339,6 +392,9 @@ def compute_run_summary(
         "all_applicable_criteria_satisfied": all_evaluated_passed,
         "qualification_scope": qual_scope,
         "qualification_assessment": qual_detail,
+        "is_rapid_screening": is_rapid_screening,
+        "actual_total_duration_s": actual_total_duration_s,
+        "outstanding_verification_requirements": outstanding_reqs,
         "final_engineering_approval": (run_state.human_approval or {}).get("status", "PENDING_HUMAN_REVIEW"),
         "total_tests": len(results),
         "execution_counts": exec_counts,

@@ -167,7 +167,13 @@ def _run_cpu_per_socket(profile: dict[str, Any], inventory: dict[str, Any], run_
         raise RuntimeError("No NUMA/socket topology available for per-socket CPU benchmark")
     sysbench_exe = which("sysbench") or "sysbench"
     numactl_exe = which("numactl")
-    dur_each = max(1, dur_total // len(nodes))
+    params = (profile.get("tests") or {}).get("parameters") or {}
+    split_dur = (
+        bool(run_config["cpu_per_socket_split_duration"])
+        if run_config.get("cpu_per_socket_split_duration") is not None
+        else bool(params.get("cpu_per_socket_split_duration", True))
+    )
+    dur_each = max(1, dur_total // len(nodes)) if split_dur else max(1, dur_total)
     per_sock: dict[str, Any] = {}
     logs: list[str] = []
     for n in nodes:
@@ -205,6 +211,8 @@ def _run_cpu_per_socket(profile: dict[str, Any], inventory: dict[str, Any], run_
     imb_pct = round(((max_eps - min_eps) / max_eps) * 100.0, 2) if (min_eps is not None and max_eps and max_eps > 0) else None
     return {
         "sockets_tested": len(nodes),
+        "split_duration_across_sockets": split_dur,
+        "per_socket_duration_s": dur_each,
         "per_socket_results": per_sock,
         "per_socket_eps": {k: v.get("events_per_second") for k, v in per_sock.items()},
         "min_socket_eps": min_eps,
@@ -221,14 +229,24 @@ def _build_per_socket_plan(profile: dict[str, Any], inventory: dict[str, Any], r
     dspec = resolve_test_duration(spec, profile, run_config)
     assert dspec is not None
     numa = (inventory.get("cpu") or {}).get("numa_nodes") or {}
+    params = (profile.get("tests") or {}).get("parameters") or {}
+    split_dur = (
+        bool(run_config["cpu_per_socket_split_duration"])
+        if run_config.get("cpu_per_socket_split_duration") is not None
+        else bool(params.get("cpu_per_socket_split_duration", True))
+    )
+    nodes_n = max(1, len(numa))
+    per_sock_s = max(1, dspec.seconds // nodes_n) if split_dur else dspec.seconds
     return CommandPlan(
         internal_fn=_run_cpu_per_socket,
-        timeout_s=compute_process_timeout(dspec.seconds),
+        timeout_s=compute_process_timeout(dspec.seconds if split_dur else dspec.seconds * nodes_n),
         target=f"all_sockets ({len(numa)} nodes)" if numa else "all_sockets",
         configured_duration=dspec.to_dict(),
         parameters={
             "sockets": len(numa) or 1,
             "duration_s": dspec.seconds,
+            "per_socket_duration_s": per_sock_s,
+            "split_duration_across_sockets": split_dur,
             "configured_duration": dspec.to_dict(),
             "scope": "all_sockets_sequential",
             "utilization_class": "benchmark_per_socket",

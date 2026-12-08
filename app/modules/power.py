@@ -14,7 +14,7 @@ from app.monitoring.collector import sample_telemetry
 from app.safety.guards import classify_sensor, sensor_limit, valid_temp
 from app.util import capture, now_iso, read_text, terminate_process_group, which
 
-_POWER_LOAD_PRESETS = (("15s", 15, "seconds"), ("1m", 1, "minutes"), ("5m", 5, "minutes"), ("15m", 15, "minutes"))
+_POWER_LOAD_PRESETS = (("15s", 15, "seconds"), ("1m", 1, "minutes"), ("3m", 3, "minutes"), ("5m", 5, "minutes"), ("15m", 15, "minutes"))
 
 
 def _read_rapl_domains_uj() -> dict[str, tuple[str, int, int | None]]:
@@ -256,17 +256,74 @@ def _run_power_baseline(profile: dict[str, Any], inventory: dict[str, Any], **_:
     }
 
 
+def _load_telemetry_window_stats(evidence_dir: Path | None, run_state: Any) -> dict[str, Any]:
+    """Summarize active-load telemetry captured during completed cpu_stress/system_burnin workloads."""
+    import json
+    if run_state is None or not getattr(run_state, "results", None):
+        return {}
+    completed_sources: list[str] = []
+    windows: list[tuple[str, str]] = []
+    for tid in ("cpu_stress", "system_burnin"):
+        tr = run_state.results.get(tid)
+        if tr is not None and getattr(tr, "execution_status", None) is not None:
+            status_val = getattr(tr.execution_status, "value", str(tr.execution_status))
+            end_iso = getattr(tr, "ended_at", None) or getattr(tr, "completed_at", None)
+            if status_val == "completed" and tr.started_at and end_iso:
+                completed_sources.append(tid)
+                windows.append((tr.started_at, end_iso))
+    if not completed_sources:
+        return {}
+
+    samples: list[dict[str, Any]] = []
+    if evidence_dir is not None:
+        for cand in (evidence_dir.parent.parent / "telemetry" / "metrics.jsonl", evidence_dir.parent / "telemetry" / "metrics.jsonl"):
+            if cand.is_file():
+                try:
+                    for line in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if line.strip():
+                            samples.append(json.loads(line))
+                except Exception:
+                    samples = []
+                break
+    active_samples = [
+        s for s in samples
+        if s.get("timestamp") and any(s_iso <= str(s["timestamp"]) <= e_iso for s_iso, e_iso in windows)
+    ]
+    temps = [float(s["max_temp_c"]) for s in active_samples if s.get("max_temp_c") is not None]
+    thrs = [int(s["thermal_throttle_events"]) for s in active_samples if s.get("thermal_throttle_events") is not None]
+    utils = [float(s["cpu_util_pct"]) for s in active_samples if s.get("cpu_util_pct") is not None]
+    base_res = run_state.results.get("power_cooling_baseline")
+    base_metrics = getattr(base_res, "metrics", None) or {}
+    return {
+        "source_workloads": completed_sources,
+        "active_sample_count": len(active_samples),
+        "peak_temp_c": max(temps) if temps else None,
+        "max_throttle_events": max(thrs) if thrs else None,
+        "min_throttle_events": min(thrs) if thrs else None,
+        "avg_cpu_util_pct": round(sum(utils) / len(utils), 1) if utils else None,
+        "baseline_max_temp_c": base_metrics.get("max_temp_c"),
+    }
+
+
 def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any] | None = None,
-                          evidence_dir: Path | None = None, guard: Any = None, **_: Any) -> dict[str, Any]:
+                          evidence_dir: Path | None = None, guard: Any = None, run_state: Any = None, **_: Any) -> dict[str, Any]:
     from app.modules import REGISTRY
-    dspec = resolve_test_duration(REGISTRY["power_cooling_load_check"], profile, run_config or {})
+    rc = run_config or {}
+    params = (profile.get("tests") or {}).get("parameters") or {}
+    dspec = resolve_test_duration(REGISTRY["power_cooling_load_check"], profile, rc)
     dur = dspec.seconds if dspec else 15
+    reuse_enabled = bool(
+        rc.get("reuse_workload_power_telemetry")
+        if rc.get("reuse_workload_power_telemetry") is not None
+        else params.get("reuse_workload_power_telemetry", False)
+    )
+    reused_stats = _load_telemetry_window_stats(evidence_dir, run_state) if reuse_enabled else {}
 
     # 1. Timestamped idle baseline before launching stress workload
     base_start_iso = now_iso()
     base_t0 = time.monotonic()
     idle_sample, prev_cpu = sample_telemetry()
-    bmc_cfg = (run_config or {}).get("_bmc_cfg")
+    bmc_cfg = rc.get("_bmc_cfg")
     idle_pwr = _measure_power_provenance(min(2.0, max(1.0, dur * 0.25)), inventory=inventory, bmc_cfg=bmc_cfg, use_live_redfish=bool(bmc_cfg))
     base_dt = round(time.monotonic() - base_t0, 2)
     base_end_iso = now_iso()
@@ -284,10 +341,23 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
         "total_system_peak_watts": idle_pwr.get("total_system_power_watts"),
     }
 
+    reused_workload_telemetry = False
+    eff_stress_dur = dur
+    if reused_stats and reused_stats.get("peak_temp_c") is not None and idle_sample.get("thermal_throttle_events") is not None:
+        reused_workload_telemetry = True
+        if idle_pwr.get("power_scope") == "unavailable":
+            eff_stress_dur = 0
+        else:
+            # Sensors exist: run a compact 5s active burst solely for sustained power watt provenance while reusing
+            # the full peak thermal/throttle window from cpu_stress/system_burnin.
+            eff_stress_dur = min(dur, 5)
+
     load_sample = idle_sample
-    peak_temp = idle_sample.get("max_temp_c")
+    peak_temp = reused_stats.get("peak_temp_c") if reused_workload_telemetry else idle_sample.get("max_temp_c")
+    if idle_sample.get("max_temp_c") is not None and (peak_temp is None or idle_sample["max_temp_c"] > peak_temp):
+        peak_temp = idle_sample["max_temp_c"]
     stop_flag = (evidence_dir.parent.parent / "stop.request") if evidence_dir else None
-    stress_executed = False
+    stress_executed = bool(reused_workload_telemetry)
 
     pkg_samples: list[float] = []
     dram_samples: list[float] = []
@@ -310,27 +380,26 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
             if st == "abort":
                 raise SafetyAbortError(why)
 
-    if which("stress-ng"):
+    if eff_stress_dur > 0 and which("stress-ng"):
         logical_cpus = int(((inventory.get("cpu") or {}).get("logical_cpus")) or os.cpu_count() or 2)
         pol = profile.get("safety_policies") or {}
-        params = (profile.get("tests") or {}).get("parameters") or {}
         max_unapproved = int(pol.get("max_cpu_stress_load_without_extended_approval", 75))
-        cpu_load_pct = int((run_config or {}).get("power_load_cpu_pct") or params.get("power_load_cpu_pct") or max_unapproved)
-        if not (run_config or {}).get("allow_extended_stability"):
+        cpu_load_pct = int(rc.get("power_load_cpu_pct") or params.get("power_load_cpu_pct") or max_unapproved)
+        if not rc.get("allow_extended_stability"):
             cpu_load_pct = min(cpu_load_pct, max_unapproved)
-        if (run_config or {}).get("software_validation_mode"):
+        if rc.get("software_validation_mode"):
             cpus = max(1, min(logical_cpus, 4))
             cpu_load_pct = min(cpu_load_pct, 50)
         else:
             cpus = max(1, logical_cpus)
-        cmd = [which("stress-ng") or "stress-ng", "--cpu", str(cpus), "--cpu-load", str(cpu_load_pct), "--timeout", f"{dur}s", "--quiet"]
+        cmd = [which("stress-ng") or "stress-ng", "--cpu", str(cpus), "--cpu-load", str(cpu_load_pct), "--timeout", f"{eff_stress_dur}s", "--quiet"]
         proc = guard.spawn(cmd, subprocess.DEVNULL, subprocess.DEVNULL, name="power_load") if guard is not None else subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
         try:
-            deadline = time.monotonic() + compute_process_timeout(dur, min_overhead_s=30)
+            deadline = time.monotonic() + compute_process_timeout(eff_stress_dur, min_overhead_s=30)
             # Short settle wait while verifying process remains alive
-            settle_end = time.monotonic() + min(1.5, max(0.25, dur * 0.15))
+            settle_end = time.monotonic() + min(1.5, max(0.25, eff_stress_dur * 0.15))
             while proc.poll() is None and time.monotonic() < settle_end:
                 _check_live()
                 time.sleep(min(0.25, max(0.05, settle_end - time.monotonic())))
@@ -396,7 +465,7 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
         if end_s.get("max_temp_c") is not None:
             peak_temp = end_s["max_temp_c"] if peak_temp is None else max(peak_temp, end_s["max_temp_c"])
         load_sample = end_s
-    else:
+    elif not reused_workload_telemetry:
         end_t = time.monotonic() + dur
         while time.monotonic() < end_t:
             _check_live()
@@ -438,11 +507,16 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
 
     idle_thr = idle_sample.get("thermal_throttle_events")
     load_thr = load_sample.get("thermal_throttle_events")
+    if reused_workload_telemetry and reused_stats.get("max_throttle_events") is not None:
+        r_max = int(reused_stats["max_throttle_events"])
+        load_thr = max(load_thr, r_max) if load_thr is not None else r_max
     new_thr = (load_thr - idle_thr) if (idle_thr is not None and load_thr is not None) else load_thr
 
     return {
         "duration_s": dur,
         "stress_executed": stress_executed,
+        "reused_workload_telemetry": reused_workload_telemetry,
+        "source_workloads": reused_stats.get("source_workloads", []) if reused_workload_telemetry else [],
         "idle_max_temp_c": idle_sample.get("max_temp_c"),
         "load_max_temp_c": peak_temp if peak_temp is not None else load_sample.get("max_temp_c"),
         "idle_total_system_watts": baseline_meas["total_system_avg_watts"],
@@ -520,6 +594,7 @@ def get_tests() -> list[TestSpec]:
             risk_level="low",
             estimated_duration_s=10,
             native_control_label="Sensor scan",
+            execution_mode="readonly_parallel",
             build_plan=lambda p, i, rc, ev: CommandPlan(internal_fn=_run_power_baseline, target="power_cooling"),
             evaluate_acceptance=_eval_power,
         ),

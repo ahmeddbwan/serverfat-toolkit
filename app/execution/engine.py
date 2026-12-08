@@ -249,7 +249,7 @@ class ExecutionEngine:
 
                         def _run_parallel_item(bsp: TestSpec, brs: TestResult) -> None:
                             self._run_single(bsp, brs, parallel_ro=True)
-                        with ThreadPoolExecutor(max_workers=min(3, len(batch))) as pool:
+                        with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
                             futs = [pool.submit(_run_parallel_item, bsp, brs) for bsp, brs in batch]
                             for f in futs:
                                 f.result()

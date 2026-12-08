@@ -242,6 +242,8 @@ def estimate_inspection_duration(
     ``total_selected_s`` keeps its historical meaning (sum of the best single figure per test; the HIGH end for
     completion-based tests) while ``total_low_s``/``total_high_s`` carry the realistic range.
     """
+    from app.profiles import STORAGE_PERF_TEST_IDS, is_storage_performance_excluded
+
     per_test_s: dict[str, int] = {}
     per_range: dict[str, list[int]] = {}
     kinds: dict[str, str] = {}
@@ -253,12 +255,65 @@ def estimate_inspection_duration(
     has_unbounded = False
     has_completion = False
 
-    for tid in test_ids:
+    st_excluded, st_excl_reason = is_storage_performance_excluded(profile, run_config)
+    params = ((profile or {}).get("tests") or {}).get("parameters") or {}
+    reuse_pwr = bool(
+        (run_config or {}).get("reuse_workload_power_telemetry")
+        if (run_config or {}).get("reuse_workload_power_telemetry") is not None
+        else params.get("reuse_workload_power_telemetry", False)
+    )
+    has_active_stress = ("cpu_stress" in test_ids) or ("system_burnin" in test_ids)
+
+    idx = 0
+    n_ids = len(test_ids)
+    while idx < n_ids:
+        tid = test_ids[idx]
         spec = registry.get(tid)
         if not spec:
+            idx += 1
             continue
+
+        # Collapse contiguous readonly_parallel runs just like ExecutionEngine.run()
+        if getattr(spec, "execution_mode", "exclusive") == "readonly_parallel":
+            batch_ids = [tid]
+            j = idx + 1
+            while j < n_ids:
+                ns = registry.get(test_ids[j])
+                if not ns or getattr(ns, "execution_mode", "exclusive") != "readonly_parallel":
+                    break
+                batch_ids.append(test_ids[j])
+                j += 1
+            batch_ests: list[int] = []
+            batch_ready: list[int] = []
+            for btid in batch_ids:
+                bspec = registry[btid]
+                est = int(bspec.estimated_duration_s)
+                per_test_s[btid] = est
+                per_range[btid] = [est, est]
+                kinds[btid] = "estimate"
+                basis[btid] = "read-only parallel batch check"
+                batch_ests.append(est)
+                if readiness_map is None or (readiness_map.get(btid) and readiness_map[btid].ready):
+                    batch_ready.append(est)
+            step_max = max(batch_ests) if len(batch_ids) > 1 else (batch_ests[0] if batch_ests else 0)
+            total_selected += step_max
+            total_low += step_max
+            total_high += step_max
+            if batch_ready:
+                total_ready += max(batch_ready) if len(batch_ids) > 1 else batch_ready[0]
+            idx = j
+            continue
+
         lo = hi = 0
-        if spec.supports_duration:
+        if st_excluded and tid in STORAGE_PERF_TEST_IDS:
+            est = lo = hi = 0
+            kinds[tid] = "excluded"
+            basis[tid] = st_excl_reason
+        elif tid == "power_cooling_load_check" and reuse_pwr and has_active_stress:
+            est = lo = hi = 5
+            kinds[tid] = "known"
+            basis[tid] = "reuses sustained thermal/throttle telemetry from cpu_stress/system_burnin"
+        elif spec.supports_duration:
             try:
                 dspec = resolve_test_duration(spec, profile, run_config)
                 est = dspec.seconds if dspec else int(spec.estimated_duration_s)
@@ -272,16 +327,21 @@ def estimate_inspection_duration(
                 info = spec.estimate_fn(profile, inventory or {}, run_config)
             except Exception as exc:  # estimation must never block planning
                 info = {"known": False, "basis": f"estimate unavailable: {exc}"}
-            if info.get("high_s") is not None:
-                lo, hi = int(info["low_s"]), int(info["high_s"])
-                est = hi
+            if info.get("known") and info.get("estimated_s") is not None:
+                est = lo = hi = int(info["estimated_s"])
+                kinds[tid] = "time_budgeted"
+                basis[tid] = str(info.get("basis") or "time-budgeted execution")
             else:
-                est = int(spec.estimated_duration_s)
-                lo = hi = est
-            kinds[tid] = "completion_based"
-            basis[tid] = str(info.get("basis") or "completion-based; duration depends on hardware")
-            has_completion = True
-            has_unbounded = True
+                if info.get("high_s") is not None:
+                    lo, hi = int(info["low_s"]), int(info["high_s"])
+                    est = hi
+                else:
+                    est = int(spec.estimated_duration_s)
+                    lo = hi = est
+                kinds[tid] = "completion_based"
+                basis[tid] = str(info.get("basis") or "completion-based; duration depends on hardware")
+                has_completion = True
+                has_unbounded = True
         else:
             est = int(spec.estimated_duration_s)
             lo = hi = est
@@ -296,6 +356,7 @@ def estimate_inspection_duration(
         total_high += hi
         if readiness_map is None or (readiness_map.get(tid) and readiness_map[tid].ready):
             total_ready += est
+        idx += 1
 
     return {
         "per_test_s": per_test_s,

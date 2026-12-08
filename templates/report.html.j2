@@ -60,6 +60,20 @@
 </div>
 {% endif %}
 
+{% if summary.is_rapid_screening %}
+<div class="banner banner-warn">
+  <strong>Rapid FAT Screening (Initial Qualification — Not Comprehensive Bare-Metal Qualification)</strong>
+  <div>Actual Total Duration: <strong>{{ summary.actual_total_duration_s if summary.actual_total_duration_s is not none else "-" }}s</strong>{% if safety_compliance.rapid_screening_disclosure %} — {{ safety_compliance.rapid_screening_disclosure }}{% endif %}</div>
+  {% if summary.outstanding_verification_requirements %}
+  <ul style="margin:6px 0 0 18px;padding:0;">
+    {% for req in summary.outstanding_verification_requirements %}
+    <li>{{ req }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>
+{% endif %}
+
 {% if state.global_safety_abort %}
 <div class="banner banner-fail">
   <strong>CRITICAL SAFETY ABORT TRIGGERED{% if state.global_safety_abort_test_id %} ({{ state.global_safety_abort_test_id }}){% endif %}:</strong> {{ state.global_safety_reason }}

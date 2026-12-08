@@ -266,11 +266,11 @@ async def test_tui_pilot_full_inspection_profiles_preview_components_and_stabili
     async with app.run_test(size=(120, 38)) as pilot:
         await pilot.pause()
 
-        # 1. Open Full Inspection with Standard profile (mem_alloc_pct=0.50 clamped!)
+        # 1. Open Full Inspection with default Rapid FAT profile (mem_alloc_pct=0.80 safe target)
         await pilot.press("7")
         await pilot.pause()
         assert app.current_section == "inspection"
-        assert app.selected_profile == "standard"
+        assert app.selected_profile == "dell-r760-rapid-fat"
         dt = app.query_one("#insp-table", DataTable)
         assert dt.row_count == len(REGISTRY)
 

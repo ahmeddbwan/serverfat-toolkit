@@ -69,6 +69,7 @@ from app.modules import (
 from app.preparation.readiness import assess_environment, install_supported_packages
 from app.preparation.tools import extract_vendor_packages
 from app.profiles import (
+    DEFAULT_PROFILE,
     PROFILE_SCOPE_LABELS,
     is_storage_performance_excluded,
     list_profiles,
@@ -444,7 +445,7 @@ class ServerFATApp(App):
         self.active_component_tab = "cpu"
         self.active_run_dir: Path | None = Path(run_dir) if run_dir else None
         self.sync_execution = sync_execution
-        self.selected_profile: str = "standard"
+        self.selected_profile: str = DEFAULT_PROFILE
         self.bmc_cfg: dict[str, Any] | None = None
         self.run_config: dict[str, Any] = {
             "approved_storage_targets": [],
@@ -1063,17 +1064,29 @@ class ServerFATApp(App):
                 numa_opts = [("NUMA: Auto", "auto")] + [(f"NUMA Node {n}", str(n)) for n in numa_nodes]
                 if len(numa_nodes) >= 2 and which("numactl"):
                     numa_opts.append(("NUMA-Parallel", "parallel"))
-                cur_numa = "parallel" if self.run_config.get("mem_numa_parallel") else str(self.run_config.get("mem_numa_node") or "auto")
+                prof_params = (prof.get("tests") or {}).get("parameters") or {}
+                use_numa_par = (
+                    self.run_config.get("mem_numa_parallel")
+                    if self.run_config.get("mem_numa_parallel") is not None
+                    else bool(prof_params.get("mem_numa_parallel", False))
+                )
+                cur_numa = "parallel" if use_numa_par else str(self.run_config.get("mem_numa_node") or "auto")
                 if cur_numa not in {v for _, v in numa_opts}:
                     cur_numa = "auto"
                 raw_pct = self.run_config.get("mem_alloc_pct")
                 if raw_pct is None:
-                    raw_pct = ((self._current_profile_dict().get("tests") or {}).get("parameters") or {}).get("mem_alloc_pct")
+                    raw_pct = prof_params.get("mem_alloc_pct")
                 try:
                     cur_pct = f"{float(raw_pct if raw_pct is not None else 0.50):.2f}"
                 except (TypeError, ValueError):
                     cur_pct = "0.50"
-                pct_opts = [("Safe Auto: 25%", "0.25"), ("Safe Auto: 50%", "0.50"), ("Safe Auto: 65%", "0.65"), ("Safe Auto: 75%", "0.75")]
+                pct_opts = [
+                    ("Safe Auto: 25%", "0.25"),
+                    ("Safe Auto: 50%", "0.50"),
+                    ("Safe Auto: 65%", "0.65"),
+                    ("Safe Auto: 75%", "0.75"),
+                    ("Safe Auto: 80%", "0.80"),
+                ]
                 if cur_pct not in {v for _, v in pct_opts}:
                     cur_pct = "0.50"
                 cur_passes = str(self.run_config.get("memtester_passes", "1"))
@@ -1115,14 +1128,16 @@ class ServerFATApp(App):
                         "Re-Enable Storage Perf/Stress" if st_excl else "Exclude Storage Perf/Stress (Unconfigured Disks)",
                         id="btn-toggle-exclude-storage-perf",
                         variant="warning" if not st_excl else "primary",
-                    )
+                    ),
+                    Select(
+                        [("Dataset: 1 GiB", "1"), ("Dataset: 2 GiB", "2"), ("Dataset: 4 GiB", "4"), ("Dataset: 8 GiB", "8")],
+                        value=str(self.run_config.get("fio_size_gb", 2)),
+                        id="sel-fio-size",
+                        disabled=st_excl,
+                    ),
                 ]
                 if not st_excl:
                     st_controls.extend([
-                        Select(
-                            [("Dataset: 1 GiB", "1"), ("Dataset: 2 GiB", "2"), ("Dataset: 4 GiB", "4"), ("Dataset: 8 GiB", "8")],
-                            value=str(self.run_config.get("fio_size_gb", 2)), id="sel-fio-size",
-                        ),
                         Button("Approve Storage Directory", id="btn-open-storage-modal", variant="primary"),
                         Button("Approve Write Budget", id="btn-approve-storage-writes"),
                     ])
@@ -1282,8 +1297,7 @@ class ServerFATApp(App):
             ))
             if st_excl:
                 await pane.mount(Static(
-                    f"Storage Performance Excluded: {st_excl_reason} "
-                    "Full Inspection runs Physical Disk Health/Usage + CPU/Memory/Network/PCIe/Power/Burn-in without Virtual Disks.",
+                    "Storage Perf Excluded (unconfigured disks / no VDs): Read-only Physical Disk Health & Usage remains active.",
                     classes="warn-banner",
                     markup=False,
                 ))
@@ -1291,11 +1305,14 @@ class ServerFATApp(App):
             scope_key = str(prof.get("inspection_scope") or "controlled_performance")
             scope_lbl = PROFILE_SCOPE_LABELS.get(scope_key, scope_key)
             rec_tag = " [cyan](Recommended R760)[/cyan]" if prof.get("recommended_for_r760") else ""
+            rapid_tag = " [yellow](Initial Screening ~45-60m; Not Comprehensive)[/yellow]" if scope_key == "rapid_screening" else ""
             ext_tag = " [yellow](Extended Approval Required)[/yellow]" if prof.get("requires_extended_approval") else ""
             badge = f"[yellow]Modified from {self.selected_profile} ({', '.join(diff_notes)})[/yellow]" if (
                 diff_notes and self.selected_profile != "custom"
             ) else f"[green]Profile: {prof['name']}[/green]"
-            await pane.mount(Static(f"{badge} | Scope: {scope_lbl}{rec_tag}{ext_tag} — {prof['description']}", classes="status-bar"))
+            desc_raw = str(prof.get("description") or "").strip()
+            desc_short = desc_raw[:140].rstrip() + ("..." if len(desc_raw) > 140 else "")
+            await pane.mount(Static(f"{badge} | Scope: {scope_lbl}{rapid_tag}{rec_tag}{ext_tag} — {desc_short}", classes="status-bar"))
 
             dt = DataTable(id="insp-table", cursor_type="row")
             await pane.mount(dt)
@@ -1658,6 +1675,11 @@ class ServerFATApp(App):
     # ------------------------------------------------------------ Helpers
     def _format_test_duration_cell(self, spec: TestSpec, prof: dict[str, Any]) -> str:
         if not spec.supports_duration:
+            if spec.test_id == "mem_integrity":
+                params = (prof.get("tests") or {}).get("parameters") or {}
+                tb = self.run_config.get("mem_integrity_time_budget_s") or params.get("mem_integrity_time_budget_s")
+                if tb:
+                    return f"Time budget ({format_duration_human(int(tb))})"
             lbl = spec.native_control_label or "Native"
             return f"{lbl} (~{format_duration_human(spec.estimated_duration_s)})"
         try:

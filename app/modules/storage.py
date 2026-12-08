@@ -46,13 +46,29 @@ def _run_storage_health(
     **_: Any,
 ) -> dict[str, Any]:
     rc = run_config or {}
+    params = (profile.get("tests") or {}).get("parameters") or {}
     bmc_cfg = rc.get("_bmc_cfg") if isinstance(rc.get("_bmc_cfg"), dict) else None
     storage = inventory.get("storage") or {}
     raid_applicable = _perccli_applicable(profile, inventory)
-    has_perc_bin = bool(which("perccli2") or which("perccli64") or which("perccli"))
-    perc = collect_perccli() if (raid_applicable or has_perc_bin) else {
-        "available": False, "controllers": [], "virtual_disks": [], "physical_disks": []
-    }
+    existing_audit = storage.get("physical_disk_audit") if isinstance(storage.get("physical_disk_audit"), dict) else None
+    reuse_audit = bool(
+        rc.get("reuse_inventory_storage_audit")
+        if rc.get("reuse_inventory_storage_audit") is not None
+        else params.get("reuse_inventory_storage_audit", False)
+    )
+    can_reuse_audit = bool(reuse_audit and existing_audit and isinstance(existing_audit.get("physical_disks"), list) and existing_audit.get("physical_disks"))
+    if can_reuse_audit:
+        perc = {
+            "available": any(bool(c.get("model") or c.get("controller_id") is not None) for c in (existing_audit.get("controllers") or [])),
+            "controllers": storage.get("controllers") or existing_audit.get("controllers") or [],
+            "virtual_disks": storage.get("virtual_disks") or [],
+            "physical_disks": storage.get("physical_disks") or [],
+        }
+    else:
+        has_perc_bin = bool(which("perccli2") or which("perccli64") or which("perccli"))
+        perc = collect_perccli() if (raid_applicable or has_perc_bin) else {
+            "available": False, "controllers": [], "virtual_disks": [], "physical_disks": []
+        }
     disks_health: list[dict[str, Any]] = []
     issues: list[str] = []
     limitations: list[str] = []
@@ -63,45 +79,55 @@ def _run_storage_health(
             "PERCCLI2/PERCCLI unavailable for detected RAID controller: OS-visible virtual disks do not expose individual RAID physical drives."
         )
 
-    for d in storage.get("os_disks") or []:
-        dev = d.get("path") or f"/dev/{d.get('name')}"
-        entry: dict[str, Any] = {"name": d.get("name"), "device": dev, "model": d.get("model"), "serial": d.get("serial"), "tran": d.get("tran")}
-        if which("smartctl"):
-            had_real_probe = True
-            sc = capture(["smartctl", "-a", "-j", dev], timeout=15)
-            if sc.stdout:
-                parsed = parse_smartctl_json(sc.stdout)
-                entry.update(parsed)
-                if parsed.get("smart_passed") is False or parsed.get("predictive_failure"):
-                    issues.append(f"SMART failure/predictive alert on {dev}")
-        if d.get("tran") == "nvme" and which("nvme"):
-            had_real_probe = True
-            nv = capture(["nvme", "smart-log", dev, "-o", "json"], timeout=15)
-            if nv.stdout:
-                nvp = parse_nvme_smart(nv.stdout)
-                entry["nvme"] = nvp
-                if nvp.get("critical_warning"):
-                    issues.append(f"NVMe critical_warning={nvp['critical_warning']} on {dev}")
-        disks_health.append(entry)
+    if can_reuse_audit and existing_audit is not None:
+        pd_audit = existing_audit
+        for d in storage.get("os_disks") or []:
+            disks_health.append({
+                "name": d.get("name"),
+                "device": d.get("path") or f"/dev/{d.get('name')}",
+                "model": d.get("model"),
+                "serial": d.get("serial"),
+                "tran": d.get("tran"),
+                "reused_from_inventory": True,
+            })
+    else:
+        for d in storage.get("os_disks") or []:
+            dev = d.get("path") or f"/dev/{d.get('name')}"
+            entry: dict[str, Any] = {"name": d.get("name"), "device": dev, "model": d.get("model"), "serial": d.get("serial"), "tran": d.get("tran")}
+            if which("smartctl"):
+                had_real_probe = True
+                sc = capture(["smartctl", "-a", "-j", dev], timeout=15)
+                if sc.stdout:
+                    parsed = parse_smartctl_json(sc.stdout)
+                    entry.update(parsed)
+                    if parsed.get("smart_passed") is False or parsed.get("predictive_failure"):
+                        issues.append(f"SMART failure/predictive alert on {dev}")
+            if d.get("tran") == "nvme" and which("nvme"):
+                had_real_probe = True
+                nv = capture(["nvme", "smart-log", dev, "-o", "json"], timeout=15)
+                if nv.stdout:
+                    nvp = parse_nvme_smart(nv.stdout)
+                    entry["nvme"] = nvp
+                    if nvp.get("critical_warning"):
+                        issues.append(f"NVMe critical_warning={nvp['critical_warning']} on {dev}")
+            disks_health.append(entry)
 
-    # Save audit raw captures under <run_dir>/evidence/storage_audit when running inside a real run dir
-    audit_ev_dir: Path | None = None
-    if evidence_dir is not None and str(evidence_dir) not in ("", "."):
-        audit_ev_dir = evidence_dir.parent if evidence_dir.name == "tests" else evidence_dir
+        # Save audit raw captures under <run_dir>/evidence/storage_audit when running inside a real run dir
+        audit_ev_dir: Path | None = None
+        if evidence_dir is not None and str(evidence_dir) not in ("", "."):
+            audit_ev_dir = evidence_dir.parent if evidence_dir.name == "tests" else evidence_dir
 
-    # Avoid double-probing smartctl/nvme on OS disks if we already ran them above cleanly, while probing
-    # controller passthrough + Redfish + sysfs + cross-checking everything via collect_physical_disk_audit.
-    pd_audit = collect_physical_disk_audit(
-        lsblk_data={"blockdevices": [{**d, "type": "disk"} for d in (storage.get("os_disks") or [])]},
-        perccli_data=perc,
-        bmc_cfg=bmc_cfg,
-        evidence_dir=audit_ev_dir,
-        profile=profile,
-        run_config=rc,
-        probe_passthrough=bool(which("smartctl")),
-        probe_os_smartctl=bool(which("smartctl")),
-        probe_os_nvme=bool(which("nvme")),
-    )
+        pd_audit = collect_physical_disk_audit(
+            lsblk_data={"blockdevices": [{**d, "type": "disk"} for d in (storage.get("os_disks") or [])]},
+            perccli_data=perc,
+            bmc_cfg=bmc_cfg,
+            evidence_dir=audit_ev_dir,
+            profile=profile,
+            run_config=rc,
+            probe_passthrough=bool(which("smartctl")),
+            probe_os_smartctl=bool(which("smartctl")),
+            probe_os_nvme=bool(which("nvme")),
+        )
 
     for vd in perc.get("virtual_disks") or []:
         if vd.get("degraded"):
@@ -143,6 +169,7 @@ def _run_storage_health(
         "virtual_disks": perc.get("virtual_disks", []),
         "physical_disks": pd_list,
         "physical_disk_audit": pd_audit,
+        "reused_inventory_storage_audit": can_reuse_audit,
         "verification_domains": pd_audit.get("verification_domains") or {},
         "storage_performance_excluded": st_excl,
         "storage_performance_exclusion_reason": st_excl_reason,
@@ -315,6 +342,7 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
         wd.write_manifest(manifest)
 
         time_based = int(bplan.get("time_based", 0 if verify else 1))
+        io_cap_mb = bplan.get("capped_io_size_mb")
         per_job_cap_mb = bplan.get("per_job_io_size_mb")
         eff_numjobs = int(bplan.get("effective_numjobs") or numjobs)
         eff_size_mb = int(bplan.get("capped_dataset_mb") or size_mb)
@@ -323,11 +351,14 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
             f"ioengine={fio_ioengine}",
             f"direct={fio_direct}",
             f"filename={test_file}",
+            f"size={size_mb}M",
+            f"io_size={io_cap_mb}M" if (io_cap_mb and not verify) else "",
             f"size={eff_size_mb}M",
             "fallocate=none" if (per_job_cap_mb and not verify) else "",
             f"io_size={per_job_cap_mb}M" if (per_job_cap_mb and not verify) else "",
             f"bs={bs}",
             f"iodepth={iodepth}",
+            f"numjobs={numjobs}",
             f"numjobs={eff_numjobs}",
             "unlink=0",
             f"time_based={time_based}",
@@ -372,11 +403,13 @@ def _build_fio_plan(test_id: str, preset_id: str, rw: str, bs: str, iodepth: int
             target=f"{meta['resolved_path']} (backing: {','.join(backing)})",
             configured_duration=dspec.to_dict() if dspec else None,
             parameters={
+                "rw": rw, "bs": bs, "iodepth": iodepth, "numjobs": numjobs,
                 "rw": rw, "bs": bs, "iodepth": iodepth, "numjobs": eff_numjobs,
                 "requested_numjobs": numjobs,
                 "runtime_s": runtime_s if not verify else None,
                 "configured_duration": dspec.to_dict() if dspec else None,
                 "ioengine": fio_ioengine, "direct": fio_direct,
+                "size_mb": size_mb, "rwmixread": rwmix, "verify": verify,
                 "size_mb": eff_size_mb, "rwmixread": rwmix, "verify": verify,
                 "cache_policies": cache_policies, "job_file": str(job_file),
                 "workdir": str(wd.path), "test_file_path": str(test_file),
@@ -466,6 +499,7 @@ def get_tests() -> list[TestSpec]:
             risk_level="low",
             estimated_duration_s=15,
             native_control_label="Health scan",
+            execution_mode="readonly_parallel",
             build_plan=lambda p, i, rc, ev: CommandPlan(internal_fn=_run_storage_health, target="all_storage"),
             evaluate_acceptance=_eval_storage_health,
         ),

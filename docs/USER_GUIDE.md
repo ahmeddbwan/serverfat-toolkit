@@ -16,7 +16,7 @@ Non-interactive / helper CLI subcommands:
 - `sudo ./serverfat.sh install-deps [--yes] [--tools a,b]` — Install missing supported APT packages (verifying offline `SHA256SUMS` if bundled) and compile bundled STREAM.
 - `sudo ./serverfat.sh discover` — Print normalized hardware inventory JSON.
 - `sudo ./serverfat.sh health` — Collect read-only baseline hardware health snapshot.
-- `sudo ./serverfat.sh run --profile quick|standard|full-fat|dell-r760|dell-r760-unconfigured-storage|custom [--exclude-storage-performance] [--duration 5m] [--test-duration cpu_stress=30m] [--storage-dir PATH [--approve-storage-writes --storage-write-budget-gb GB]] [--net-iface IFACE --net-source-ip IP --net-peer IP [--udp-bitrate 100M]] [--mem-mib N | --mem-pct 0.50] [--mem-passes N] [--mem-numa-node ID] [--mem-numa-parallel] [--cpu-stress-stages 25,50,75] [--approve-extended-stability] [--evidence-destination local_only|local_and_s3 --project-id ID --auto-upload] [--vm-software-validation] [--plan-only] [--foreground]` — Inspect readiness or execute an inspection (`--approve-storage-writes` is always required independently of `--storage-write-budget-gb` or profile ceilings; `--exclude-storage-performance` or profile `dell-r760-unconfigured-storage` omits all `fio`/storage burn-in workloads while preserving read-only physical disk inventory, health, endurance, and Power-On Hours verification).
+- `sudo ./serverfat.sh run --profile dell-r760-rapid-fat|quick|standard|full-fat|dell-r760|dell-r760-unconfigured-storage|custom [--exclude-storage-performance] [--duration 5m] [--test-duration cpu_stress=30m] [--storage-dir PATH [--approve-storage-writes --storage-write-budget-gb GB]] [--net-iface IFACE --net-source-ip IP --net-peer IP [--udp-bitrate 100M]] [--mem-mib N | --mem-pct 0.80] [--mem-passes N] [--mem-integrity-budget 300] [--mem-numa-node ID] [--mem-numa-parallel] [--cpu-stress-stages 25,50,75] [--approve-extended-stability] [--evidence-destination local_only|local_and_s3 --project-id ID --auto-upload] [--vm-software-validation] [--plan-only] [--foreground]` — Inspect readiness or execute an inspection (default profile is `dell-r760-rapid-fat`; `--approve-storage-writes` is always required independently of `--storage-write-budget-gb` or profile ceilings; `--exclude-storage-performance` or `dell-r760-rapid-fat` / `dell-r760-unconfigured-storage` omits all `fio`/storage burn-in workloads while preserving read-only physical disk inventory, health, endurance, and Power-On Hours verification).
 - `sudo ./serverfat.sh status [--run-dir PATH]` — Show active worker and recent runs.
 - `sudo ./serverfat.sh stop --run-dir PATH` — Safely stop an active run and reap child workloads.
 - `sudo ./serverfat.sh resume --run-dir PATH [--retry-failed] [--retry-blocked] [--confirm-after-reboot] [--confirm-after-safety-abort]` — Resume an interrupted run after identity/target revalidation.
@@ -42,7 +42,7 @@ Non-interactive / helper CLI subcommands:
 4. Component Testing (CPU, Memory, Storage, Network, PCIe, Power & Cooling sub-tabs)
 5. System Stability (Combined burn-in coverage & duration configuration)
 6. Redundancy Testing (Guided technician tests)
-7. Full Inspection (Structured table for Quick, Standard, Full FAT, Dell R760, or Custom inspection with Execution Preview)
+7. Full Inspection (Structured table for Rapid FAT Dell R760, Quick, Standard, Full FAT, Dell R760, or Custom inspection with Execution Preview)
 8. Results & Reports (includes run history, export, TSR attachment, comparison, and compact AWS S3 Evidence Delivery controls + receipt viewer)
 
 ### Flexible Test Durations
@@ -54,7 +54,7 @@ For every duration-based test (`sysbench`, `stress-ng`, `fio`, `iperf3`, `power_
 - **Storage:** `lsblk`, `smartctl` (direct + controller passthrough), `nvme-cli`, optional Dell `perccli2`/`perccli64`, optional iDRAC9 Redfish Storage/Drives, and `fio` (file-based presets in approved directory only when storage performance testing is not excluded). Every counter in the **Physical Disk Usage & Health** view (`Inventory -> Storage`, `report.html`, `results.json`, and `physical_disks.csv`) explicitly reports one of `AVAILABLE`, `NOT_SUPPORTED`, `NOT_AVAILABLE`, `COLLECTION_FAILED`, or `CONFLICTING_DATA`, keeping valid `0` distinct from missing.
 - **Network:** `ip`, `ethtool`, `iperf3`, `ping` (jumbo DF), optional `perftest` (`ib_write_bw`), `mstflint`.
 - **PCIe:** `lspci -vvv`, kernel sysfs AER counters.
-- **Power & Cooling:** `hwmon`, `lm-sensors`, `ipmitool`, RAPL, optional iDRAC Redfish.
+- **Power & Cooling:** `hwmon`, `lm-sensors`, `ipmitool`, RAPL, optional iDRAC Redfish (`3m` Rapid FAT / `1m` / `5m` / `15m` presets; automatically reuses active-load thermal/throttle telemetry from `cpu_stress`/`system_burnin` in Rapid FAT).
 - **System Burn-in:** Coordinated CPU + Memory + optional approved Storage & Network (1h / 4h / 8h / 12h / 24h / Custom).
 
 ## 5. Interpreting Reports & Acceptance

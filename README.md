@@ -4,7 +4,7 @@
 
 > **Design Principle:** *Simple to operate, powerful and reliable internally.*
 >
-> **Release & Qualification Status:** `v0.10.0` (**Pre-Release**). Delivers **Track A** inspection engine hardening (`MEM-01`–`MEM-04`, `DEF-01`–`DEF-22`, `REV-01`–`REV-06` covering typed telemetry/workload contracts, `fio` total write-budget enforcement, global abort propagation, Redfish/PERC H965i/ConnectX-6 Dx adapters, OpenMP STREAM & MLC calibration, and TUI/CLI lifecycle fixes), **Track B** automatic AWS S3 evidence delivery (one-time Ed25519 workstation enrollment, replay-protected API Gateway + Lambda + DynamoDB + private SSE-S3 storage managed via **OpenTofu**, persistent offline upload queue, and server-side SHA-256 receipts, removing the legacy manual `upload-auth.json` workflow), and clean Ubuntu 24.04 container end-to-end validation. **Physical bare-metal Dell PowerEdge R760 qualification and live AWS stack deployment remain PENDING** (`v1.0.0` is reserved until physical pilot qualification completes; stress testing is never risk-free).
+> **Release & Qualification Status:** `v0.10.1` (**Pre-Release**). Builds on `v0.10.0` (Track A inspection hardening, Track B automatic AWS S3 evidence delivery via Ed25519 + OpenTofu, and read-only PERC H965i physical disk usage/health auditing) by adding the recommended minimum-time **Rapid FAT Screening** profile (`dell-r760-rapid-fat`, ~45–60 min/server) for initial qualification of Dell PowerEdge R760 servers (`24 × 64 GB` DDR5 / `1,536 GB` RAM) with unconfigured disks. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING** (`v1.0.0` is reserved until physical pilot qualification completes; stress testing is never risk-free).
 
 ---
 
@@ -57,7 +57,7 @@ On a clean Ubuntu 24.04 Server with internet access (or an offline bundle placed
 git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
 cd serverfat-toolkit
 # Recommended: check out a specific verified tag across all servers under test
-git checkout v0.10.0
+git checkout v0.10.1
 sudo ./serverfat.sh
 ```
 
@@ -100,7 +100,7 @@ Main sidebar sections (press `1`–`8` or use `Up`/`Down` + `Enter`):
 4. **Component Testing** — Context-specific sub-tabs (`CPU`, `Memory`, `Storage`, `Network`, `PCIe`, `Power & Cooling`), per-test/bulk duration controls, Execution Preview.
 5. **System Stability** — Coordinated burn-in scope, reduced-scope warning when Storage/Network are omitted, duration setup, launch preview.
 6. **Redundancy Testing** — Guided technician-confirmed failover/reboot checks (never disconnects power or drives automatically).
-7. **Full Inspection** — Profile selector (`Quick`, `Standard`, `Full FAT`, `Dell-R760`, `Custom`), structured selection table, modification badge, `Restore Profile Defaults`, and Execution Preview.
+7. **Full Inspection** — Profile selector (`Rapid FAT (Dell R760)`, `Quick`, `Standard`, `Full FAT`, `Dell-R760`, `Custom`), structured selection table, modification badge, `Restore Profile Defaults`, and Execution Preview.
 8. **Results & Reports** — Run history, Live Monitor attach, Resume, HTML report regeneration, ZIP export, AWS S3 presigned evidence upload & receipt inspection, TSR/CSV/SCP attachment, multi-server comparison.
 
 Additional keybindings: `m` (Live Execution Monitor), `r` (Refresh discovery/readiness), `Tab`/`Shift+Tab` (move focus), `Space`/`Enter` (toggle test row or press button), `Esc`/`q` (return to Overview / quit).
@@ -109,7 +109,8 @@ Additional keybindings: `m` (Live Execution Monitor), `r` (Refresh discovery/rea
 
 ## Inspection Profiles
 
-Profiles are defined in `profiles/*.yaml` and validated against `schemas/profile.schema.json` across three explicit safety scopes:
+Profiles are defined in `profiles/*.yaml` and validated against `schemas/profile.schema.json` across four explicit safety scopes:
+- `dell-r760-rapid-fat` (*Rapid FAT Screening — Default / Initial Qualification*) — Minimum-time (~45–60 min/server) initial screening profile for Dell PowerEdge R760 servers (`24 × 64 GB` DDR5 / `1,536 GB` RAM) with unconfigured PERC H965i disks (`0` Virtual Disks). Uses 60s split per-socket CPU benchmarks, 5m CPU/memory stress, shortest valid STREAM (5/3 iterations) and MLC (1 cycle, optional) runs, 5-minute NUMA-parallel `mem_integrity` time budget (reporting `REVIEW_REQUIRED` on incomplete 0-error passes), up to 80% safe RAM allocation, 30s/port network throughput, reused active-load power/thermal telemetry, and 10m CPU+memory burn-in excluding all storage writes. Classified strictly as Rapid Screening, not comprehensive bare-metal qualification.
 - `quick` (*Hardware Health Inspection*) — Read-only hardware discovery, inventory verification, SMART/PERC health, PCIe link/AER audit, and power/cooling baseline.
 - `dell-r760` (*Controlled Performance Inspection — Recommended for PowerEdge R760*) — Bounded stress defaults (`25% -> 50% -> 75%` progressive CPU stress, `50%` conservative memory allocation, 1 pass `memtester`, 60-minute controlled burn-in, explicit write-budget approval for `fio` writes) with `null` BOM/acceptance thresholds until SOW values are populated.
 - `dell-r760-unconfigured-storage` (*Dell PowerEdge R760 With Unconfigured Disks / No Virtual Disks*) — Derived from `dell-r760` with `exclude_storage_performance: true`. Excludes all `storage_fio_*` benchmarks and burn-in storage workloads (reporting them `SKIPPED` with the approved exclusion reason, never `PASS`) while retaining mandatory read-only PERC H965i (`perccli2` / `smartctl` passthrough / `nvme-cli` / iDRAC9 Redfish) physical disk inventory, health, SSD endurance, and Power-On Hours / previous-usage verification plus full CPU, memory, network, PCIe, power/cooling, and CPU+memory burn-in tests. Can also be enabled ad hoc via `--exclude-storage-performance` or the TUI toggle.
