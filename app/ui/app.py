@@ -446,6 +446,7 @@ class ServerFATApp(App):
         self.active_component_tab = "cpu"
         self.active_run_dir: Path | None = Path(run_dir) if run_dir else None
         self.sync_execution = sync_execution
+        self._nav_lock = asyncio.Lock()
         self.selected_profile: str = DEFAULT_PROFILE
         self.bmc_cfg: dict[str, Any] | None = None
         self.run_config: dict[str, Any] = {
@@ -641,44 +642,45 @@ class ServerFATApp(App):
 
     # -------------------------------------------------------------- Navigation
     async def navigate_to(self, section: str, *, subtab: str | None = None, focus_content: bool = False) -> None:
-        self._monitor_mode = section == "monitor"
-        if section != "monitor":
-            self.current_section = section
-        if section == "components" and subtab:
-            self.active_component_tab = subtab
-        if section == "inventory_health" and subtab:
-            self.active_inv_tab = subtab
+        async with self._nav_lock:
+            self._monitor_mode = section == "monitor"
+            if section != "monitor":
+                self.current_section = section
+            if section == "components" and subtab:
+                self.active_component_tab = subtab
+            if section == "inventory_health" and subtab:
+                self.active_inv_tab = subtab
 
-        # Synchronize sidebar highlight strictly with active screen
-        nav_key = section if section != "monitor" else "overview"
-        keys = [k for k, _ in NAV_ITEMS]
-        if nav_key in keys:
-            idx = keys.index(nav_key)
-            lv = self.query_one("#nav-list", ListView)
-            self._syncing_nav = True
+            # Synchronize sidebar highlight strictly with active screen
+            nav_key = section if section != "monitor" else "overview"
+            keys = [k for k, _ in NAV_ITEMS]
+            if nav_key in keys:
+                idx = keys.index(nav_key)
+                lv = self.query_one("#nav-list", ListView)
+                self._syncing_nav = True
+                try:
+                    if lv.index != idx:
+                        self._ignore_highlight_key = nav_key
+                        lv.index = idx
+                    for i, child in enumerate(lv.children):
+                        child.set_class(i == idx, "nav-active")
+                finally:
+                    self._syncing_nav = False
+
+            self._update_header()
+            if section == "monitor":
+                await self._render_monitor()
+            else:
+                await self._render_section(section)
             try:
-                if lv.index != idx:
-                    self._ignore_highlight_key = nav_key
-                    lv.index = idx
-                for i, child in enumerate(lv.children):
-                    child.set_class(i == idx, "nav-active")
-            finally:
-                self._syncing_nav = False
-
-        self._update_header()
-        if section == "monitor":
-            await self._render_monitor()
-        else:
-            await self._render_section(section)
-        try:
-            pane = self.query_one("#content-pane", ScrollableContainer)
-            pane.scroll_to(0, 0, animate=False)
-            if focus_content:
-                focusables = [w for w in pane.query("Button, Select, Input, DataTable") if w.focusable]
-                if focusables:
-                    focusables[0].focus()
-        except Exception:
-            pass
+                pane = self.query_one("#content-pane", ScrollableContainer)
+                pane.scroll_to(0, 0, animate=False)
+                if focus_content:
+                    focusables = [w for w in pane.query("Button, Select, Input, DataTable") if w.focusable]
+                    if focusables:
+                        focusables[0].focus()
+            except Exception:
+                pass
 
     async def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         if self._syncing_nav or event.list_view.id != "nav-list" or not event.item or not event.item.id:
