@@ -136,7 +136,10 @@ async def test_tui_full_inspection_profile_duration_preview_and_export(monkeypat
         await pilot.pause()
         # Confirm Launch Ready Tests in ExecutionPreviewModal
         await pilot.click("#preview-launch")
-        await pilot.pause(0.4)
+        for _ in range(30):
+            if app.active_run_dir is not None and (app.active_run_dir / "report.html").is_file():
+                break
+            await pilot.pause(0.1)
 
         assert app.active_run_dir is not None
         assert (app.active_run_dir / "report.html").is_file()
