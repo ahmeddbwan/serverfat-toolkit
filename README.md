@@ -4,7 +4,7 @@
 
 > **Design Principle:** *Simple to operate, powerful and reliable internally.*
 >
-> **Release & Qualification Status:** `v0.10.2` (**Pre-Release**). Builds on `v0.10.0`–`v0.10.1` with production hardening for dual-socket `1,536 GB` Dell PowerEdge R760 Rapid FAT screening (`dell-r760-rapid-fat`), accurate reused thermal throttle baselines, guaranteed raw `storage_audit/` evidence capture, aligned CLI/TUI test selection, 16 workers/node NUMA `mem_integrity` scaling, lightweight intermediate health diffs, and concurrent multi-port network CLI/TUI configuration. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING** (`v1.0.0` is reserved until physical pilot qualification completes; stress testing is never risk-free).
+> **Release & Qualification Status:** `v0.10.3` (**Pre-Release**). Builds on `v0.10.0`–`v0.10.2` with production false-abort and bare-metal reliability hardening: excludes removable/USB `ioerr_cnt` counters, corroborates SCSI `ioerr_cnt` increments against genuine kernel `dmesg` storage I/O errors so benign `smartctl`/`udisksd` `ATA PASS-THROUGH` never false-aborts, fixes `dmesg -T` NTP timestamp drift, handles bench single-PSU/absent-bay warnings cleanly, relaxes zero-tolerance `MemAvailable` precheck drift, and caches `ras-mc-ctl` live polling. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING** (`v1.0.0` is reserved until physical pilot qualification completes; stress testing is never risk-free).
 
 ---
 
@@ -57,7 +57,7 @@ On a clean Ubuntu 24.04 Server with internet access (or an offline bundle placed
 git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
 cd serverfat-toolkit
 # Recommended: check out a specific verified tag across all servers under test
-git checkout v0.10.2
+git checkout v0.10.3
 sudo ./serverfat.sh
 ```
 

@@ -23,7 +23,7 @@ Use this progressive 5-phase procedure on **one pilot Dell PowerEdge R760 server
    ```bash
    git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
    cd serverfat-toolkit
-   git checkout v0.10.2
+   git checkout v0.10.3
    sudo ./serverfat.sh check
    ```
 2. Verify dependencies (`install-deps`), scan vendor packages (`packages/vendor/`), and optionally supply in-memory iDRAC Redfish credentials.

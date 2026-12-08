@@ -816,7 +816,8 @@ class SafetyMonitor:
     def __init__(self, profile: dict[str, Any], baseline_health: dict[str, Any] | None = None,
                  clock: Callable[[], float] = time.monotonic, bare_metal: bool = True,
                  software_validation: bool = False,
-                 swap_attribution_fn: Callable[[], dict[str, Any]] | None = None):
+                 swap_attribution_fn: Callable[[], dict[str, Any]] | None = None,
+                 storage_io_corroboration_fn: Callable[[], dict[str, Any]] | None = None):
         from app.contracts import normalize_health_baseline
         self.profile = profile
         self.policy = profile.get("safety_policies") or {}
@@ -825,6 +826,7 @@ class SafetyMonitor:
         self.bare_metal = bare_metal
         self.software_validation = software_validation
         self.swap_attribution_fn = swap_attribution_fn
+        self.storage_io_corroboration_fn = storage_io_corroboration_fn
         self._trackers: dict[str, _Tracker] = {}
         self._expected_temps: dict[str, str] = {}      # sensor id -> category (mandatory sensors)
         self._memory_floor_mb: float = 0.0
@@ -837,6 +839,12 @@ class SafetyMonitor:
         self._prev_workload_vmswap_kb: int | None = None
         self._swap_pressure_streak = 0
         self.swap_warnings: list[str] = []
+        self.storage_io_warnings: list[str] = []
+        b_st_io = self.baseline.get("storage_io_errors_total")
+        self._storage_io_baseline: int | None = (
+            int(b_st_io) if isinstance(b_st_io, int) and not isinstance(b_st_io, bool) else None
+        )
+        self._prev_storage_io_by_dev: dict[str, int] = {}
         self.last_swap_diag: dict[str, Any] = {}
         self._prev_oom: int | None = None
         self._prev_key: Any = None
@@ -910,6 +918,7 @@ class SafetyMonitor:
         self._throttle_streak = 0
         self._swap_pressure_streak = 0
         self.swap_warnings = []
+        self.storage_io_warnings = []
         self.last_swap_diag = {}
         self._prev_workload_vmswap_kb = None
         self._prev_key = None
@@ -1302,10 +1311,74 @@ class SafetyMonitor:
                 return self._abort(f"Machine Check Exceptions detected during test (new={new_mce})", "mce_count")
 
         # --- PCIe / storage critical errors
-        for k, label in (("pcie_aer_fatal_total", "PCIe AER fatal errors"), ("storage_io_errors_total", "storage I/O errors")):
-            b, c = self.baseline.get(k), tel.get(k)
-            if b is not None and c is not None and c - b > int(self.policy.get("max_new_aer_fatal", 0)):
-                return self._abort(f"{label} detected during test (new={c - b})", k)
+        b_aer, c_aer = self.baseline.get("pcie_aer_fatal_total"), tel.get("pcie_aer_fatal_total")
+        if b_aer is not None and c_aer is not None and c_aer - b_aer > int(self.policy.get("max_new_aer_fatal", 0)):
+            return self._abort(f"PCIe AER fatal errors detected during test (new={c_aer - b_aer})", "pcie_aer_fatal_total")
+
+        kern_st_errs = tel.get("kernel_storage_io_errors")
+        if isinstance(kern_st_errs, list) and kern_st_errs:
+            return self._abort(
+                f"storage I/O errors detected in kernel log ({kern_st_errs[0]})",
+                "storage_io_errors_total",
+            )
+
+        max_st = int(self.policy.get("max_new_storage_io_errors", 0))
+        c_st = tel.get("storage_io_errors_total")
+        by_dev = tel.get("storage_io_errors_by_device")
+        if self._storage_io_baseline is not None and isinstance(c_st, int) and not isinstance(c_st, bool):
+            if c_st < self._storage_io_baseline:
+                wmsg = f"Kernel storage ioerr_cnt counter reset ({self._storage_io_baseline} -> {c_st}); re-baselined safely."
+                self._storage_io_baseline = c_st
+                self.storage_io_warnings.append(wmsg)
+                self._record_warning("storage", "storage_io_errors_total", wmsg, value=c_st)
+            elif c_st - self._storage_io_baseline > max_st:
+                delta = c_st - self._storage_io_baseline
+                changed_devs: list[str] = []
+                if isinstance(by_dev, dict):
+                    for dname, dval in sorted(by_dev.items()):
+                        if isinstance(dval, int) and not isinstance(dval, bool) and dval > self._prev_storage_io_by_dev.get(dname, 0):
+                            changed_devs.append(f"{dname}(+{dval - self._prev_storage_io_by_dev.get(dname, 0)})")
+                dev_txt = f" on {', '.join(changed_devs)}" if changed_devs else ""
+                if self.storage_io_corroboration_fn is not None and not tel.get("storage_io_corroborated"):
+                    try:
+                        corr = self.storage_io_corroboration_fn() or {"dmesg_ok": False}
+                    except Exception:
+                        corr = {"dmesg_ok": False}
+                    if corr.get("dmesg_ok"):
+                        if int(corr.get("new_error_count") or 0) > 0:
+                            sample_line = str((corr.get("new_errors") or [""])[0])[:160]
+                            return self._abort(
+                                f"storage I/O errors detected during test (new={delta}{dev_txt}; kernel={sample_line})",
+                                "storage_io_errors_total",
+                            )
+                        wmsg = (
+                            f"SCSI ioerr_cnt incremented by {delta}{dev_txt} with zero new kernel storage I/O errors "
+                            "(benign ATA PASS-THROUGH / diagnostic completion); re-baselined safely."
+                        )
+                        self.storage_io_warnings.append(wmsg)
+                        self._record_warning("storage", "storage_io_errors_total", wmsg, value=delta)
+                        self._set_current_state(SafetyResponseLevel.WARNING, wmsg)
+                        self._storage_io_baseline = c_st
+                    else:
+                        if (self.current_test_id or "").startswith("storage_fio_"):
+                            return self._abort(
+                                f"storage I/O errors detected during storage workload (new={delta}{dev_txt}; dmesg unreadable)",
+                                "storage_io_errors_total",
+                            )
+                        wmsg = (
+                            f"SCSI ioerr_cnt incremented by {delta}{dev_txt} outside storage workload while dmesg was unreadable; "
+                            "monitoring and re-baselining safely."
+                        )
+                        self.storage_io_warnings.append(wmsg)
+                        self._record_warning("storage", "storage_io_errors_total", wmsg, value=delta)
+                        self._set_current_state(SafetyResponseLevel.WARNING, wmsg)
+                        self._storage_io_baseline = c_st
+                else:
+                    return self._abort(f"storage I/O errors detected during test (new={delta}{dev_txt})", "storage_io_errors_total")
+        if isinstance(by_dev, dict):
+            self._prev_storage_io_by_dev = {
+                str(k): int(v) for k, v in by_dev.items() if isinstance(v, int) and not isinstance(v, bool)
+            }
 
         # --- memory pressure (early, scaled to installed RAM, never 256 MiB on big servers)
         avail_mb = tel.get("mem_available_mb")
@@ -1455,6 +1528,11 @@ class SafetyMonitor:
             return self._abort(f"Severe memory pressure (PSI full avg10={psi}%)", "psi_memory")
 
         # --- BMC / cooling / power events
+        for bw in tel.get("bmc_warnings") or []:
+            wmsg = str(bw)
+            self._record_warning("bmc", "bmc_warning", wmsg)
+            if self.current_response_level == SafetyResponseLevel.NORMAL:
+                self._set_current_state(SafetyResponseLevel.WARNING, wmsg)
         for psu in tel.get("failed_psus") or []:
             return self._abort(f"Critical PSU failure reported: {psu}", "psu")
         for fan in tel.get("failed_fans") or []:
@@ -1540,6 +1618,9 @@ def evaluate_pre_test_safety_gate(
     # 3. Cooling fans & PSU health (live telemetry + inventory baseline)
     failed_fans = list(tel.get("failed_fans") or [])
     failed_psus = list(tel.get("failed_psus") or [])
+    hard_fault_psus: list[str] = []
+    absent_or_unplugged_psus: list[str] = []
+    healthy_psus = 0
     pc = inventory.get("power_cooling") or {}
     for fan in pc.get("fans") or []:
         st = str(fan.get("status") or fan.get("health") or fan.get("state") or "").lower()
@@ -1547,8 +1628,16 @@ def evaluate_pre_test_safety_gate(
             failed_fans.append(str(fan.get("label") or fan.get("name") or "fan"))
     for psu in pc.get("psus") or []:
         st = str(psu.get("status") or psu.get("health") or psu.get("state") or "").lower()
-        if st in ("critical", "failed", "fault", "absent", "lost", "ac lost"):
-            failed_psus.append(str(psu.get("label") or psu.get("name") or "psu"))
+        pname = str(psu.get("label") or psu.get("name") or "psu")
+        if st in ("critical", "failed", "fault"):
+            hard_fault_psus.append(pname)
+        elif st in ("absent", "lost", "ac lost"):
+            absent_or_unplugged_psus.append(f"{pname} ({st})")
+        elif st in ("ok", "good", "normal", "enabled", "presence detected") or st:
+            healthy_psus += 1
+    failed_psus.extend(hard_fault_psus)
+    if healthy_psus == 0:
+        failed_psus.extend(absent_or_unplugged_psus)
     if failed_fans:
         _add("cooling", "fan_health", "platform_critical", f"Failed/critical fan(s) detected: {', '.join(sorted(set(failed_fans)))}")
     elif pc.get("fans") or tel.get("bmc_monitoring"):
@@ -1559,6 +1648,9 @@ def evaluate_pre_test_safety_gate(
 
     if failed_psus:
         _add("power", "psu_health", "platform_critical", f"Failed/critical PSU(s) detected: {', '.join(sorted(set(failed_psus)))}")
+    elif absent_or_unplugged_psus:
+        _add("power", "psu_health", "warning", f"PSU redundancy unavailable / single PSU active on bench: {', '.join(sorted(set(absent_or_unplugged_psus)))}")
+        unverified.append("PSU full N+1 redundancy unverified (single PSU / unplugged bay)")
     elif pc.get("psus") or tel.get("bmc_monitoring"):
         _add("power", "psu_health", "normal", "Power supplies report healthy status.")
     else:

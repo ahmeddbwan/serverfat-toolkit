@@ -3,6 +3,16 @@
 All notable changes to ServerFAT are documented in this file.
 Versioning follows Semantic Versioning (`MAJOR.MINOR.PATCH`). Releases before physical hardware pilot sign-off use `0.x.y` pre-release versions; `1.0.0` is reserved for post-qualification on physical target servers.
 
+## [0.10.3] - 2026-12-08 (Pre-Release)
+
+> **Qualification Status:** Production false-abort and bare-metal reliability hardening release building on `v0.10.2`, eliminating spurious safety aborts observed on bare-metal hardware while preserving all genuine hardware fault detection. Existing AWS S3 delivery infrastructure remains unchanged. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING (`v1.0.0` reserved).**
+
+### Fixed & Hardened (`v0.10.3`)
+- **Corroborated Storage I/O Monitoring & USB/Removable Exclusion (`app/adapters/parsers.py`, `app/discovery/health.py`, `app/safety/guards.py`, `app/execution/engine.py`, `schemas/profile.schema.json`):** Excluded removable (`removable=1`) and `/usb` sysfs devices from `_read_storage_io_errors_by_device()`, added `corroborate_kernel_storage_io_errors()` + benign `ATA PASS-THROUGH`/`Recovered Error` filtering so diagnostic `smartctl`/`udisksd` completions log warnings and re-baseline cleanly instead of firing `CRITICAL SAFETY ABORT`, while genuine kernel I/O errors (`blk_update_request`, `I/O error`, etc.) still abort immediately.
+- **NTP `dmesg -T` Drift Immunity & Storage Kernel Diff (`app/discovery/health.py`, `app/adapters/parsers.py`):** Added `strip_dmesg_timestamp()` multiset comparison in `diff_health()` so 1-second `dmesg -T` clock shifts never re-report boot-time entries, while duplicate errors and genuinely new `storage_io` lines are caught accurately.
+- **Single-PSU / Bench Warning & BMC Severity Calibration (`app/monitoring/bmc.py`, `app/safety/guards.py`, `app/execution/engine.py`):** Separated critical PSU faults from bench `Absent` / baseline `AC Lost` states (warning only when healthy PSU(s) remain; immediate abort when 0 PSUs are healthy or new AC loss occurs mid-run), and routed Redfish `Warning` fan/SEL statuses to `bmc_warnings` instead of critical abort.
+- **Pre-Exec `MemAvailable` Micro-Drift Tolerance & Live MCE Polling Cache (`app/modules/memory.py`, `app/monitoring/collector.py`):** Compared planned memory against `available_bytes - reserved_bytes` headroom in `_pre_exec()` so harmless 1–5 MiB `MemAvailable` drift above reserve does not block `mem_integrity`/`mem_stress`, and cached `ras-mc-ctl` polling in `TelemetryCollector` (`15s` interval, `3s` timeout) to prevent live telemetry stalls under heavy memory pressure.
+
 ## [0.10.2] - 2026-12-08 (Pre-Release)
 
 > **Qualification Status:** Production-readiness hardening release following end-to-end engineering review of the Rapid FAT Dell PowerEdge R760 inspection workflow (`v0.10.1`), fixing telemetry reuse throttle masking, raw `storage_audit/` evidence persistence, CLI/TUI selection alignment, 1.5 TB `mem_integrity` scaling & `None%` disclosure, redundant mid-run storage health scans, and multi-port concurrent network configuration. Existing AWS S3 delivery infrastructure remains unchanged. **Physical bare-metal Dell PowerEdge R760 qualification remains PENDING (`v1.0.0` reserved).**

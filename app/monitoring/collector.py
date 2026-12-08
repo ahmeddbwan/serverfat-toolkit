@@ -13,6 +13,7 @@ from app.discovery.health import (
     _read_edac_totals,
     _read_mce_count,
     _read_pcie_aer_counts,
+    _read_storage_io_errors_by_device,
     _read_storage_io_errors_total,
     _read_thermal_throttle_count,
 )
@@ -239,7 +240,11 @@ def collect_swap_process_attribution(workload_registry: Path | None = None, proc
     }
 
 
-def sample_telemetry(prev_cpu: tuple[int, int] | None = None) -> tuple[dict[str, Any], tuple[int, int] | None]:
+def sample_telemetry(
+    prev_cpu: tuple[int, int] | None = None,
+    *,
+    mce_override: tuple[bool, int | None] | None = None,
+) -> tuple[dict[str, Any], tuple[int, int] | None]:
     """Take a single non-blocking hardware telemetry sample (never invents missing values)."""
     cur_cpu = _read_cpu_stat()
     cpu_pct = None
@@ -253,6 +258,9 @@ def sample_telemetry(prev_cpu: tuple[int, int] | None = None) -> tuple[dict[str,
     ecc_ce, ecc_ue = _read_edac_totals()
     aer = _read_pcie_aer_counts()
     aer_fatal = sum(v.get("aer_dev_fatal", 0) for v in aer.values()) if aer else None
+    io_by_dev = _read_storage_io_errors_by_device()
+    io_total = sum(io_by_dev.values()) if io_by_dev else None
+    mce_val = mce_override[1] if (mce_override is not None and mce_override[0]) else _read_mce_count()
     temps = _read_hwmon_temps()
     max_temp = max((t["temp_c"] for t in temps if t.get("temp_c") is not None), default=None)
     for t in temps:
@@ -280,9 +288,10 @@ def sample_telemetry(prev_cpu: tuple[int, int] | None = None) -> tuple[dict[str,
         "swap_cached_mb": round(swap_cached / (1024 * 1024), 1) if swap_cached is not None else None,
         "ecc_ce_total": ecc_ce,
         "ecc_ue_total": ecc_ue,
-        "mce_count": _read_mce_count(),
+        "mce_count": mce_val,
         "pcie_aer_fatal_total": aer_fatal,
-        "storage_io_errors_total": _read_storage_io_errors_total(),
+        "storage_io_errors_by_device": io_by_dev,
+        "storage_io_errors_total": io_total,
         "swap_out_pages": _read_vmstat_counter("pswpout"),
         "swap_in_pages": _read_vmstat_counter("pswpin"),
         "oom_kill_total": _read_vmstat_counter("oom_kill"),
@@ -313,6 +322,9 @@ class TelemetryCollector:
         self._sample_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._prev_cpu: tuple[int, int] | None = None
+        self._last_mce_at: float = 0.0
+        self._last_mce_val: int | None = None
+        self._mce_poll_interval_s: float = 15.0
         self.latest: dict[str, Any] = {}
 
     def start(self) -> None:
@@ -339,14 +351,19 @@ class TelemetryCollector:
     def is_alive(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    def sample_once(self) -> dict[str, Any]:
+    def sample_once(self, force_mce: bool = False) -> dict[str, Any]:
         with self._sample_lock:
-            sample, self._prev_cpu = sample_telemetry(self._prev_cpu)
+            now_m = time.monotonic()
+            if force_mce or self._last_mce_at == 0.0 or (now_m - self._last_mce_at) >= self._mce_poll_interval_s:
+                self._last_mce_val = _read_mce_count(timeout=3)
+                self._last_mce_at = now_m
+            sample, self._prev_cpu = sample_telemetry(self._prev_cpu, mce_override=(True, self._last_mce_val))
             bs = self.bmc_status
             if bs.get("available"):
                 sample["failed_psus"] = list(bs.get("failed_psus") or [])
                 sample["failed_fans"] = list(bs.get("failed_fans") or [])
                 sample["bmc_critical_events"] = list(bs.get("bmc_critical_events") or [])
+                sample["bmc_warnings"] = list(bs.get("bmc_warnings") or [])
                 if bs.get("power"):
                     sample["power"] = list(bs["power"])
                 elif bs.get("power_watts") is not None:

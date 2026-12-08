@@ -1090,13 +1090,49 @@ def parse_ipmitool_sel(text: str) -> dict[str, Any]:
     return {"count": len(entries), "critical": critical, "entries": entries[-50:]}
 
 
+_BENIGN_SCSI_PASSTHROUGH_NEEDLES = (
+    "ata pass-through",
+    "ata pass through",
+    "recovered error",
+    "sense key : recovered",
+    "invalid command operation code",
+    "illegal request",
+    "unit attention",
+)
+
+
+def strip_dmesg_timestamp(line: str) -> str:
+    """Strip leading bracketed dmesg timestamp so NTP drift does not alter identical lines."""
+    return re.sub(r"^\[\s*[^\]]+\]\s*", "", str(line or "").strip())
+
+
+def is_benign_scsi_passthrough_line(line: str) -> bool:
+    """Return True for benign SCSI ATA PASS-THROUGH / diagnostic completion messages."""
+    low = str(line or "").lower()
+    return any(n in low for n in _BENIGN_SCSI_PASSTHROUGH_NEEDLES)
+
+
 def parse_dmesg_hardware_errors(text: str) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     rules = (
         ("mce", ("mce:", "machine check", "hardware error")),
         ("ecc", ("edac", "ecc", "memory error")),
         ("pcie_aer", ("pcie bus error", "aer:", "uncorrectable error", "fatal error")),
-        ("storage_io", ("i/o error", "blk_update_request", "nvme", "medium error", "critical medium error")),
+        (
+            "storage_io",
+            (
+                "i/o error",
+                "blk_update_request",
+                "blk_print_req_error",
+                "buffer i/o error",
+                "nvme",
+                "medium error",
+                "critical medium error",
+                "unrecovered read error",
+                "ext4-fs error",
+                "btrfs error",
+            ),
+        ),
         ("thermal", ("temperature above threshold", "cpu clock throttled", "thermal throttling", "overtemp")),
         ("link", ("link is down", "nic link is down")),
         ("oom", ("out of memory", "killed process")),
@@ -1108,9 +1144,12 @@ def parse_dmesg_hardware_errors(text: str) -> list[dict[str, str]]:
         low = s.lower()
         for cat, needles in rules:
             if any(n in low for n in needles):
-                # Avoid matching benign info lines for nvme probe
-                if cat == "storage_io" and "nvme" in low and not any(e in low for e in ("error", "timeout", "reset", "fail", "abort")):
-                    continue
+                if cat == "storage_io":
+                    if is_benign_scsi_passthrough_line(low):
+                        continue
+                    # Avoid matching benign info lines for nvme probe
+                    if "nvme" in low and not any(e in low for e in ("error", "timeout", "reset", "fail", "abort")):
+                        continue
                 out.append({"category": cat, "line": s})
                 break
     return out

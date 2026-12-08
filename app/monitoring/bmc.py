@@ -29,6 +29,27 @@ def parse_ipmi_sdr_failures(text: str) -> list[str]:
     return out
 
 
+def parse_ipmi_psu_status(text: str) -> tuple[list[str], dict[str, str], int]:
+    """Classify IPMI PSU SDR lines into (critical_failures, ac_lost_by_name, healthy_count)."""
+    critical_failures: list[str] = []
+    ac_lost_by_name: dict[str, str] = {}
+    healthy_count = 0
+    for line in text.splitlines():
+        cols = [c.strip() for c in line.split("|")]
+        if len(cols) < 3:
+            continue
+        name, reading, status = cols[0], cols[1], cols[2].lower()
+        detail = " ".join(cols[3:]).lower()
+        formatted = f"{name}: {status} {cols[-1] if cols[-1] else ''}".strip()
+        if status in _CRIT_STATES or "failure detected" in detail or "predictive failure" in detail:
+            critical_failures.append(formatted)
+        elif "ac lost" in detail or "power supply ac lost" in detail:
+            ac_lost_by_name[name] = formatted
+        elif status == "ok" and "absent" not in detail and (reading or "presence detected" in detail):
+            healthy_count += 1
+    return critical_failures, ac_lost_by_name, healthy_count
+
+
 def parse_sel_critical_count(text: str) -> int:
     n = 0
     for line in text.splitlines():
@@ -39,7 +60,11 @@ def parse_sel_critical_count(text: str) -> int:
     return n
 
 
-def poll_bmc(baseline_sel_critical: int | None = None, bmc_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def poll_bmc(
+    baseline_sel_critical: int | None = None,
+    bmc_cfg: dict[str, Any] | None = None,
+    baseline_psu_ac_lost: set[str] | None = None,
+) -> dict[str, Any]:
     """One read-only BMC poll (Redfish if configured, else in-band ipmitool).
 
     ``available`` False when no BMC path works (not an error, but cannot be relied on).
@@ -47,16 +72,43 @@ def poll_bmc(baseline_sel_critical: int | None = None, bmc_cfg: dict[str, Any] |
     if bmc_cfg and bmc_cfg.get("host"):
         rf = collect_redfish(bmc_cfg)
         if rf.get("available"):
-            failed_fans = [
-                f"{f.get('label') or 'Fan'}: {f.get('health')}"
-                for f in (rf.get("fans") or [])
-                if str(f.get("health") or "").lower() in ("critical", "warning", "failed", "fault")
-            ]
-            failed_psus = [
-                f"{p.get('name') or 'PSU'}: {p.get('health') or p.get('state')}"
-                for p in (rf.get("psus") or [])
-                if str(p.get("health") or p.get("state") or "").lower() in ("critical", "failed", "fault", "absent")
-            ]
+            bmc_warnings: list[str] = []
+            failed_fans: list[str] = []
+            for f in rf.get("fans") or []:
+                fhealth = str(f.get("health") or "").lower()
+                flabel = f.get("label") or "Fan"
+                if fhealth in ("critical", "failed", "fault"):
+                    failed_fans.append(f"{flabel}: {f.get('health')}")
+                elif fhealth == "warning":
+                    bmc_warnings.append(f"Fan warning: {flabel}: {f.get('health')}")
+
+            rf_psus = rf.get("psus") or []
+            healthy_psus = sum(
+                1
+                for p in rf_psus
+                if str(p.get("health") or "").lower() == "ok"
+                and str(p.get("state") or "").lower() != "absent"
+            )
+            failed_psus: list[str] = []
+            absent_psus: list[str] = []
+            for p in rf_psus:
+                phealth = str(p.get("health") or "").lower()
+                pstate = str(p.get("state") or "").lower()
+                pname = p.get("name") or "PSU"
+                status_val = p.get("health") or p.get("state")
+                if phealth in ("critical", "failed", "fault"):
+                    failed_psus.append(f"{pname}: {status_val}")
+                elif phealth == "absent" or pstate == "absent":
+                    absent_psus.append(f"{pname}: {status_val}")
+                elif phealth == "warning":
+                    bmc_warnings.append(f"PSU warning: {pname}: {status_val}")
+            if absent_psus:
+                if healthy_psus > 0:
+                    for ap in absent_psus:
+                        bmc_warnings.append(f"PSU absent/unplugged on bench ({ap})")
+                else:
+                    failed_psus.extend(absent_psus)
+
             temps = [
                 {
                     "id": f"bmc:{t.get('label') or idx}",
@@ -77,10 +129,19 @@ def poll_bmc(baseline_sel_critical: int | None = None, bmc_cfg: dict[str, Any] |
                     "scope": "total_system_power",
                     "source": "redfish_bmc",
                 })
-            sel_crit = len(rf.get("sel_critical") or []) if rf.get("sel_critical") is not None else None
+            rf_sel_raw = rf.get("sel_critical")
+            if rf_sel_raw is not None:
+                rf_sel_crit = [m for m in rf_sel_raw if "[critical]" in str(m).lower()]
+                rf_sel_warn = [m for m in rf_sel_raw if "[warning]" in str(m).lower()]
+                sel_crit: int | None = len(rf_sel_crit)
+            else:
+                rf_sel_warn = []
+                sel_crit = None
             new_events: list[str] = []
             if sel_crit is not None and baseline_sel_critical is not None and sel_crit > baseline_sel_critical:
-                new_events.append(f"{sel_crit - baseline_sel_critical} new critical/warning Redfish SEL event(s)")
+                new_events.append(f"{sel_crit - baseline_sel_critical} new critical Redfish SEL event(s)")
+            if rf_sel_warn:
+                bmc_warnings.append(f"{len(rf_sel_warn)} Redfish SEL warning event(s)")
             for t in rf.get("temperatures") or []:
                 if str(t.get("health") or "").lower() == "critical":
                     new_events.append(f"Redfish thermal critical: {t.get('label')}")
@@ -90,6 +151,8 @@ def poll_bmc(baseline_sel_critical: int | None = None, bmc_cfg: dict[str, Any] |
                 "failed_fans": failed_fans,
                 "failed_psus": failed_psus,
                 "bmc_critical_events": new_events,
+                "bmc_warnings": bmc_warnings,
+                "psu_ac_lost": [],
                 "temperatures": temps,
                 "power_watts": rf.get("power_watts"),
                 "power": pwr_entries,
@@ -108,6 +171,18 @@ def poll_bmc(baseline_sel_critical: int | None = None, bmc_cfg: dict[str, Any] |
     new_events = []
     if sel_crit is not None and baseline_sel_critical is not None and sel_crit > baseline_sel_critical:
         new_events.append(f"{sel_crit - baseline_sel_critical} new critical SEL event(s)")
+    bmc_warnings_ipmi: list[str] = []
+    failed_psus_ipmi: list[str] = []
+    psu_ac_lost_names: list[str] = []
+    if psu.ok:
+        crit_psus, ac_lost_map, healthy_psus_ipmi = parse_ipmi_psu_status(psu.stdout)
+        failed_psus_ipmi.extend(crit_psus)
+        psu_ac_lost_names = sorted(ac_lost_map.keys())
+        for pname, pentry in ac_lost_map.items():
+            if healthy_psus_ipmi == 0 or (baseline_psu_ac_lost is not None and pname not in baseline_psu_ac_lost):
+                failed_psus_ipmi.append(pentry)
+            else:
+                bmc_warnings_ipmi.append(f"PSU redundancy degraded at baseline ({pentry})")
     temps: list[dict[str, Any]] = []
     if temp.ok:
         parsed_t = parse_ipmitool_sdr(temp.stdout).get("temperatures") or []
@@ -125,8 +200,10 @@ def poll_bmc(baseline_sel_critical: int | None = None, bmc_cfg: dict[str, Any] |
         "available": True,
         "source": "ipmitool",
         "failed_fans": parse_ipmi_sdr_failures(fan.stdout) if fan.ok else [],
-        "failed_psus": parse_ipmi_sdr_failures(psu.stdout) if psu.ok else [],
+        "failed_psus": failed_psus_ipmi,
         "bmc_critical_events": parse_ipmi_sdr_failures(temp.stdout) + new_events if temp.ok else new_events,
+        "bmc_warnings": bmc_warnings_ipmi,
+        "psu_ac_lost": psu_ac_lost_names,
         "temperatures": temps,
         "power_watts": None,
         "power": [],

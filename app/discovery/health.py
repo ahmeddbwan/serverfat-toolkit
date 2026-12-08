@@ -4,18 +4,22 @@ Never clears kernel logs, BMC SEL, or hardware error counters.
 """
 from __future__ import annotations
 
+from collections import Counter
+import os
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from app.adapters.parsers import (
+    is_benign_scsi_passthrough_line,
     parse_dmesg_hardware_errors,
     parse_ipmitool_sdr,
     parse_ipmitool_sel,
     parse_nvme_smart,
     parse_sensors_json,
     parse_smartctl_json,
+    strip_dmesg_timestamp,
 )
 from app.adapters.perccli import collect_perccli
 from app.adapters.redfish import collect_redfish
@@ -40,12 +44,12 @@ def _read_edac_totals() -> tuple[int | None, int | None]:
     return (ce, ue) if found else (None, None)
 
 
-def _read_mce_count() -> int | None:
+def _read_mce_count(timeout: int = 8) -> int | None:
     mce_root = Path("/sys/devices/system/machinecheck")
     if not mce_root.is_dir():
         return None
     if which("ras-mc-ctl"):
-        res = capture(["ras-mc-ctl", "--error-count"], timeout=8)
+        res = capture(["ras-mc-ctl", "--error-count"], timeout=timeout)
         if res.ok and "mce" in res.stdout.lower():
             import re
             m = re.search(r"MCE\s+errors?:\s*(\d+)", res.stdout, re.I)
@@ -128,15 +132,32 @@ def _read_pcie_aer_counts(pci_root: str = "/sys/bus/pci/devices") -> dict[str, d
     return out
 
 
-def _read_storage_io_errors_total(block_root: str = "/sys/block") -> int | None:
-    """Sum kernel block-device ioerr_cnt across physical block devices; return None if unreadable."""
+def _is_removable_or_usb_block_device(dev: Path) -> bool:
+    """Return True if a sysfs block entry is removable media or attached via USB."""
+    rem_p = dev / "removable"
+    if rem_p.is_file() and read_text(rem_p, "").strip() == "1":
+        return True
+    dev_link = dev / "device"
+    if dev_link.exists():
+        try:
+            resolved = os.path.realpath(dev_link).lower()
+            if "/usb" in resolved:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _read_storage_io_errors_by_device(block_root: str = "/sys/block") -> dict[str, int]:
+    """Return kernel block-device ioerr_cnt per fixed non-virtual physical block device."""
     root = Path(block_root)
+    out: dict[str, int] = {}
     if not root.is_dir():
-        return None
-    total = 0
-    found = False
+        return out
     for dev in sorted(root.iterdir()):
         if dev.name.startswith(("loop", "ram", "dm-", "md", "zram", "sr", "fd")):
+            continue
+        if _is_removable_or_usb_block_device(dev):
             continue
         p = dev / "device" / "ioerr_cnt"
         if not p.is_file():
@@ -145,11 +166,42 @@ def _read_storage_io_errors_total(block_root: str = "/sys/block") -> int | None:
         if not raw:
             continue
         try:
-            total += int(raw, 0)
-            found = True
+            out[dev.name] = int(raw, 0)
         except ValueError:
             pass
-    return total if found else None
+    return out
+
+
+def _read_storage_io_errors_total(block_root: str = "/sys/block") -> int | None:
+    """Sum kernel block-device ioerr_cnt across fixed physical block devices; return None if unreadable."""
+    by_dev = _read_storage_io_errors_by_device(block_root)
+    return sum(by_dev.values()) if by_dev else None
+
+
+def corroborate_kernel_storage_io_errors(baseline_kernel_hw_errors: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Check dmesg for genuinely new kernel storage_io error lines beyond baseline."""
+    dmesg_res = capture(["dmesg"], timeout=10)
+    if not dmesg_res.ok:
+        dmesg_res = capture(["dmesg", "-T"], timeout=10)
+    if not dmesg_res.ok:
+        return {"dmesg_ok": False, "new_errors": [], "new_error_count": 0}
+    cur_entries = [
+        e for e in parse_dmesg_hardware_errors(dmesg_res.stdout)
+        if e.get("category") == "storage_io" and not is_benign_scsi_passthrough_line(e.get("line", ""))
+    ]
+    base_counts: Counter[str] = Counter(
+        strip_dmesg_timestamp(e.get("line", ""))
+        for e in (baseline_kernel_hw_errors or [])
+        if e.get("category") == "storage_io" and not is_benign_scsi_passthrough_line(e.get("line", ""))
+    )
+    new_errors: list[str] = []
+    for e in cur_entries:
+        norm_line = strip_dmesg_timestamp(e.get("line", ""))
+        if base_counts.get(norm_line, 0) > 0:
+            base_counts[norm_line] -= 1
+        else:
+            new_errors.append(str(e.get("line", "")))
+    return {"dmesg_ok": True, "new_errors": new_errors, "new_error_count": len(new_errors)}
 
 
 def _collect_live_hardware_fingerprint(inventory: dict[str, Any]) -> str:
@@ -570,11 +622,21 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
         if b_up and p_state != "up":
             link_failures.append(f"{ifname}: operstate changed up -> {pnic.get('operstate')}")
 
-    # Kernel hardware error diff preserving order
-    b_lines = {(e.get("category"), e.get("line")) for e in baseline.kernel_hw_errors}
-    new_kern = [e for e in post.kernel_hw_errors if (e.get("category"), e.get("line")) not in b_lines]
+    # Kernel hardware error diff preserving order and ignoring bracketed dmesg -T NTP timestamp drift
+    b_line_counts: Counter[tuple[str | None, str]] = Counter(
+        (e.get("category"), strip_dmesg_timestamp(e.get("line", "")))
+        for e in baseline.kernel_hw_errors
+    )
+    new_kern: list[dict[str, str]] = []
+    for e in post.kernel_hw_errors:
+        key = (e.get("category"), strip_dmesg_timestamp(e.get("line", "")))
+        if b_line_counts.get(key, 0) > 0:
+            b_line_counts[key] -= 1
+        else:
+            new_kern.append(e)
 
-    # Count MCE/ECC/AER lines added in dmesg even if sysfs counters are absent
+    # Count MCE/ECC/AER/storage_io lines added in dmesg even if sysfs counters are absent
+    dmesg_storage_added = 0
     for e in new_kern:
         cat = e.get("category")
         if cat == "mce" and post.mce_count is None:
@@ -586,6 +648,10 @@ def diff_health(baseline: HealthSnapshot, post: HealthSnapshot) -> HealthDiff:
             else:
                 aer_nonfatal = (aer_nonfatal or 0) + 1
             metric_status["pcie_aer"] = "kernel_log_detected"
+        elif cat == "storage_io" and not is_benign_scsi_passthrough_line(e.get("line", "")):
+            if dmesg_storage_added < 5:
+                new_storage_err.append(f"kernel dmesg storage_io: {str(e.get('line', ''))[:200]}")
+                dmesg_storage_added += 1
 
     unexpected_reboot = bool(baseline.boot_id and post.boot_id and baseline.boot_id != post.boot_id)
     hw_changed = bool(

@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from app.discovery.health import collect_health_snapshot, diff_health
+from app.discovery.health import collect_health_snapshot, corroborate_kernel_storage_io_errors, diff_health
 from app.execution.acceptance import evaluate_test_acceptance
 from app.models import (
     AcceptanceStatus,
@@ -79,12 +79,22 @@ class ExecutionEngine:
             bare_metal=self.bare_metal,
             software_validation=self.software_validation,
             swap_attribution_fn=lambda: collect_swap_process_attribution(self.workloads_registry),
+            storage_io_corroboration_fn=lambda: corroborate_kernel_storage_io_errors(
+                (self.state.baseline_health or {}).get("kernel_hw_errors")
+            ),
         )
 
     def _bmc_poll(self) -> dict[str, Any]:
-        res = poll_bmc(self._bmc_baseline.get("sel"), bmc_cfg=self.bmc_cfg)
-        if res.get("available") and "sel" not in self._bmc_baseline:
-            self._bmc_baseline["sel"] = res.get("sel_critical_count")
+        res = poll_bmc(
+            self._bmc_baseline.get("sel"),
+            bmc_cfg=self.bmc_cfg,
+            baseline_psu_ac_lost=self._bmc_baseline.get("psu_ac_lost"),
+        )
+        if res.get("available"):
+            if "sel" not in self._bmc_baseline:
+                self._bmc_baseline["sel"] = res.get("sel_critical_count")
+            if "psu_ac_lost" not in self._bmc_baseline:
+                self._bmc_baseline["psu_ac_lost"] = set(res.get("psu_ac_lost") or [])
         return res
 
     def _make_guard(self, spec: TestSpec) -> WorkloadGuard:
@@ -110,9 +120,14 @@ class ExecutionEngine:
             if lim is not None and val >= lim:
                 return f"Baseline over-temperature: {t.get('label')} at {val}C >= {lim}C ({src})"
         ipmi_psus = (sensors.get("ipmi") or {}).get("psus") or []
+        healthy_ipmi_psus = sum(
+            1
+            for p in ipmi_psus
+            if str(p.get("health") or p.get("status") or "").lower() not in ("critical", "failed", "fault", "absent", "ac lost")
+        )
         for p in ipmi_psus:
             st = str(p.get("health") or p.get("status") or "").lower()
-            if st in ("critical", "failed", "fault", "absent", "ac lost"):
+            if st in ("critical", "failed", "fault") or (st in ("absent", "ac lost") and healthy_ipmi_psus == 0):
                 return f"Baseline PSU critical fault: {p.get('name')} ({st})"
         return None
 
@@ -838,6 +853,10 @@ class ExecutionEngine:
                 for sw in self.safety.swap_warnings:
                     if sw not in res.warnings:
                         res.warnings.append(sw)
+            if getattr(self.safety, "storage_io_warnings", None):
+                for stw in self.safety.storage_io_warnings:
+                    if stw not in res.warnings:
+                        res.warnings.append(stw)
 
         ended = now_iso()
         dur = round(time.monotonic() - t0, 2)

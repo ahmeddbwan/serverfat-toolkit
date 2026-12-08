@@ -659,10 +659,16 @@ def _build_memtester_plan(profile: dict[str, Any], inventory: dict[str, Any], ru
         _, now_info = _safe_alloc(profile, run_config, node)
         if now_info.get("error"):
             return False, f"Mandatory memory telemetry unavailable: {now_info['error']}."
-        now_mb = int(now_info.get("allocated_mb") or 0)
-        if mb > now_mb:
-            return False, (f"Memory availability changed: planned {mb} MiB but only {now_mb} MiB is now safe "
-                           f"(limited by {now_info.get('limiting_factor')}); not started.")
+        avail_b = now_info.get("available_bytes")
+        res_b = now_info.get("reserved_bytes")
+        safe_cap_mb = (
+            max(0, int((avail_b - res_b) // _MIB))
+            if (avail_b is not None and res_b is not None)
+            else int(now_info.get("allocated_mb") or 0)
+        )
+        if mb > safe_cap_mb:
+            return False, (f"Memory availability changed: planned {mb} MiB exceeds safe headroom {safe_cap_mb} MiB "
+                           f"above safety reserve ({int((res_b or 0) // _MIB)} MiB); not started.")
         return True, ""
 
     eff_req_b = info.get("effective_requested_bytes")
@@ -817,9 +823,16 @@ def _build_mem_stress_plan(profile: dict[str, Any], inventory: dict[str, Any], r
         _, ni = _safe_alloc(profile, run_config, node)
         if ni.get("error"):
             return False, f"Mandatory memory telemetry unavailable: {ni['error']}."
-        now_mb = int(ni.get("allocated_mb") or 0)
-        if total_planned > now_mb:
-            return False, f"Memory availability changed: planned {total_planned} MiB but only {now_mb} MiB is now safe; not started."
+        avail_b = ni.get("available_bytes")
+        res_b = ni.get("reserved_bytes")
+        safe_cap_mb = (
+            max(0, int((avail_b - res_b) // _MIB))
+            if (avail_b is not None and res_b is not None)
+            else int(ni.get("allocated_mb") or 0)
+        )
+        if total_planned > safe_cap_mb:
+            return False, (f"Memory availability changed: planned {total_planned} MiB exceeds safe headroom "
+                           f"{safe_cap_mb} MiB above safety reserve; not started.")
         return True, ""
 
     eff_req_b = info.get("effective_requested_bytes")

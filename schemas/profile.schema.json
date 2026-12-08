@@ -146,6 +146,7 @@
         "max_new_uncorrectable_ecc": { "type": "integer", "minimum": 0 },
         "max_new_mce": { "type": "integer", "minimum": 0 },
         "max_new_aer_fatal": { "type": "integer", "minimum": 0 },
+        "max_new_storage_io_errors": { "type": "integer", "minimum": 0 },
         "min_free_memory_reserve_gb": { "type": "number", "minimum": 0.5 },
         "min_free_disk_reserve_gb": { "type": "number", "minimum": 1.0 },
         "min_free_disk_reserve_pct": { "type": "number", "minimum": 1, "maximum": 50 }
