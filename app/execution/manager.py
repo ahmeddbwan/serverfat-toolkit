@@ -24,6 +24,7 @@ from app.modules import REGISTRY
 from app.preparation.readiness import assess_environment, check_persistent_storage
 from app.profiles import dump_profile_yaml, load_profile
 from app.safety.guards import detect_management_interfaces, validate_network_route, validate_storage_target
+from app.util import boot_id, capture, now_iso, read_json, reap_registered_workloads, safe_name, which, write_json
 from app.util import boot_id, capture, now_iso, read_json, reap_registered_workloads, register_secret, safe_name, which, write_json
 
 
@@ -133,13 +134,10 @@ def create_run_workspace(
     env_report: Any = None,
     profile_modified: bool = False,
     profile_modifications: list[str] | None = None,
-    profile_override: dict[str, Any] | None = None,
+    include_optional: bool = False,
 ) -> tuple[Path, RunState, dict[str, Any], dict[str, Any]]:
     """Create results/<SERVICE-TAG>/<RUN-ID>/ with baseline inventory, env, and execution plan."""
-    if profile_override is not None:
-        profile = dict(profile_override)
-        p_sha = ""
-    elif profile_name == "custom":
+    if profile_name == "custom":
         profile, _, p_sha = load_profile("standard")
         profile["name"] = "custom"
         profile["description"] = "Custom operator-selected inspection."
@@ -149,6 +147,8 @@ def create_run_workspace(
 
     env_rep = env_report or assess_environment(run_config=run_config, bmc_cfg=bmc_cfg)
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+    # Temporary folder until we get service tag if inventory not yet passed
+    inv = inventory or discover_hardware(bmc_cfg=bmc_cfg)
     staged_tmp: Path | None = None
     if inventory is not None:
         inv = inventory
@@ -186,6 +186,8 @@ def create_run_workspace(
         run_dir = config.results_root() / stag / run_id
         suffix += 1
 
+    (run_dir / "evidence" / "tests").mkdir(parents=True, exist_ok=True)
+    (run_dir / "telemetry").mkdir(parents=True, exist_ok=True)
     try:
         (run_dir / "evidence" / "tests").mkdir(parents=True, exist_ok=True)
         (run_dir / "telemetry").mkdir(parents=True, exist_ok=True)
@@ -197,6 +199,11 @@ def create_run_workspace(
         if staged_tmp is not None:
             shutil.rmtree(staged_tmp, ignore_errors=True)
 
+    # Re-collect discovery raw files directly into run_dir/evidence if inventory wasn't captured with evidence_dir
+    if inventory is None:
+        inv = discover_hardware(evidence_dir=run_dir / "evidence", bmc_cfg=bmc_cfg)
+        fp = str(inv.get("hardware_fingerprint") or fp)
+
     # Preserve live management interfaces BEFORE detaching into systemd/setsid
     live_mgmt = sorted(detect_management_interfaces(inv))
     prev_snap = list(run_config.get("management_interfaces_snapshot") or [])
@@ -204,9 +211,10 @@ def create_run_workspace(
 
     if selected_tests is None:
         selected_tests = list((profile.get("tests") or {}).get("mandatory") or [])
-        for opt in (profile.get("tests") or {}).get("optional") or []:
-            if opt not in selected_tests:
-                selected_tests.append(opt)
+        if include_optional:
+            for opt in (profile.get("tests") or {}).get("optional") or []:
+                if opt not in selected_tests:
+                    selected_tests.append(opt)
 
     results = {}
     configured_durations: dict[str, Any] = {}
@@ -225,11 +233,6 @@ def create_run_workspace(
 
     est_info = estimate_inspection_duration(list(results.keys()), profile, run_config, REGISTRY, inventory=inv)
     baseline = collect_health_snapshot(inv, evidence_dir=run_dir / "evidence", label="baseline", bmc_cfg=bmc_cfg)
-    try:
-        from app.delivery.enrollment import get_public_installation_identity
-        inst_ident = get_public_installation_identity()
-    except Exception:
-        inst_ident = {"enrolled": False, "installation_id": "", "label": "", "key_id": ""}
 
     state = RunState(
         run_id=run_id,
@@ -243,7 +246,6 @@ def create_run_workspace(
         boot_id=boot_id(),
         status="planned",
         profile_modified=profile_modified,
-        installation_identity=inst_ident,
         profile_modifications=list(profile_modifications or []),
         selected_tests=list(results.keys()),
         run_config=run_config,
@@ -279,6 +281,8 @@ def _systemd_available() -> bool:
     return Path("/run/systemd/system").is_dir() and bool(which("systemd-run"))
 
 
+def start_background_run(run_dir: Path, test_ids: list[str] | None = None) -> dict[str, Any]:
+    """Launch detached worker via systemd-run (or setsid fallback) and return immediately."""
 def write_ephemeral_bmc_cfg(run_id: str, bmc_cfg: dict[str, Any]) -> Path:
     """Write BMC credentials to a 0600 ephemeral file in runtime_dir() for detached worker handoff."""
     rdir = config.runtime_dir()
@@ -343,9 +347,7 @@ def start_background_run(
         bmc_file = write_ephemeral_bmc_cfg(state.run_id, bmc_cfg)
         cmd.extend(["--bmc-config-file", str(bmc_file)])
 
-    existing_pp = os.environ.get("PYTHONPATH", "").strip()
-    merged_pp = f"{config.toolkit_dir()}:{existing_pp}" if existing_pp else str(config.toolkit_dir())
-    env = dict(os.environ, PYTHONPATH=merged_pp, PYTHONDONTWRITEBYTECODE="1")
+    env = dict(os.environ, PYTHONPATH=str(config.toolkit_dir()), PYTHONDONTWRITEBYTECODE="1")
     unit_name = f"serverfat-{safe_name(state.run_id)}"
 
     if _systemd_available():
@@ -363,7 +365,7 @@ def start_background_run(
             "--property=KillMode=control-group",
             "--property=Restart=no",
             f"--working-directory={config.toolkit_dir()}",
-            f"--setenv=PYTHONPATH={merged_pp}",
+            f"--setenv=PYTHONPATH={config.toolkit_dir()}",
             f"--setenv=SERVERFAT_HOME={config.toolkit_dir()}",
             f"--setenv=SERVERFAT_STATE_DIR={config.state_dir()}",
             f"--setenv=SERVERFAT_RUNTIME_DIR={config.runtime_dir()}",
@@ -374,12 +376,28 @@ def start_background_run(
         ]
         res = capture(sd_cmd, timeout=15)
         if res.ok:
+            state.backend = "systemd"
+            state.systemd_unit = unit_name
+            state.status = "running"
+            write_json(run_dir / "run-state.json", state.to_dict())
             return {"backend": "systemd", "unit": unit_name, "run_dir": str(run_dir), "run_id": state.run_id}
         state.backend = "detached"
         state.systemd_unit = None
 
     # Detached setsid fallback (survives SSH disconnect / terminal close)
+    with open(worker_log, "a", encoding="utf-8") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(config.toolkit_dir()),
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=lf,
+            env=env,
+            start_new_session=True,
+        )
     state.backend = "detached"
+    state.worker_pid = proc.pid
+    state.status = "running"
     state.systemd_unit = None
     state.status = "launching"
     state.updated_at = now_iso()
@@ -405,6 +423,7 @@ def start_background_run(
     return {"backend": "detached", "pid": proc.pid, "run_dir": str(run_dir), "run_id": state.run_id}
 
 
+def run_worker_sync(run_dir: Path, test_ids: list[str] | None = None, bmc_cfg: dict[str, Any] | None = None) -> RunState:
 def run_worker_sync(
     run_dir: Path,
     test_ids: list[str] | None = None,
@@ -603,12 +622,14 @@ def prepare_resume(
             queue.append(tid)
             continue
         es = res.execution_status
+        if es in (ExecutionStatus.PENDING, ExecutionStatus.INTERRUPTED):
         if es in (ExecutionStatus.PENDING, ExecutionStatus.INTERRUPTED, ExecutionStatus.NOT_EXECUTED):
             if es == ExecutionStatus.NOT_EXECUTED:
                 res.execution_status = ExecutionStatus.PENDING
                 res.blocker_reason = ""
                 res.blocker_scope = None
             queue.append(tid)
+        elif retry_failed and es in (ExecutionStatus.ERROR, ExecutionStatus.ABORTED):
         elif retry_failed and es in (ExecutionStatus.ERROR, ExecutionStatus.ABORTED, ExecutionStatus.TIMED_OUT):
             res.execution_status = ExecutionStatus.PENDING
             res.blocker_reason = ""

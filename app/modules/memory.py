@@ -336,6 +336,27 @@ def _plan_numa_parallel_memtester(profile: dict[str, Any], inventory: dict[str, 
     return plan
 
 
+def _node_cpu_count(inventory: dict[str, Any], node: str, fallback_nodes: int = 1) -> int:
+    numa = (inventory.get("cpu") or {}).get("numa_nodes") or {}
+    spec = str(numa.get(str(node)) or "").strip()
+    if spec:
+        total = 0
+        for part in spec.split(","):
+            part = part.strip()
+            if "-" in part:
+                try:
+                    a, b = part.split("-", 1)
+                    total += max(1, int(b) - int(a) + 1)
+                    continue
+                except ValueError:
+                    pass
+            if part.isdigit():
+                total += 1
+        if total > 0:
+            return total
+    return max(1, (os.cpu_count() or 2) // max(1, fallback_nodes))
+
+
 def _run_memtester_workers(
     profile: dict[str, Any],
     inventory: dict[str, Any],
@@ -366,8 +387,11 @@ def _run_memtester_workers(
 
     worker_specs: list[tuple[str, str, int]] = []
     has_numactl = bool(which("numactl"))
+    has_stdbuf = bool(which("stdbuf"))
     for node, node_mb in node_plan:
-        nw, w_bytes = allocate_workers(node_mb * _MIB, workers_per_node, min_per_worker_bytes=64 * _MIB)
+        node_cpus = _node_cpu_count(inventory, str(node), fallback_nodes=len(node_plan))
+        eff_req_w = min(workers_per_node, max(1, node_cpus))
+        nw, w_bytes = allocate_workers(node_mb * _MIB, eff_req_w, min_per_worker_bytes=64 * _MIB)
         w_mb = w_bytes // _MIB
         for widx in range(nw):
             tag = f"node{node}_w{widx}" if nw > 1 else f"node{node}"
@@ -390,6 +414,8 @@ def _run_memtester_workers(
             log_path = evidence_dir / f"memtester_{tag}.log"
             fh = open(log_path, "w", encoding="utf-8", errors="replace")
             cmd = ["memtester", f"{mb}M", str(passes)]
+            if has_stdbuf:
+                cmd = ["stdbuf", "-oL", "-eL", *cmd]
             if bind_numa and node not in ("system", "") and has_numactl:
                 cmd = ["numactl", f"--cpunodebind={node}", f"--membind={node}", *cmd]
             argv = [*_prlimit_prefix((mb + 512) * _MIB), *cmd]

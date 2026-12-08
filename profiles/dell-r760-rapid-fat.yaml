@@ -99,7 +99,7 @@ tests:
     memtester_passes: 1
     mem_integrity_time_budget_s: 300
     mem_numa_parallel: true
-    mem_integrity_workers_per_node: 4
+    mem_integrity_workers_per_node: 16
     mem_stress_duration_s: 300
     mem_stress_workers_per_node: 4
     stream_iterations: 5

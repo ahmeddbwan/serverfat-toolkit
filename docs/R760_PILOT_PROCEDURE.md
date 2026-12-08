@@ -23,7 +23,7 @@ Use this progressive 5-phase procedure on **one pilot Dell PowerEdge R760 server
    ```bash
    git clone https://github.com/ahmeddbwan/serverfat-toolkit.git
    cd serverfat-toolkit
-   git checkout v0.10.1
+   git checkout v0.10.2
    sudo ./serverfat.sh check
    ```
 2. Verify dependencies (`install-deps`), scan vendor packages (`packages/vendor/`), and optionally supply in-memory iDRAC Redfish credentials.
@@ -43,11 +43,12 @@ Use this progressive 5-phase procedure on **one pilot Dell PowerEdge R760 server
 > **Minimum-Time Rapid FAT Screening (`dell-r760-rapid-fat`, Default Profile):** For the 10-server Dell PowerEdge R760 batch (`24 × 64 GB` DDR5 = `1,536 GB` RAM, unconfigured PERC H965i disks), `dell-r760-rapid-fat` targets **~45–60 minutes per server**:
 > ```bash
 > sudo ./serverfat.sh run --profile dell-r760-rapid-fat \
->   --net-iface ens3f0 --net-source-ip 198.51.100.10 --net-peer 198.51.100.2 \
+>   --net-pair ens3f0:198.51.100.10:198.51.100.2:5201 \
+>   --net-pair ens3f1:198.51.101.10:198.51.101.2:5202 \
 >   --bmc-host <idrac-ip> --bmc-user root --bmc-prompt-password --bmc-verify-tls
 > ```
-> - Read-only inventory, physical disk SMART/endurance/POH (`perccli2`/passthrough/`nvme`/Redfish), PCIe AER, and baseline sensors run in parallel (`readonly_parallel`).
-> - CPU perf: `60s` (`cpu_bench_per_socket` split across sockets); CPU stress: `5m`; STREAM: `5` global / `3` NUMA iterations (~`60s`); MLC: `1` cycle (optional); `mem_integrity`: `5m` time-budgeted NUMA-parallel across sockets up to `80%` safe RAM (marks incomplete 0-error sweeps `REVIEW_REQUIRED`, never `PASS`); `mem_stress`: `5m` NUMA-interleaved up to `80%` RAM; Network: `30s`/port; Burn-in: `10m` CPU+memory (no storage writes); Power/Cooling: reuses active-load telemetry (`3m` standalone fallback).
+> - Read-only inventory, physical disk SMART/endurance/POH (`perccli2`/passthrough/`nvme`/Redfish), PCIe AER, and baseline sensors run in parallel (`readonly_parallel`) and always save raw captures under `evidence/storage_audit/`.
+> - CPU perf: `60s` (`cpu_bench_per_socket` split across sockets); CPU stress: `5m`; STREAM: `5` global / `3` NUMA iterations (~`60s`); MLC: `1` cycle (optional, pass `--include-optional` or select in TUI); `mem_integrity`: `5m` time-budgeted NUMA-parallel (`16` workers/socket) up to `80%` safe RAM (marks incomplete 0-error sweeps `REVIEW_REQUIRED`, never `PASS`); `mem_stress`: `5m` NUMA-interleaved up to `80%` RAM; Network: `30s`/port concurrent (`--net-pair`); Burn-in: `10m` CPU+memory (no storage writes); Power/Cooling: reuses pre-stress throttle baseline and active-load thermal telemetry (+ `15s` active power capture burst).
 > - Reports clearly label the run **Rapid FAT Screening** with actual duration and outstanding comprehensive verification items (`full multi-pass memory sweep`, `storage performance`, `extended burn-in`).
 
 > **Unconfigured Disks / No Virtual Disks Extended Profile:** If longer stress/burn-in (`60m`) is desired without Virtual Disks, select `dell-r760-unconfigured-storage`:

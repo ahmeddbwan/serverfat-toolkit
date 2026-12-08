@@ -66,6 +66,7 @@ from app.modules import (
     resolve_test_readiness,
     tests_for_category,
 )
+from app.modules.network import parse_multiport_pair
 from app.preparation.readiness import assess_environment, install_supported_packages
 from app.preparation.tools import extract_vendor_packages
 from app.profiles import (
@@ -1153,10 +1154,16 @@ class ServerFATApp(App):
                         cur_if = non_mgmt[0] if non_mgmt else ports[0][1]
                         self.run_config["network_interface"] = cur_if
                     net_widgets.append(Select(ports, value=cur_if, id="sel-net-iface"))
+                cur_mp = ", ".join(
+                    f"{p['ifname']}:{p['bind_ip']}:{p['peer']}:{p.get('port', 5201)}"
+                    for p in (self.run_config.get("multiport_targets") or [])
+                    if isinstance(p, dict) and p.get("ifname") and p.get("peer")
+                )
                 net_widgets.extend([
                     Select([("Direction: TX", "tx"), ("Direction: RX (-R)", "rx"), ("Bidirectional", "bidir")],
                            value=str(self.run_config.get("network_direction", "tx")), id="sel-net-dir"),
                     Input(value=str(self.run_config.get("network_peer") or ""), placeholder="Peer IP (e.g. 198.51.100.2)", id="in-net-peer"),
+                    Input(value=cur_mp, placeholder="Multi-port: iface:src:peer[:port], ...", id="in-net-multiport"),
                     Button("Save Network Target", id="btn-save-net", variant="primary"),
                 ])
                 await pane.mount(Horizontal(*net_widgets, classes="field-row"))
@@ -2226,7 +2233,26 @@ class ServerFATApp(App):
         elif bid == "btn-save-net":
             peer = self.query_one("#in-net-peer", Input).value.strip()
             self.run_config["network_peer"] = peer or None
-            self.notify(f"Saved network target: iface={self.run_config.get('network_interface')} peer={peer or 'none'}")
+            mp_raw = ""
+            try:
+                mp_raw = self.query_one("#in-net-multiport", Input).value.strip()
+            except Exception:
+                mp_raw = ""
+            if mp_raw:
+                try:
+                    parsed_mp = [parse_multiport_pair(tok.strip()) for tok in mp_raw.split(",") if tok.strip()]
+                except ValueError as exc:
+                    self.notify(str(exc), severity="error")
+                    return
+                self.run_config["multiport_targets"] = parsed_mp
+                if not peer and parsed_mp:
+                    self.run_config["network_peer"] = parsed_mp[0]["peer"]
+            else:
+                self.run_config.pop("multiport_targets", None)
+            self.notify(
+                f"Saved network target: iface={self.run_config.get('network_interface')} peer={self.run_config.get('network_peer') or 'none'}"
+                + (f" ({len(self.run_config['multiport_targets'])} multi-port pair(s))" if self.run_config.get("multiport_targets") else "")
+            )
             await self._render_components()
         elif bid == "btn-comp-toggle":
             await self._toggle_table_test("comp-table", self.component_selected.setdefault(self.active_component_tab, []))

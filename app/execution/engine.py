@@ -408,8 +408,15 @@ class ExecutionEngine:
         if not self.state.baseline_health:
             return
         try:
+            from app.profiles import is_storage_performance_excluded
+            st_excl, _ = is_storage_performance_excluded(self.profile, self.state.run_config)
             snap = collect_health_snapshot(
-                self.inventory, self.evidence_dir, label=f"post_{category}", bmc_cfg=self.bmc_cfg, refresh_fingerprint=True
+                self.inventory,
+                self.evidence_dir,
+                label=f"post_{category}",
+                bmc_cfg=self.bmc_cfg,
+                refresh_fingerprint=True,
+                include_storage_deep=(category in ("storage", "burnin") and not st_excl),
             )
             base = HealthSnapshot.from_dict(self.state.baseline_health)
             diff = diff_health(base, snap)

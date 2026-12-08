@@ -105,8 +105,7 @@ def _run_net_inventory(profile: dict[str, Any], inventory: dict[str, Any], **_: 
         mismatches.append(f"Expected {exp['expected_nic_ports']} physical ports, detected {len(ports)}")
     if exp.get("expected_nic_models"):
         models_txt = " ".join(
-            f"{p.get('driver') or ''} {p.get('model') or ''} {p.get('pci_name') or ''} {p.get('name') or ''}"
-            for p in ports
+            f"{p.get('driver') or ''} {p.get('model') or ''} {p.get('name') or ''}" for p in ports
         ).lower()
         for req_m in exp["expected_nic_models"]:
             if req_m and req_m.lower() not in models_txt:
@@ -338,6 +337,27 @@ def _eval_iperf(res: TestResult, profile: dict[str, Any], *_: Any) -> tuple[Acce
     if float(gbps) >= float(th):
         return AcceptanceStatus.PASS, [f"Measured {gbps} Gbps >= threshold {th} Gbps."]
     return AcceptanceStatus.FAIL, [f"Measured {gbps} Gbps < threshold {th} Gbps."]
+
+
+def parse_multiport_pair(raw: str) -> dict[str, Any]:
+    """Parse ``IFACE:SRC_IP:PEER[:PORT]`` into a normalized multiport target entry."""
+    parts = [p.strip() for p in str(raw or "").split(":")]
+    if len(parts) not in (3, 4) or not all(parts[:3]):
+        raise ValueError(f"Invalid multi-port pair '{raw}'. Expected IFACE:SRC_IP:PEER[:PORT].")
+    port_val = 5201
+    if len(parts) == 4:
+        try:
+            port_val = int(parts[3])
+            if not (1 <= port_val <= 65535):
+                raise ValueError("port out of range")
+        except ValueError as exc:
+            raise ValueError(f"Invalid port in multi-port pair '{raw}'. Expected 1..65535.") from exc
+    return {
+        "ifname": parts[0],
+        "bind_ip": parts[1],
+        "peer": parts[2],
+        "port": port_val,
+    }
 
 
 def _multiport_precheck(profile: dict[str, Any], inventory: dict[str, Any], run_config: dict[str, Any], *_: Any) -> PreconditionResult:
@@ -700,6 +720,7 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="Multi-stream TCP throughput bound to selected physical NIC.",
             required_tools=("iperf3", "ip"),
+            risk_level="low",
             risk_level="medium",
             requires_thermal_monitoring=True,
             supports_duration=True,
@@ -719,6 +740,7 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="Simultaneous TX+RX TCP throughput test.",
             required_tools=("iperf3", "ip"),
+            risk_level="low",
             risk_level="medium",
             requires_thermal_monitoring=True,
             supports_duration=True,
@@ -738,6 +760,7 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="UDP throughput, jitter, and packet-loss test.",
             required_tools=("iperf3", "ip"),
+            risk_level="low",
             risk_level="medium",
             requires_thermal_monitoring=True,
             supports_duration=True,
@@ -757,6 +780,7 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="Run parallel iperf3 streams across multiple physical ports simultaneously.",
             required_tools=("iperf3", "ip"),
+            risk_level="low",
             risk_level="medium",
             requires_thermal_monitoring=True,
             supports_duration=True,
@@ -781,6 +805,7 @@ def get_tests() -> list[TestSpec]:
             category="network",
             description="Verify DF-bit jumbo frame path to peer when MTU >= 9000 is configured.",
             required_tools=("ping", "ip"),
+            risk_level="low",
             risk_level="medium",
             requires_thermal_monitoring=True,
             estimated_duration_s=10,
@@ -800,6 +825,7 @@ def get_tests() -> list[TestSpec]:
             description="Optional RDMA write bandwidth verification when RDMA NICs and peer are present.",
             required_tools=("perftest",),
             optional_tools=("mstflint",),
+            risk_level="low",
             risk_level="medium",
             requires_thermal_monitoring=True,
             estimated_duration_s=30,

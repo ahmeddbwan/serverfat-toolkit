@@ -294,14 +294,25 @@ def _load_telemetry_window_stats(evidence_dir: Path | None, run_state: Any) -> d
     utils = [float(s["cpu_util_pct"]) for s in active_samples if s.get("cpu_util_pct") is not None]
     base_res = run_state.results.get("power_cooling_baseline")
     base_metrics = getattr(base_res, "metrics", None) or {}
+    base_health = getattr(run_state, "baseline_health", None) or {}
+    base_thr = base_health.get("thermal_throttle_events")
+    if base_thr is None and thrs:
+        base_thr = min(thrs)
     return {
         "source_workloads": completed_sources,
         "active_sample_count": len(active_samples),
         "peak_temp_c": max(temps) if temps else None,
         "max_throttle_events": max(thrs) if thrs else None,
         "min_throttle_events": min(thrs) if thrs else None,
+        "baseline_throttle_events": base_thr,
         "avg_cpu_util_pct": round(sum(utils) / len(utils), 1) if utils else None,
         "baseline_max_temp_c": base_metrics.get("max_temp_c"),
+        "baseline_power_scope": base_metrics.get("power_scope"),
+        "baseline_total_system_watts": base_metrics.get("total_system_power_watts"),
+        "baseline_cpu_package_watts": base_metrics.get("cpu_package_power_watts"),
+        "baseline_dram_watts": base_metrics.get("dram_power_watts"),
+        "baseline_platform_watts": base_metrics.get("platform_power_watts"),
+        "baseline_power_measurements": base_metrics.get("power_measurements") or [],
     }
 
 
@@ -343,15 +354,34 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
 
     reused_workload_telemetry = False
     eff_stress_dur = dur
-    if reused_stats and reused_stats.get("peak_temp_c") is not None and idle_sample.get("thermal_throttle_events") is not None:
+    if reused_stats and reused_stats.get("peak_temp_c") is not None and (
+        reused_stats.get("baseline_throttle_events") is not None or idle_sample.get("thermal_throttle_events") is not None
+    ):
         reused_workload_telemetry = True
-        if idle_pwr.get("power_scope") == "unavailable":
+        if reused_stats.get("baseline_power_scope") not in (None, "unavailable"):
+            baseline_meas["power_scope"] = reused_stats.get("baseline_power_scope")
+            baseline_meas["total_system_avg_watts"] = reused_stats.get("baseline_total_system_watts")
+            baseline_meas["total_system_peak_watts"] = reused_stats.get("baseline_total_system_watts")
+            baseline_meas["cpu_package_avg_watts"] = reused_stats.get("baseline_cpu_package_watts")
+            baseline_meas["cpu_package_peak_watts"] = reused_stats.get("baseline_cpu_package_watts")
+            baseline_meas["dram_avg_watts"] = reused_stats.get("baseline_dram_watts")
+            baseline_meas["platform_avg_watts"] = reused_stats.get("baseline_platform_watts")
+            baseline_meas["sample_count"] = max(1, int(baseline_meas.get("sample_count") or 0))
+            if not idle_pwr.get("power_measurements") and reused_stats.get("baseline_power_measurements"):
+                idle_pwr["power_measurements"] = reused_stats["baseline_power_measurements"]
+        eff_idle_scope = baseline_meas.get("power_scope") or idle_pwr.get("power_scope") or "unavailable"
+        if eff_idle_scope == "unavailable":
             eff_stress_dur = 0
         else:
-            # Sensors exist: run a compact 5s active burst solely for sustained power watt provenance while reusing
+            # Sensors exist: run a compact 15s active burst for sustained RAPL + Redfish power provenance while reusing
             # the full peak thermal/throttle window from cpu_stress/system_burnin.
-            eff_stress_dur = min(dur, 5)
+            eff_stress_dur = min(dur, 15)
 
+    eff_idle_temp = (
+        reused_stats.get("baseline_max_temp_c")
+        if (reused_workload_telemetry and reused_stats.get("baseline_max_temp_c") is not None)
+        else idle_sample.get("max_temp_c")
+    )
     load_sample = idle_sample
     peak_temp = reused_stats.get("peak_temp_c") if reused_workload_telemetry else idle_sample.get("max_temp_c")
     if idle_sample.get("max_temp_c") is not None and (peak_temp is None or idle_sample["max_temp_c"] > peak_temp):
@@ -505,19 +535,23 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
     if stress_executed and eff_scope != "unavailable" and sustained_meas["sample_count"] == 0:
         lims.append("Power sensor present, but no active-load sample completed before workload termination.")
 
-    idle_thr = idle_sample.get("thermal_throttle_events")
-    load_thr = load_sample.get("thermal_throttle_events")
-    if reused_workload_telemetry and reused_stats.get("max_throttle_events") is not None:
-        r_max = int(reused_stats["max_throttle_events"])
-        load_thr = max(load_thr, r_max) if load_thr is not None else r_max
-    new_thr = (load_thr - idle_thr) if (idle_thr is not None and load_thr is not None) else load_thr
+    if reused_workload_telemetry:
+        base_thr = reused_stats.get("baseline_throttle_events")
+        if base_thr is None:
+            base_thr = idle_sample.get("thermal_throttle_events")
+        cand_thr = [v for v in (load_sample.get("thermal_throttle_events"), reused_stats.get("max_throttle_events")) if v is not None]
+        load_thr = max(int(v) for v in cand_thr) if cand_thr else None
+    else:
+        base_thr = idle_sample.get("thermal_throttle_events")
+        load_thr = load_sample.get("thermal_throttle_events")
+    new_thr = (load_thr - int(base_thr)) if (base_thr is not None and load_thr is not None) else load_thr
 
     return {
         "duration_s": dur,
         "stress_executed": stress_executed,
         "reused_workload_telemetry": reused_workload_telemetry,
         "source_workloads": reused_stats.get("source_workloads", []) if reused_workload_telemetry else [],
-        "idle_max_temp_c": idle_sample.get("max_temp_c"),
+        "idle_max_temp_c": eff_idle_temp,
         "load_max_temp_c": peak_temp if peak_temp is not None else load_sample.get("max_temp_c"),
         "idle_total_system_watts": baseline_meas["total_system_avg_watts"],
         "load_total_system_watts": load_sys_avg,
@@ -534,7 +568,7 @@ def _run_power_load_check(profile: dict[str, Any], inventory: dict[str, Any], ru
         "limitations": lims,
         "_stdout_log": (
             f"Duration={dur}s | Stress={stress_executed} | ActiveLoadSamples={sustained_meas['sample_count']} | "
-            f"Idle={idle_sample.get('max_temp_c')}C -> Peak={peak_temp}C | "
+            f"Idle={eff_idle_temp}C -> Peak={peak_temp}C | "
             f"SysPower={baseline_meas['total_system_avg_watts']}W->{load_sys_avg}W (peak={load_sys_peak}W) | "
             f"CpuPkgPower={baseline_meas['cpu_package_avg_watts']}W->{load_pkg_avg}W (peak={load_pkg_peak}W) | "
             f"NewThrottles={new_thr}\n"

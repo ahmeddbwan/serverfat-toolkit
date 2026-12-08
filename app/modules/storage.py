@@ -56,7 +56,20 @@ def _run_storage_health(
         if rc.get("reuse_inventory_storage_audit") is not None
         else params.get("reuse_inventory_storage_audit", False)
     )
-    can_reuse_audit = bool(reuse_audit and existing_audit and isinstance(existing_audit.get("physical_disks"), list) and existing_audit.get("physical_disks"))
+    # Save audit raw captures under <run_dir>/evidence/storage_audit when running inside a real run dir
+    audit_ev_dir: Path | None = None
+    if evidence_dir is not None and str(evidence_dir) not in ("", "."):
+        audit_ev_dir = evidence_dir.parent if evidence_dir.name == "tests" else evidence_dir
+    audit_already_persisted = bool(
+        audit_ev_dir is None or (audit_ev_dir / "storage_audit" / "physical_disk_audit.json").is_file()
+    )
+    can_reuse_audit = bool(
+        reuse_audit
+        and existing_audit
+        and isinstance(existing_audit.get("physical_disks"), list)
+        and existing_audit.get("physical_disks")
+        and audit_already_persisted
+    )
     if can_reuse_audit:
         perc = {
             "available": any(bool(c.get("model") or c.get("controller_id") is not None) for c in (existing_audit.get("controllers") or [])),
@@ -111,11 +124,6 @@ def _run_storage_health(
                     if nvp.get("critical_warning"):
                         issues.append(f"NVMe critical_warning={nvp['critical_warning']} on {dev}")
             disks_health.append(entry)
-
-        # Save audit raw captures under <run_dir>/evidence/storage_audit when running inside a real run dir
-        audit_ev_dir: Path | None = None
-        if evidence_dir is not None and str(evidence_dir) not in ("", "."):
-            audit_ev_dir = evidence_dir.parent if evidence_dir.name == "tests" else evidence_dir
 
         pd_audit = collect_physical_disk_audit(
             lsblk_data={"blockdevices": [{**d, "type": "disk"} for d in (storage.get("os_disks") or [])]},

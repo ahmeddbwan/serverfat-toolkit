@@ -310,9 +310,9 @@ def estimate_inspection_duration(
             kinds[tid] = "excluded"
             basis[tid] = st_excl_reason
         elif tid == "power_cooling_load_check" and reuse_pwr and has_active_stress:
-            est = lo = hi = 5
+            est = lo = hi = 15
             kinds[tid] = "known"
-            basis[tid] = "reuses sustained thermal/throttle telemetry from cpu_stress/system_burnin"
+            basis[tid] = "reuses sustained thermal/throttle telemetry from cpu_stress/system_burnin (+ up to 15s active power capture)"
         elif spec.supports_duration:
             try:
                 dspec = resolve_test_duration(spec, profile, run_config)

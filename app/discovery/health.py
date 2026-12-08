@@ -324,7 +324,8 @@ def _read_sensors_snapshot() -> dict[str, Any]:
 
 def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None = None,
                             label: str = "baseline", bmc_cfg: dict[str, Any] | None = None,
-                            *, refresh_fingerprint: bool | str = False) -> HealthSnapshot:
+                            *, refresh_fingerprint: bool | str = False,
+                            include_storage_deep: bool = True) -> HealthSnapshot:
     """Collect a read-only hardware health snapshot (never resets logs/counters)."""
     limitations: list[str] = []
     ecc_ce, ecc_ue = _read_edac_totals()
@@ -370,8 +371,12 @@ def collect_health_snapshot(inventory: dict[str, Any], evidence_dir: Path | None
     if not dmesg_ok:
         limitations.append("dmesg unreadable (check privileges or dmesg_restrict)")
 
-    # Keep PERCCLI and BMC (ipmitool / Redfish) serialized to avoid overwhelming controllers/BMC
-    storage_health, raid_state = _collect_storage_health(inventory, evidence_dir, label, bmc_cfg=bmc_cfg)
+    # Keep PERCCLI and BMC (ipmitool / Redfish) serialized to avoid overwhelming controllers/BMC;
+    # intermediate category checks skip deep storage/Redfish polling when no storage writes occurred.
+    if include_storage_deep:
+        storage_health, raid_state = _collect_storage_health(inventory, evidence_dir, label, bmc_cfg=bmc_cfg)
+    else:
+        storage_health, raid_state = {}, {}
 
     sel_count = None
     sel_crit: list[str] = []

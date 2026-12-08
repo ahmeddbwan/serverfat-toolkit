@@ -660,6 +660,8 @@ def memory_coverage_report(
         return None if v is None else round(v / mib, 1)
 
     os_vis = int(os_visible_bytes) if os_visible_bytes is not None else int(total_bytes)
+    alloc_pct_inst = round(100.0 * actual_bytes / total_bytes, 2) if actual_bytes is not None and total_bytes else None
+    alloc_pct_os = round(100.0 * actual_bytes / os_vis, 2) if actual_bytes is not None and os_vis else None
     pct_inst = round(100.0 * tested_bytes / total_bytes, 2) if tested_bytes is not None and total_bytes else None
     pct_os = round(100.0 * tested_bytes / os_vis, 2) if tested_bytes is not None and os_vis else None
     return {
@@ -676,6 +678,8 @@ def memory_coverage_report(
         "tested_mib": m(tested_bytes),
         "passes_requested": passes_requested,
         "passes_completed": passes_completed,
+        "allocated_pct_of_installed": alloc_pct_inst,
+        "allocated_pct_of_os_visible": alloc_pct_os,
         "tested_pct_of_installed": pct_inst,
         "tested_pct_of_os_visible": pct_os,
         "note": (
@@ -716,7 +720,7 @@ def classify_sensor(chip: str | None, label: str | None) -> str:
         return "cpu_core" if re.search(r"\bcore\s*\d+", l) else "cpu_package"
     if re.search(r"\bcpu\s*\d*\b", l) or "package" in l or "tctl" in l or "tdie" in l or "processor" in l:
         return "cpu_core" if re.search(r"\bcore\s*\d+", l) else "cpu_package"
-    if any(k in c for k in ("megaraid", "mpi3mr", "mpt3sas", "smartpqi", "hpsa", "perc")) or "raid" in l or "controller" in l:
+    if any(k in c for k in ("megaraid", "mpt3sas", "smartpqi", "hpsa", "perc")) or "raid" in l or "controller" in l:
         return "controller"
     if any(k in c for k in ("ixgbe", "i40e", "ice", "mlx", "bnxt", "igc", "tg3", "bnx", "nic")) or "nic" in l:
         return "nic"
@@ -816,6 +820,7 @@ class SafetyMonitor:
         from app.contracts import normalize_health_baseline
         self.profile = profile
         self.policy = profile.get("safety_policies") or {}
+        self.baseline = baseline_health or {}
         self.baseline = normalize_health_baseline(baseline_health)
         self._clock = clock
         self.bare_metal = bare_metal
@@ -1004,6 +1009,7 @@ class SafetyMonitor:
         stale = age is not None and age > self.max_age_s
         temps = [] if stale else self._temps(tel)
         problems: list[str] = []
+        limits_missing: list[str] = []
         limits_missing_all: list[str] = []
         have: dict[str, int] = {}
         have_with_limit: dict[str, int] = {}
@@ -1014,6 +1020,8 @@ class SafetyMonitor:
             cat = self._classify(t)
             have[cat] = have.get(cat, 0) + 1
             lim, _src = sensor_limit(t, cat, self.policy)
+            if lim is None and any(cat in _CATEGORY_GROUPS.get(c, ()) for c in components):
+                limits_missing.append(f"{t.get('label') or _sid(t)} ({cat})")
             if lim is not None:
                 have_with_limit[cat] = have_with_limit.get(cat, 0) + 1
             elif any(cat in _CATEGORY_GROUPS.get(c, ()) for c in components):
@@ -1023,6 +1031,8 @@ class SafetyMonitor:
             cats = _CATEGORY_GROUPS.get(comp, (comp,))
             if comp == "cpu" and not any(have.get(c) for c in cats):
                 problems.append("no valid CPU temperature reading" + (" (telemetry stale)" if stale else ""))
+        if limits_missing:
+            problems.append("no manufacturer/validated critical limit for: " + ", ".join(sorted(set(limits_missing))[:4]))
             elif any(have.get(c) for c in cats) and not any(have_with_limit.get(c) for c in cats):
                 comp_missing = [
                     f"{t.get('label') or _sid(t)} ({self._classify(t)})"
@@ -1047,6 +1057,7 @@ class SafetyMonitor:
             for t in temps:
                 if valid_temp(t.get("temp_c")) is not None:
                     cat = self._classify(t)
+                    if any(cat in _CATEGORY_GROUPS.get(c, ()) for c in components) or cat in ("cpu_package", "cpu_core"):
                     lim, _ = sensor_limit(t, cat, self.policy)
                     if lim is not None and (any(cat in _CATEGORY_GROUPS.get(c, ()) for c in components) or cat in ("cpu_package", "cpu_core")):
                         self._expected_temps[_sid(t)] = cat
@@ -1538,10 +1549,16 @@ def evaluate_pre_test_safety_gate(
     failed_psus = list(tel.get("failed_psus") or [])
     pc = inventory.get("power_cooling") or {}
     for fan in pc.get("fans") or []:
+        st = str(fan.get("status") or "").lower()
+        if st in ("critical", "failed", "nr", "nc"):
+            failed_fans.append(str(fan.get("label") or "fan"))
         st = str(fan.get("status") or fan.get("health") or fan.get("state") or "").lower()
         if st in ("critical", "failed", "nr", "nc", "fault"):
             failed_fans.append(str(fan.get("label") or fan.get("name") or "fan"))
     for psu in pc.get("psus") or []:
+        st = str(psu.get("status") or "").lower()
+        if st in ("critical", "failed", "absent", "lost"):
+            failed_psus.append(str(psu.get("label") or "psu"))
         st = str(psu.get("status") or psu.get("health") or psu.get("state") or "").lower()
         if st in ("critical", "failed", "fault", "absent", "lost", "ac lost"):
             failed_psus.append(str(psu.get("label") or psu.get("name") or "psu"))

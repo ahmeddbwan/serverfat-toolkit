@@ -45,7 +45,7 @@ from app.execution.manager import (
 )
 from app.models import RunState
 from app.modules import REGISTRY, resolve_test_readiness
-from app.modules.network import run_peer_server
+from app.modules.network import parse_multiport_pair, run_peer_server
 from app.preparation.readiness import assess_environment, install_supported_packages
 from app.profiles import DEFAULT_PROFILE, apply_bom_overrides, is_storage_performance_excluded, load_profile
 from app.reporting.compare import compare_runs
@@ -121,11 +121,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Create and execute a test inspection")
     p_run.add_argument("--profile", default=DEFAULT_PROFILE, help=f"Profile name or YAML path (default: {DEFAULT_PROFILE})")
-    p_run.add_argument("--tests", help="Comma-separated test IDs")
+    p_run.add_argument("--tests", help="Comma-separated test IDs (overrides profile mandatory selection)")
+    p_run.add_argument("--include-optional", action="store_true", help="Also run optional tests from the selected profile (e.g. MLC, extra network modes, assisted checks)")
     p_run.add_argument("--storage-dir", help="Explicitly approved non-OS storage test directory")
     p_run.add_argument("--net-iface", help="Selected physical network interface")
     p_run.add_argument("--net-source-ip", help="Explicit source IP address on --net-iface")
     p_run.add_argument("--net-peer", help="Remote iperf3 peer IP")
+    p_run.add_argument("--net-pair", action="append", default=[], help="Concurrent multi-port pair IFACE:SRC_IP:PEER[:PORT] (repeatable)")
     p_run.add_argument("--vm-software-validation", "--software-validation", dest="vm_software_validation", action="store_true",
                        help="Allow bounded software-validation workloads inside a VM (never hardware qualification)")
     p_run.add_argument("--mem-mib", type=int, help="Custom memory test size in MiB (clamped to safe budget)")
@@ -336,6 +338,19 @@ def main(argv: list[str] | None = None) -> int:
             rcfg["network_source_ip"] = args.net_source_ip
         if args.net_peer:
             rcfg["network_peer"] = args.net_peer
+        if getattr(args, "net_pair", None):
+            try:
+                parsed_pairs = [parse_multiport_pair(str(raw_pair)) for raw_pair in args.net_pair]
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            rcfg["multiport_targets"] = parsed_pairs
+            if not rcfg.get("network_interface"):
+                rcfg["network_interface"] = parsed_pairs[0]["ifname"]
+            if not rcfg.get("network_source_ip"):
+                rcfg["network_source_ip"] = parsed_pairs[0]["bind_ip"]
+            if not rcfg.get("network_peer"):
+                rcfg["network_peer"] = parsed_pairs[0]["peer"]
         if args.vm_software_validation:
             rcfg["software_validation_mode"] = True
         if args.mem_mib:
@@ -431,10 +446,21 @@ def main(argv: list[str] | None = None) -> int:
             rcfg["test_durations"] = test_durations
 
         env_rep = assess_environment(run_config=rcfg, bmc_cfg=bmc)
-        plan_ids = tids if tids is not None else (
-            list((prof.get("tests") or {}).get("mandatory") or [])
-            + [o for o in ((prof.get("tests") or {}).get("optional") or []) if o not in ((prof.get("tests") or {}).get("mandatory") or [])]
-        )
+        mand_ids = list((prof.get("tests") or {}).get("mandatory") or [])
+        opt_ids = list((prof.get("tests") or {}).get("optional") or [])
+        if tids is not None:
+            plan_ids = list(tids)
+        else:
+            plan_ids = list(mand_ids)
+            if getattr(args, "include_optional", False):
+                for o in opt_ids:
+                    if o not in plan_ids:
+                        plan_ids.append(o)
+            else:
+                if rcfg.get("multiport_targets") and "net_multiport_simultaneous" in opt_ids and "net_multiport_simultaneous" not in plan_ids:
+                    plan_ids.append("net_multiport_simultaneous")
+                elif rcfg.get("network_peer") and "net_tcp_throughput" in opt_ids and "net_tcp_throughput" not in plan_ids:
+                    plan_ids.append("net_tcp_throughput")
         rmap = {tid: resolve_test_readiness(REGISTRY[tid], env_rep, inv, prof, rcfg) for tid in plan_ids if tid in REGISTRY}
         est = estimate_inspection_duration(plan_ids, prof, rcfg, REGISTRY, readiness_map=rmap, inventory=inv)
         mon_chk = next((c for c in env_rep.checks if c.key == "monitoring"), None)
@@ -444,8 +470,10 @@ def main(argv: list[str] | None = None) -> int:
             print("  Rapid FAT Screening: Initial hardware/stability screening (~45-60 min target; not comprehensive qualification)")
         if st_excl:
             print(f"  Storage Performance: EXCLUDED ({st_excl_reason})")
+        mp_cnt = len(rcfg.get("multiport_targets") or [])
         print(f"  Targets: CPU={rcfg.get('cpu_scope', 'all')} | Storage={rcfg.get('storage_target') or 'None'} | "
-              f"Net={rcfg.get('network_interface') or 'None'} -> {rcfg.get('network_peer') or 'None'}")
+              f"Net={rcfg.get('network_interface') or 'None'} -> {rcfg.get('network_peer') or 'None'}"
+              + (f" | MultiPort={mp_cnt} pair(s)" if mp_cnt else ""))
         print(f"  Monitoring: {mon_chk.status.value if mon_chk else 'unknown'} ({mon_chk.detail if mon_chk else '-'})")
         pol = prof.get("safety_policies") or {}
         params = (prof.get("tests") or {}).get("parameters") or {}
@@ -486,7 +514,7 @@ def main(argv: list[str] | None = None) -> int:
 
         run_dir, state, _, _ = create_run_workspace(
             args.profile,
-            selected_tests=tids,
+            selected_tests=plan_ids,
             run_config=rcfg,
             bmc_cfg=bmc,
             inventory=inv,
@@ -494,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
             profile_modified=prof_modified,
             profile_modifications=prof_mods,
             profile_override=prof if prof_modified else None,
+            include_optional=bool(getattr(args, "include_optional", False)),
         )
         if args.foreground:
             st = run_worker_sync(run_dir, bmc_cfg=bmc)
